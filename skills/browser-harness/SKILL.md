@@ -39,6 +39,7 @@ Native `<select>` dropdowns: choose with `select_option(selector or backendNodeI
   - Offer to run the script in their computer's browser instead.
   - With their OK, pipe the same script to `room-cli mac run --write --stdin 'browser-harness'`. Their browser may ask them to click Allow once; tell them.
   - If remote debugging or macOS Full Disk Access is off on their computer, run `room-cli mac computer-use setup --browser` to show the one-click setup card right in chat, then retry.
+  - Only the user turns these on. Never change browser or macOS permissions yourself.
   - When you're done, close the tabs you opened with `close_tab()`. An open page keeps drawing on the CPU and uses the user's plan hours.
 
 ## Hybrid workflow

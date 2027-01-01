@@ -1,5 +1,5 @@
 import { type ChildProcess, execFile, spawn } from "node:child_process";
-import { accessSync, constants, statSync } from "node:fs";
+import { accessSync, constants, existsSync, statSync } from "node:fs";
 import { open, readdir, readFile } from "node:fs/promises";
 import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
@@ -402,5 +402,8 @@ export function createWindowsUpdateStager(
     });
   }
 
-  return { close, stage, stop };
+  /** A version is unpacked, so the installer only swaps two folders. It checks the version and the files itself. */
+  const ready = (): boolean => existsSync(join(`${installDir}.next`, ".cloudroom-staged"));
+
+  return { close, ready, stage, stop };
 }

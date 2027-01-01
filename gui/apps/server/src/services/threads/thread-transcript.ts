@@ -11,6 +11,7 @@ import {
   or,
   sql,
 } from "drizzle-orm";
+import { formatPendingInteractionUserQuestionOptionLabel } from "@cloudroom/core-ui";
 import {
   events,
   type DbConnection,
@@ -25,11 +26,15 @@ import {
   THREAD_HARNESS_SWITCH_OPERATION,
   THREAD_IMPORT_OPERATION,
   THREAD_TELEPORT_LOCAL_OPERATION,
+  convertLegacyStoredThreadEvent,
+  isUserQuestionInteractionLifecycle,
   promptInputSchema,
   reasoningLevelSchema,
+  systemInteractionLifecycleEventDataSchema,
   type PromptInput,
   type ReasoningLevel,
   type Thread,
+  type ThreadEventType,
 } from "@cloudroom/domain";
 import { z } from "zod";
 
@@ -49,9 +54,10 @@ export function threadMessages(
 export function threadMessageRows(
   db: DbQueryConnection,
   threadId: string,
-  range: { after?: number; before?: number; newest?: number } = {},
+  range: { after?: number; before?: number; newest?: number; extraTypes?: ThreadEventType[] } = {},
   historyStore?: ThreadHistoryStore,
 ): { type: string; data: string }[] {
+  const types: ThreadEventType[] = ["client/turn/requested", ...(range.extraTypes ?? [])];
   if (historyStore?.hasHistory(threadId)) {
     const merged = loadMergedJournalEventRows(
       db as DbConnection,
@@ -64,7 +70,7 @@ export function threadMessageRows(
       if (range.after !== undefined && row.sequence <= range.after) continue;
       if (range.before !== undefined && row.sequence >= range.before) continue;
       if (
-        row.type === "client/turn/requested" ||
+        types.includes(row.type) ||
         (row.type === "item/completed" &&
           (row.itemKind === "agentMessage" || row.itemKind === null))
       ) {
@@ -87,7 +93,7 @@ export function threadMessageRows(
           ? undefined
           : lt(events.sequence, range.before),
         or(
-          eq(events.type, "client/turn/requested"),
+          inArray(events.type, types),
           and(
             eq(events.type, "item/completed"),
             or(eq(events.itemKind, "agentMessage"), isNull(events.itemKind)),
@@ -142,6 +148,20 @@ export function messagesFromRows(rows: readonly { type: string; data: string }[]
         .join("\n")
         .trim();
       return text ? [{ role: "user", text }] : [];
+    }
+    if (row.type === "system/interaction/lifecycle" || row.type === "system/userQuestion/lifecycle") {
+      const event = convertLegacyStoredThreadEvent({ type: row.type, data });
+      const interaction = systemInteractionLifecycleEventDataSchema.safeParse(event.data).data?.interaction;
+      if (interaction?.status !== "resolved" || !isUserQuestionInteractionLifecycle(interaction)) return [];
+      return interaction.payload.questions.flatMap((question): ThreadMessage[] => {
+        const answer = interaction.resolution?.answers[question.id];
+        if (!answer) return [];
+        const labels = answer.selected.map((value) =>
+          formatPendingInteractionUserQuestionOptionLabel({ question, value }),
+        );
+        const text = [labels.join(", "), answer.freeText].filter(Boolean).join("\n");
+        return text ? [{ role: "agent", text: question.prompt }, { role: "user", text }] : [];
+      });
     }
     const text =
       data.item?.type === "agentMessage" && typeof data.item.text === "string"

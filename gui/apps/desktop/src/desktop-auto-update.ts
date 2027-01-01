@@ -1,5 +1,6 @@
 import type {
   AppUpdater,
+  ProgressInfo,
   UpdateCheckResult,
   UpdateDownloadedEvent,
   UpdateInfo,
@@ -28,6 +29,7 @@ export type DesktopAutoUpdateDownloadedHandler = (
   event: UpdateDownloadedEvent,
 ) => void;
 export type DesktopAutoUpdateNotAvailableHandler = (info: UpdateInfo) => void;
+export type DesktopAutoUpdateProgressHandler = (progress: ProgressInfo) => void;
 
 export interface DesktopAutoUpdateErrorArgs {
   error: Error;
@@ -41,13 +43,14 @@ export type DesktopAutoUpdateErrorHandler = (
 export interface DesktopAutoUpdaterAdapter {
   checkForUpdates(): Promise<UpdateCheckResult | null>;
   downloadUpdate(): Promise<Array<string>>;
+  onDownloadProgress(handler: DesktopAutoUpdateProgressHandler): void;
   onError(handler: DesktopAutoUpdateErrorHandler): void;
   onUpdateAvailable(handler: DesktopAutoUpdateAvailableHandler): void;
   onUpdateDownloaded(handler: DesktopAutoUpdateDownloadedHandler): void;
   onUpdateNotAvailable(handler: DesktopAutoUpdateNotAvailableHandler): void;
   // Squirrel.Mac finished unpacking and verifying the zip, so quitAndInstall quits at once.
   onSquirrelReady(handler: () => void): void;
-  quitAndInstall(): void;
+  quitAndInstall(unattended?: boolean): void;
   setAutoDownload(enabled: boolean): void;
   setAutoInstallOnAppQuit(enabled: boolean): void;
   setFeedURL(config: DesktopAutoUpdateFeedConfig): void;
@@ -99,7 +102,7 @@ export interface DesktopAutoUpdateService extends DesktopUpdateService {
   /** Windows and Linux: lets checks and downloads run again after an install that didn't hand off. */
   endInstall(): void;
   /** False when the install is declined (nothing downloaded). */
-  installUpdate(): boolean;
+  installUpdate(unattended?: boolean): boolean;
   /** Windows and Linux: whether the downloaded installer is still on disk. If not, offers the download again. */
   installerReady(): boolean;
   /**
@@ -193,12 +196,18 @@ export function createElectronAutoUpdaterAdapter(
       return spawnLog(launch.executablePath, launch.args, launch.env, stdio);
     };
   }
+  // Windows keeps full downloads. electron-updater compares with the last version it downloaded, but on Windows it only
+  // has the last one installed: skipping a version would download the parts, fail the checksum, then download it all.
+  if (process.platform === "win32") updater.disableDifferentialDownload = true;
   return {
     checkForUpdates() {
       return updater.checkForUpdates();
     },
     downloadUpdate() {
       return updater.downloadUpdate();
+    },
+    onDownloadProgress(handler) {
+      updater.on("download-progress", handler);
     },
     onError(handler) {
       updater.on("error", (error, message) => {
@@ -217,11 +226,12 @@ export function createElectronAutoUpdaterAdapter(
     onSquirrelReady(handler) {
       squirrel.on("update-downloaded", () => handler());
     },
-    quitAndInstall() {
-      // Windows: show only the installer's progress window, then reopen Cloudroom.
+    quitAndInstall(unattended = false) {
+      // Windows: show only the installer's progress window, then reopen Cloudroom. Unattended it stays silent, and only
+      // swaps in a staged version (build/installer.nsh).
       // Linux (#3010): electron-updater runs `mv` and the new AppImage with this env.
       if (process.platform === "linux") dropOwnAppImageMountPaths(process.env);
-      if (process.platform === "win32") updater.quitAndInstall(false, true);
+      if (process.platform === "win32") updater.quitAndInstall(unattended, true);
       else updater.quitAndInstall();
     },
     setAutoDownload(enabled) {
@@ -251,6 +261,7 @@ export function createDesktopAutoUpdateService(
   const now = args.now ?? (() => Date.now());
   let downloadInFlight: Promise<Array<string>> | null = null;
   let installing = false;
+  let progressAt = 0;
   const scheduler = createDesktopUpdateScheduler({
     enabled: args.enabled,
     initialInfo: createBaseInfo(
@@ -315,6 +326,7 @@ export function createDesktopAutoUpdateService(
     // NSIS and AppImage keep one installer: a new download deletes the staged one, so it's no longer ready.
     scheduler.updateInfo({
       ...scheduler.getInfo(),
+      downloadProgress: undefined,
       downloadState: "downloading",
       ...(args.platform !== "macos" ? { pendingVersion: null, updateDownloaded: false } : {}),
     });
@@ -341,6 +353,22 @@ export function createDesktopAutoUpdateService(
       .finally(() => {
         downloadInFlight = null;
       });
+  }
+
+  function applyDownloadProgress({ bytesPerSecond, total, transferred }: ProgressInfo): void {
+    const info = scheduler.getInfo();
+    if (info.downloadState !== "downloading") return;
+    const last = info.downloadProgress;
+    const elapsed = now() - progressAt;
+    // Partial downloads report after every chunk: pass on two a second at most, and always the last one.
+    if (last && transferred < total && elapsed < 500) return;
+    progressAt = now();
+    // electron-updater's speed is the average since the start. Weigh in the latest bytes, so a slower network shows at once.
+    const recent =
+      last && elapsed >= 500 && transferred > last.transferred
+        ? (last.bytesPerSecond + ((transferred - last.transferred) * 1_000) / elapsed) / 2
+        : bytesPerSecond;
+    scheduler.updateInfo({ ...info, downloadProgress: { bytesPerSecond: recent, total, transferred } });
   }
 
   async function runCheck(checkedAt: string): Promise<void> {
@@ -403,6 +431,7 @@ export function createDesktopAutoUpdateService(
       );
       startDownload();
     });
+    args.updater.onDownloadProgress(applyDownloadProgress);
     // On Mac, Squirrel.Mac still has to unpack and verify the zip after this.
     // A Restart before that leaves the app frozen until it finishes, so users
     // reopen it and macOS cancels the install. Show Restart only once it's ready.
@@ -513,14 +542,14 @@ export function createDesktopAutoUpdateService(
             }),
       });
     },
-    installUpdate(): boolean {
+    installUpdate(unattended): boolean {
       if (!scheduler.getInfo().updateDownloaded) {
         args.logger.warn(
           "Desktop auto-update install requested before an update was downloaded; ignoring.",
         );
         return false;
       }
-      args.updater.quitAndInstall();
+      args.updater.quitAndInstall(unattended);
       return true;
     },
   };

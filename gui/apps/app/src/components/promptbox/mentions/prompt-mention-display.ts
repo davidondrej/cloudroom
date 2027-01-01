@@ -21,6 +21,19 @@ export const PROMPT_SKILL_MENTION_CLASS =
 export const PROMPT_HARNESS_COMMAND_CLASS =
   "prompt-harness-command rounded-sm font-medium align-baseline";
 
+// `/experiment`: a solid blue label with a flask (David, 2026-12-30).
+export const PROMPT_EXPERIMENT_CLASS =
+  "prompt-experiment font-semibold capitalize";
+
+/** Cloudroom's `/experiment`, not the user's own command of that name. */
+export function isExperimentLabel(resource: PromptMentionResource): boolean {
+  return (
+    resource.kind === "command" &&
+    resource.name === "experiment" &&
+    isCloudroomCommand(resource)
+  );
+}
+
 /** A harness's own command (`/swarm`): teal text, apart from lime skills. */
 export function isHarnessCommand(resource: PromptMentionResource): boolean {
   return (
@@ -34,6 +47,7 @@ export function isHarnessCommand(resource: PromptMentionResource): boolean {
 export function isSkillMention(resource: PromptMentionResource): boolean {
   return (
     resource.kind === "command" &&
+    !isExperimentLabel(resource) &&
     (resource.source === "skill" || isCloudroomCommand(resource))
   );
 }
@@ -84,6 +98,9 @@ export function promptMentionIconName(
 export function promptCommandIconName(command: PromptCommandLike): IconName {
   if (command.source === "skill") {
     return "Zap";
+  }
+  if (command.name === "experiment") {
+    return "Beaker";
   }
   if (command.name === "plan") {
     return "ListTodo";

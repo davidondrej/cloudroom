@@ -152,14 +152,15 @@ const APPIMAGE_PATH_VARS = [
   "CLOUDROOM_SHELL_PATH",
 ] as const;
 
+const inRoots = (entry: string, roots: string[]) =>
+  roots.some((root) => entry === root || entry.startsWith(`${root}/`));
+
 function dropAppImageRoots(env: NodeJS.ProcessEnv, roots: string[]): void {
   if (roots.length === 0) return;
-  const inRoot = (entry: string) =>
-    roots.some((root) => entry === root || entry.startsWith(`${root}/`));
   for (const name of APPIMAGE_PATH_VARS) {
     const value = env[name];
     if (!value) continue;
-    const kept = value.split(":").filter((entry) => !inRoot(entry));
+    const kept = value.split(":").filter((entry) => !inRoots(entry, roots));
     if (kept.some(Boolean)) env[name] = kept.join(":");
     else delete env[name];
   }
@@ -204,6 +205,22 @@ export function dropStaleAppImageMountPaths(env: NodeJS.ProcessEnv): void {
 /** Update handoff: the next app and the updater's own commands must not inherit this app's mount. */
 export function dropOwnAppImageMountPaths(env: NodeJS.ProcessEnv): void {
   if (env.APPIMAGE) dropAppImageRoots(env, ownAppImageRoots(env));
+}
+
+// The PATH saved for Cloud agents' commands (the helper keeps it in its service and config) outlives every AppImage
+// folder on it, another app's too: once that app exits, anyone can make the same folder in /tmp and put a `git` there
+// (#5638). So it keeps none of them, nor this app's own, and each entry once, in its first place.
+function savedShellPath(path: string, env: NodeJS.ProcessEnv): string {
+  const own = ownAppImageRoots(env);
+  return [...new Set(path.split(":"))]
+    .filter(
+      (entry) =>
+        !inRoots(entry, own) &&
+        !entry
+          .split("/")
+          .some((part) => /^(?:\.mount_|appimage_extracted_)/u.test(part)),
+    )
+    .join(":");
 }
 
 export async function ensurePackagedUserShellPath(
@@ -264,7 +281,8 @@ export async function ensurePackagedUserShellPath(
   }
 
   args.env.PATH = shellPath;
-  args.env.CLOUDROOM_SHELL_PATH = shellPath;
+  // Left empty, the helper keeps its last good one, as after a failed lookup.
+  args.env.CLOUDROOM_SHELL_PATH = savedShellPath(shellPath, args.env);
   for (const [index, name] of TELEMETRY_OPT_OUT_VARS.entries()) {
     const value = optOutValues[index]?.trim();
     if (args.env[name] === undefined && value) {

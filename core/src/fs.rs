@@ -230,27 +230,129 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 
-/// A path that must stay inside `root` after links: the real path, or why not.
-fn readable(path: &Path, shown: &str, root: Option<&str>) -> Result<PathBuf> {
-    let Some(root) = root else {
-        return Ok(path.to_path_buf());
-    };
-    let root =
+fn escapes_root(shown: &str) -> Refusal {
+    Refusal {
+        code: "invalid_path".to_owned(),
+        message: format!("Path \"{shown}\" escapes read root"),
+        expected: false,
+    }
+}
+
+// A read with a root serves a file from a folder an agent can write, outside every sandbox (docs/scopes/security.md).
+// The agent can swap a folder of the path for a link at any moment, so the real path is checked once and then opened
+// once with no link anywhere in it: a link swapped in after the check fails the open. A link inside the root that
+// stays inside still works, as its real path is what gets opened. O_NONBLOCK: a FIFO can't hang the open.
+// - macOS: O_NOFOLLOW_ANY, never with O_NOFOLLOW, which macOS rejects alongside it.
+// - Linux: O_NOFOLLOW for the last part, and the kernel's own path for the handle for the folders. Linux numbers open
+//   flags per CPU (see workspace/storage.rs).
+// - Windows has neither, and the app doesn't run `cloudroom fs` there (the daemon's TypeScript reader does).
+#[cfg(target_os = "macos")]
+const NO_LINKS: i32 = 0x2000_0000 | 0x4;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const NO_LINKS: i32 = 0x2_0000 | 0o4000;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const NO_LINKS: i32 = 0x8000 | 0o4000;
+#[cfg(target_os = "macos")]
+const ELOOP: i32 = 62;
+#[cfg(target_os = "linux")]
+const ELOOP: i32 = 40;
+/// A socket can't be opened.
+#[cfg(unix)]
+const ENXIO: i32 = 6;
+
+/// Opens `real`, a real path, with no link anywhere in it.
+#[cfg(unix)]
+fn open_without_links(real: &Path, shown: &str) -> Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(NO_LINKS)
+        .open(real)
+        .map_err(|error| match (error.raw_os_error(), error.kind()) {
+            (Some(ELOOP), _) => escapes_root(shown),
+            (Some(ENXIO), _) => Refusal {
+                code: "invalid_path".to_owned(),
+                message: "Path is not a regular file".to_owned(),
+                expected: false,
+            },
+            (_, io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => missing(shown),
+            _ => denied_or(error),
+        })?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let opened = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+        if opened != real {
+            return Err(escapes_root(shown));
+        }
+    }
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_without_links(real: &Path, shown: &str) -> Result<File> {
+    stat_file(real, shown)?;
+    File::open(real).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => missing(shown),
+        _ => denied_or(error),
+    })
+}
+
+/// The file at `path`, which must stay inside `root` after links, opened once (see above), with the metadata of that
+/// handle. Only a regular file with one name: a hard link can be a file the agent may not read. `pinned`: `root` is a
+/// real path fixed earlier (a preview lease), so a link that now leads anywhere along it refuses the read.
+fn open_within(path: &Path, shown: &str, root: &str, pinned: bool) -> Result<(File, Metadata)> {
+    let real_root =
         real_dir(Path::new(root), "Root path").map_err(|refusal| match refusal.code.as_str() {
             "ENOENT" => missing(shown),
             _ => refusal,
         })?;
+    // Windows paths come back as `\\?\C:\...`, so there it would never match. No Windows sandbox hides a file.
+    if cfg!(unix) && pinned && real_root != Path::new(root) {
+        return refuse(
+            "invalid_path",
+            format!("Root path \"{root}\" changed: a link now leads somewhere along it"),
+        );
+    }
     let real = fs::canonicalize(path).map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => missing(shown),
         _ => denied_or(error),
     })?;
-    if !within(&root, &real) {
+    if !within(&real_root, &real) {
+        return Err(escapes_root(shown));
+    }
+    let file = open_without_links(&real, shown)?;
+    let info = file.metadata()?;
+    if info.is_dir() {
+        return refuse("invalid_path", "Path is a directory, not a file");
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::FileTypeExt::is_fifo(&info.file_type()) {
+        return refuse("invalid_path", "Path is a FIFO, not a file");
+    }
+    if !info.is_file() {
+        return refuse("invalid_path", "Path is not a regular file");
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&info) != 1 {
         return refuse(
             "invalid_path",
-            format!("Path \"{shown}\" escapes read root"),
+            format!("Path \"{shown}\" has more than one name (a hard link)"),
         );
     }
-    Ok(real)
+    Ok((file, info))
+}
+
+/// The first `size` bytes of `file`, its size when it was checked: a file that keeps growing can't use more memory.
+fn read_opened(file: &File, size: u64, shown: &str) -> Result<Vec<u8>> {
+    let mut contents = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+    file.take(size)
+        .read_to_end(&mut contents)
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => missing(shown),
+            _ => denied_or(error),
+        })?;
+    Ok(contents)
 }
 
 fn stat_file(path: &Path, shown: &str) -> Result<Metadata> {
@@ -359,20 +461,33 @@ fn read(request: &Value) -> Result<Value> {
             condition,
         );
     }
-    let path = readable(Path::new(shown), shown, root)?;
-    let info = stat_file(&path, shown)?;
-    #[cfg(unix)]
-    if std::os::unix::fs::FileTypeExt::is_fifo(&info.file_type()) {
-        // Reading a FIFO blocks until a writer appears.
-        return refuse("invalid_path", "Path is a FIFO, not a file");
-    }
-    if info.len() > limit {
-        return Err(too_large("File", info.len(), limit));
-    }
-    let contents = fs::read(&path).map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound => missing(shown),
-        _ => denied_or(error),
-    })?;
+    let (contents, info) = match root {
+        Some(root) => {
+            let (file, info) =
+                open_within(Path::new(shown), shown, root, flag(request, "pinnedRoot"))?;
+            if info.len() > limit {
+                return Err(too_large("File", info.len(), limit));
+            }
+            (read_opened(&file, info.len(), shown)?, info)
+        }
+        // No root: nothing to stay inside, so the path is read as named.
+        None => {
+            let info = stat_file(Path::new(shown), shown)?;
+            #[cfg(unix)]
+            if std::os::unix::fs::FileTypeExt::is_fifo(&info.file_type()) {
+                // Reading a FIFO blocks until a writer appears.
+                return refuse("invalid_path", "Path is a FIFO, not a file");
+            }
+            if info.len() > limit {
+                return Err(too_large("File", info.len(), limit));
+            }
+            let contents = fs::read(shown).map_err(|error| match error.kind() {
+                io::ErrorKind::NotFound => missing(shown),
+                _ => denied_or(error),
+            })?;
+            (contents, info)
+        }
+    };
     Ok(file_reply(
         &contents,
         shown,
@@ -478,17 +593,8 @@ fn read_relative(request: &Value) -> Result<Value> {
     let path = segments
         .iter()
         .fold(PathBuf::from(root), |path, segment| path.join(segment));
-    let path = readable(&path, relative, Some(root))?;
-    let info = stat_file(&path, relative)?;
-    #[cfg(unix)]
-    if std::os::unix::fs::FileTypeExt::is_fifo(&info.file_type()) {
-        // Reading a FIFO blocks until a writer appears.
-        return refuse("invalid_path", "Path is a FIFO, not a file");
-    }
-    let contents = fs::read(&path).map_err(|error| match error.kind() {
-        io::ErrorKind::NotFound => missing(relative),
-        _ => denied_or(error),
-    })?;
+    let (file, info) = open_within(&path, relative, root, false)?;
+    let contents = read_opened(&file, info.len(), relative)?;
     Ok(file_reply(
         &contents,
         relative,
@@ -502,8 +608,10 @@ fn read_relative(request: &Value) -> Result<Value> {
 /// `host.file_metadata`.
 fn metadata(request: &Value) -> Result<Value> {
     let shown = absolute(request, "path", "Path")?;
-    let path = readable(Path::new(shown), shown, root(request)?)?;
-    let info = stat_file(&path, shown)?;
+    let info = match root(request)? {
+        Some(root) => open_within(Path::new(shown), shown, root, false)?.1,
+        None => stat_file(Path::new(shown), shown)?,
+    };
     Ok(json!({"path": shown, "modifiedAtMs": modified_ms(&info), "sizeBytes": info.len()}))
 }
 
@@ -1133,4 +1241,32 @@ fn sha256_hex(data: &[u8]) -> String {
         }
     }
     h.iter().map(|word| format!("{word:08x}")).collect()
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    /// A folder or file swapped for a link after the real path was checked: the open itself refuses it.
+    #[test]
+    fn the_open_refuses_a_link_anywhere_in_the_path() {
+        let base = std::env::temp_dir().join(format!("cloudroom-fs-open-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("outside")).unwrap();
+        let base = fs::canonicalize(&base).unwrap();
+        fs::write(base.join("outside/f.txt"), "SECRET").unwrap();
+        symlink(base.join("outside"), base.join("folder")).unwrap();
+        symlink(base.join("outside/f.txt"), base.join("leaf.txt")).unwrap();
+        for swapped in ["folder/f.txt", "leaf.txt"] {
+            let refused = open_without_links(&base.join(swapped), swapped).unwrap_err();
+            assert!(
+                refused.message.contains("escapes read root"),
+                "{swapped}: {}",
+                refused.message
+            );
+        }
+        assert!(open_without_links(&base.join("outside/f.txt"), "f.txt").is_ok());
+        fs::remove_dir_all(&base).unwrap();
+    }
 }

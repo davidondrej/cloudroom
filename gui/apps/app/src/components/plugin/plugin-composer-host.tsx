@@ -28,6 +28,8 @@ export interface PluginComposerHost {
   /** Only edits of one message have this: their draft is gone once they end. Any other draft stays. */
   isOpen?(): boolean;
   focus(): void;
+  /** Uploads files into this draft, like dropping them on the box. */
+  attachFiles?(files: File[]): Promise<void>;
   submit?(
     options: ExperimentalComposerSubmitOptions,
     pluginSubmission: { pluginId: string; data: JsonValue } | undefined,

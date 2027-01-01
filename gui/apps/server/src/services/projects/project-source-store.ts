@@ -7,6 +7,7 @@ import { COMMAND_TIMEOUT_MS } from "../../constants.js";
 import { ApiError } from "../../errors.js";
 import type { CommandResultSideEffectsDeps } from "../../internal/command-result-side-effects.js";
 import { callHostRetryableOnlineRpc } from "../hosts/online-rpc.js";
+import { weakMapGetOrCreate } from "../lib/per-db-registry.js";
 
 export type RegisteredProjectSource = ReturnType<typeof createProjectSource>;
 
@@ -143,12 +144,7 @@ const trackersByDb = new WeakMap<DbHandle, HostSourceSetupTracker>();
 export function pendingSourceRegistryForDb(
   db: DbHandle,
 ): HostSourceSetupTracker {
-  let tracker = trackersByDb.get(db);
-  if (!tracker) {
-    tracker = new HostSourceSetupTracker();
-    trackersByDb.set(db, tracker);
-  }
-  return tracker;
+  return weakMapGetOrCreate(trackersByDb, db, () => new HostSourceSetupTracker());
 }
 
 export function hasPendingProjectSourceSetupOnHost(

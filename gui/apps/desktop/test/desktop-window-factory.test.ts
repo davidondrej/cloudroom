@@ -80,7 +80,7 @@ class FakeDesktopWindowWebContents implements DesktopWindowWebContents {
   > = [];
   public readonly replacedMisspellings: string[] = [];
   public windowOpenHandler: DesktopWindowOpenHandler | null = null;
-  public readonly zoomFactors: number[] = [];
+  public zoomFactor = 1;
   public url = "";
 
   constructor(id: number) {
@@ -149,7 +149,7 @@ class FakeDesktopWindowWebContents implements DesktopWindowWebContents {
   }
 
   setZoomFactor(factor: number): void {
-    this.zoomFactors.push(factor);
+    this.zoomFactor = factor;
   }
 }
 
@@ -266,6 +266,10 @@ class FakeDesktopWindow implements DesktopBrowserWindow {
     }
   }
 
+  minimize(): void {
+    this.minimized = true;
+  }
+
   restore(): void {
     this.minimized = false;
   }
@@ -275,6 +279,10 @@ class FakeDesktopWindow implements DesktopBrowserWindow {
   }
 
   show(): void {
+    this.shown = true;
+  }
+
+  showInactive(): void {
     this.shown = true;
   }
 }
@@ -344,8 +352,8 @@ describe("desktop window factory", () => {
     });
     expect(createdWindows[0]?.loadedUrls).toEqual(["http://127.0.0.1:38886"]);
     expect(createdWindows[1]?.loadedUrls).toEqual(["http://127.0.0.1:38886"]);
-    expect(createdWindows[0]?.webContents.zoomFactors).toEqual([1]);
-    expect(createdWindows[1]?.webContents.zoomFactors).toEqual([1]);
+    expect(createdWindows[0]?.webContents.zoomFactor).toBe(1);
+    expect(createdWindows[1]?.webContents.zoomFactor).toBe(1);
     expect(runtimeSupervisorInvocations).toBe(1);
 
     await factory.persistOpenWindows();
@@ -377,6 +385,33 @@ describe("desktop window factory", () => {
         stateKey: "window-second",
       },
     ]);
+  });
+
+  it("keeps the user's zoom when reloading the app on a new port", async () => {
+    const tempDir = await createTempDir();
+    const factory = createDesktopWindowFactory({
+      browserWindowCreator: { create: (options) => new FakeDesktopWindow({ options }) },
+      createWindowStateKey: () => "second",
+      displayWorkAreas: [{ height: 900, width: 1440, x: 0, y: 0 }],
+      icon: undefined,
+      isLinuxFrameless: false,
+      isLinuxTransparent: false,
+      isMac: false,
+      isQuitting: () => false,
+      openExternalUrl() {},
+      preloadPath: "/tmp/preload.cjs",
+      userDataPath: tempDir.path,
+    });
+    const window = (await factory.createWindow({
+      initialUrl: "http://127.0.0.1:38886",
+      stateKey: null,
+    })) as FakeDesktopWindow;
+
+    await factory.loadUrl({ url: "http://127.0.0.1:38887" });
+    expect(window.webContents.zoomFactor).toBe(1);
+    window.webContents.setZoomFactor(1.44);
+    await factory.loadUrl({ url: "http://127.0.0.1:38888" });
+    expect(window.webContents.zoomFactor).toBe(1.44);
   });
 
   it("allocates distinct state keys for concurrent implicit windows", async () => {
@@ -592,6 +627,7 @@ describe("desktop window factory", () => {
         return "transparent-linux-window";
       },
       displayWorkAreas: [{ height: 900, width: 1440, x: 0, y: 0 }],
+      backgroundColor: () => "#101010",
       icon: undefined,
       isLinuxTransparent: true,
       isMac: false,
@@ -609,6 +645,39 @@ describe("desktop window factory", () => {
     expect(createdWindows[0]?.options.transparent).toBe(true);
     expect(createdWindows[0]?.options.backgroundColor).toBe("#00000000");
     expect(createdWindows[0]?.options).not.toHaveProperty("frame");
+  });
+
+  it("uses the configured theme backgroundColor when the window is not transparent", async () => {
+    const tempDir = await createTempDir();
+    const createdWindows: FakeDesktopWindow[] = [];
+    let dark = true;
+    const factory = createDesktopWindowFactory({
+      backgroundColor: () => (dark ? "#101010" : "#f4f4f4"),
+      browserWindowCreator: {
+        create(options) {
+          const browserWindow = new FakeDesktopWindow({ options });
+          createdWindows.push(browserWindow);
+          return browserWindow;
+        },
+      },
+      createWindowStateKey: () => `themed-${createdWindows.length}`,
+      displayWorkAreas: [{ height: 900, width: 1440, x: 0, y: 0 }],
+      icon: undefined,
+      isLinuxTransparent: false,
+      isMac: true,
+      isLinuxFrameless: false,
+      isQuitting: () => false,
+      openExternalUrl() {},
+      preloadPath: "/tmp/preload.cjs",
+      userDataPath: tempDir.path,
+    });
+
+    await factory.createWindow({ initialUrl: null, stateKey: null });
+    dark = false;
+    await factory.createWindow({ initialUrl: null, stateKey: null });
+
+    expect(createdWindows[0]?.options.backgroundColor).toBe("#101010");
+    expect(createdWindows[1]?.options.backgroundColor).toBe("#f4f4f4");
   });
 
   it("removes the native window frame when requested on Linux", async () => {

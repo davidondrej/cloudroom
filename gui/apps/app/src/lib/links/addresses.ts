@@ -37,18 +37,27 @@ export function isLocalOnlyUrl(url: string): boolean {
 export const isCloudPreviewUrl = (url: string): boolean =>
   /^p\d+-[\da-f]{8}\.localhost$/u.test(parseUrl(url)?.hostname ?? "");
 
+/** A sandbox preview link the way the agent in that sandbox knows it: `http://localhost:5173/about`. */
+export const sandboxPreviewAddress = (url: string): string =>
+  url.replace(
+    /^https?:\/\/p(\d+)-[\da-f]{8}\.localhost(?::\d+)?/u,
+    "http://localhost:$1",
+  );
+
 /** Root addresses only: a site goes online whole, so a link to one page of it doesn't count. */
 const LOCAL_ROOT_LINK =
   /https?:\/\/(?:(?:[\w-]+\.)*localhost|127\.0\.0\.1):\d+(?!\d|\/[\w~@%-]|\/?[?#][\w/])/giu;
 
-export function localPages(text = "", cloud?: boolean): string[] {
-  // Links inside code aren't links in the rendered reply. Only an equally long run of
-  // backticks closes one. Inline code stays on its line, an unclosed fence runs to the end.
-  const prose = text.replace(
+/** Links inside code aren't links in the rendered reply. Only an equally long run of
+ *  backticks closes one. Inline code stays on its line, an unclosed fence runs to the end. */
+const withoutCode = (text: string): string =>
+  text.replace(
     /(?<!`)(`+)(?!`)(?:(?:(?<=```)[^]*?|.*?)(?<!`)\1(?!`)|(?<=```)[^]*)/gu,
     "",
   );
-  const pages = new Set(prose.match(LOCAL_ROOT_LINK));
+
+export function localPages(text = "", cloud?: boolean): string[] {
+  const pages = new Set(withoutCode(text).match(LOCAL_ROOT_LINK));
   return [...pages]
     .filter(
       (url) =>
@@ -57,6 +66,15 @@ export function localPages(text = "", cloud?: boolean): string[] {
     )
     .slice(0, 5);
 }
+
+/** A site on Cloudroom Hosting, by its root address, without a slash at the end. */
+const HOSTED_ROOT_LINK =
+  /https:\/\/[a-z\d-]+\.cloudroom\.page(?![\w-]|:\d|\.\w|\/[\w~@%-]|\/?[?#][\w/])/gu;
+
+export const hostedPages = (text = ""): string[] =>
+  text.includes(".cloudroom.page")
+    ? [...new Set(withoutCode(text).match(HOSTED_ROOT_LINK))]
+    : [];
 
 /** Private, link-local, carrier, benchmark, multicast and reserved ranges. */
 const PRIVATE_IPV4_RANGES: [network: string, bits: number][] = [
@@ -113,12 +131,13 @@ export function resolveBrowserAddressInput(rawInput: string): string | null {
   return `https://www.google.com/search?q=${encodeURIComponent(typed)}`;
 }
 
+/** Plain HTTP is only a risk when the page comes over a network, so not on localhost. */
 export function getBrowserUrlSecurity(
   url: string,
 ): "none" | "secure" | "insecure" {
   const protocol = parseUrl(url)?.protocol;
   if (protocol === "https:") return "secure";
-  return protocol === "http:" ? "insecure" : "none";
+  return protocol === "http:" && !isLocalOnlyUrl(url) ? "insecure" : "none";
 }
 
 export const getBrowserUrlHost = (url: string): string =>

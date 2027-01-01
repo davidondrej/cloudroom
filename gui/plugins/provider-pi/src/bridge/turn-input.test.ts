@@ -132,6 +132,26 @@ it("preserves text chunks, local files, and local images", () => {
   }
 });
 
+it("uses the image bytes before the filename when labeling attachments", () => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-mime-"));
+  try {
+    const png = join(dir, "download.jpg");
+    const unknown = join(dir, "other.jpg");
+    writeFileSync(png, Buffer.from("89504e470d0a1a0a", "hex"));
+    writeFileSync(unknown, "unknown");
+    const prompt = extractPiPromptInput([
+      { type: "localImage", path: png },
+      { type: "localImage", path: unknown },
+    ]);
+    expect(prompt?.images.map((image) => image.mimeType)).toEqual([
+      "image/png",
+      "image/jpeg",
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it("distinguishes an image-only prompt from empty input", () => {
   const workspaceDir = mkdtempSync(join(tmpdir(), "bb-pi-image-input-"));
   try {

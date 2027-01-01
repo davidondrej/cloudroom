@@ -15,6 +15,7 @@ import {
   roomDesktopBrowserTargetSchema,
   roomDesktopBrowserControlStateSchema,
   roomDesktopBrowserRevealRequestSchema,
+  roomDesktopPageToolsMessageSchema,
   type RoomDesktopBrowserControlState,
   type RoomDesktopBrowserRevealRequest,
   roomDesktopInfoSchema,
@@ -36,6 +37,7 @@ import {
   type RoomDesktopInfoUnsubscribe,
   type RoomDesktopOpenLinkHandler,
   type RoomDesktopOpenNewTabHandler,
+  type RoomDesktopPageToolsMessage,
   type RoomDesktopTheme,
   type RoomDesktopWindowState,
   type RoomDesktopWindowStateChangeHandler,
@@ -68,9 +70,12 @@ import {
   ROOM_DESKTOP_BROWSER_GO_FORWARD_CHANNEL,
   ROOM_DESKTOP_BROWSER_NAVIGATE_CHANNEL,
   ROOM_DESKTOP_BROWSER_OPEN_TAB_CHANNEL,
+  ROOM_DESKTOP_BROWSER_REFRESH_IF_CHANGED_CHANNEL,
   ROOM_DESKTOP_BROWSER_RELOAD_CHANNEL,
   ROOM_DESKTOP_BROWSER_SCOPED_OPEN_TAB_CHANNEL,
+  ROOM_DESKTOP_BROWSER_PAGE_TOOLS_CHANNEL,
   ROOM_DESKTOP_BROWSER_SET_BOUNDS_CHANNEL,
+  ROOM_DESKTOP_BROWSER_SET_PAGE_TOOLS_CHANNEL,
   ROOM_DESKTOP_BROWSER_SET_VISIBLE_CHANNEL,
   ROOM_DESKTOP_BROWSER_SET_VISIBLE_WITHOUT_FOCUS_CHANNEL,
   ROOM_DESKTOP_BROWSER_SNAPSHOT_CHANNEL,
@@ -212,6 +217,9 @@ const browserScopedOpenTabListeners =
   new Set<RoomDesktopBrowserScopedOpenTabHandler>();
 const browserFocusListeners = new Set<RoomDesktopBrowserFocusHandler>();
 const browserSnapshotListeners = new Set<RoomDesktopBrowserSnapshotHandler>();
+const browserPageToolsListeners = new Set<
+  (message: RoomDesktopPageToolsMessage) => void
+>();
 const browserFindResultListeners = new Set<RoomDesktopBrowserFindResultHandler>();
 const closeWindowRequestListeners =
   new Set<RoomDesktopCloseWindowRequestHandler>();
@@ -307,6 +315,9 @@ const roomBrowserApi: RoomDesktopBrowserApi = {
   reload(tabId): void {
     ipcRenderer.send(ROOM_DESKTOP_BROWSER_RELOAD_CHANNEL, { tabId });
   },
+  refreshIfChanged(tabId): void {
+    ipcRenderer.send(ROOM_DESKTOP_BROWSER_REFRESH_IF_CHANGED_CHANNEL, { tabId });
+  },
   stop(tabId): void {
     ipcRenderer.send(ROOM_DESKTOP_BROWSER_STOP_CHANNEL, { tabId });
   },
@@ -345,6 +356,12 @@ const roomBrowserApi: RoomDesktopBrowserApi = {
   },
   async captureStill(tabId) {
     return z.string().nullable().parse(await ipcRenderer.invoke(ROOM_DESKTOP_BROWSER_STILL_CHANNEL, { tabId }));
+  },
+  setPageTools(request): void {
+    ipcRenderer.send(ROOM_DESKTOP_BROWSER_SET_PAGE_TOOLS_CHANNEL, request);
+  },
+  onPageTools(listener): RoomDesktopBrowserUnsubscribe {
+    return addListener(browserPageToolsListeners, listener);
   },
   findInPage(request): void {
     ipcRenderer.send(ROOM_DESKTOP_BROWSER_FIND_IN_PAGE_CHANNEL, request);
@@ -616,6 +633,12 @@ forwardParsed(
   ROOM_DESKTOP_BROWSER_SNAPSHOT_CHANNEL,
   roomDesktopBrowserSnapshotSchema,
   browserSnapshotListeners,
+);
+
+forwardParsed(
+  ROOM_DESKTOP_BROWSER_PAGE_TOOLS_CHANNEL,
+  roomDesktopPageToolsMessageSchema,
+  browserPageToolsListeners,
 );
 
 forwardParsed(

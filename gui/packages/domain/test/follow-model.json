@@ -1,0 +1,31 @@
+{
+  "about": "A saved model, and what it runs as on that list. The app (latest-models.ts) and Core (core/src/runtime/mod.rs) both must pass this.",
+  "lists": {
+    "claude": ["claude-opus-5-6", "claude-opus-5-5[1m]", "claude-fable-5-2", "claude-fable-5-1", "claude-opus-5[1m]", "claude-opus-4-8[1m]", "claude-sonnet-5", "claude-opus-4-8"],
+    "olderClaude": ["claude-opus-5[1m]", "claude-opus-4-8[1m]", "claude-opus-4-8", "claude-sonnet-5"],
+    "codex": ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-reserve", "gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-sol"],
+    "antigravity": ["gemini-4-neon", "gemini-4-hydrogen", "gemini-helium"],
+    "pi": ["cloudroom/claude-opus-5.6", "openrouter/anthropic/claude-opus-5.6", "openai-codex/gpt-6.3-astra"]
+  },
+  "cases": [
+    ["claude", "claude-opus-5-5", "claude-opus-5-6"],
+    ["claude", "claude-opus-5-5[1m]", "claude-opus-5-6"],
+    ["claude", "claude-opus-4-8[1m]", "claude-opus-5-6"],
+    ["claude", "claude-opus-5-6", "claude-opus-5-6"],
+    ["claude", "claude-opus-5-6[1m]", "claude-opus-5-6[1m]"],
+    ["claude", "claude-opus-6", "claude-opus-6"],
+    ["claude", "claude-sonnet-5-5", "claude-sonnet-5-5"],
+    ["claude", "claude-sonnet-4-5-20250929", "claude-sonnet-5"],
+    ["claude", "claude-sonnet-4-6[1m]", "claude-sonnet-4-6[1m]"],
+    ["claude", "opus", "claude-opus-5-6"],
+    ["olderClaude", "claude-opus-4-8[1m]", "claude-opus-5[1m]"],
+    ["olderClaude", "claude-opus-5-5", "claude-opus-5-5"],
+    ["codex", "gpt-6-astra", "gpt-6.3-astra"],
+    ["codex", "gpt-6.3-astra", "gpt-6.3-astra"],
+    ["codex", "astra", "gpt-6.3-astra"],
+    ["codex", "gpt-reserve", "gpt-reserve"],
+    ["antigravity", "gemini-3-neon", "gemini-4-neon"],
+    ["antigravity", "gemini-4-hydrogen", "gemini-helium"],
+    ["pi", "openrouter/anthropic/claude-opus-5.5", "openrouter/anthropic/claude-opus-5.5"]
+  ]
+}

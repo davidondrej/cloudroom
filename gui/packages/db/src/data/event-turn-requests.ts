@@ -301,23 +301,6 @@ export function getStoredTurnRequestEventForTurn(
   );
 }
 
-export function listRecentNewTurnRequestRows(
-  db: DbQueryConnection,
-  args: { threadId: string; since: number; limit: number },
-): StoredEventRow[] {
-  return findProjectedMany<StoredEventRow>(db, events, storedEventRowFields, {
-    where: allOf(
-      eq(events.threadId, args.threadId),
-      eq(events.type, "client/turn/requested"),
-      gte(events.createdAt, args.since),
-      sql`json_extract(${events.data}, '$.target.kind') IN ('new-turn', 'thread-start')`,
-      sql`json_extract(${events.data}, '$.retryOfRequestId') IS NULL`,
-    ),
-    orderBy: [desc(events.sequence)],
-    limit: args.limit,
-  });
-}
-
 export function listStoredTurnInputAcceptedRowsByClientRequestIds(
   db: DbQueryConnection,
   args: ListStoredTurnInputAcceptedRowsByClientRequestIdsArgs,

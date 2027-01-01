@@ -192,9 +192,14 @@ const raw = String.raw;
 // Keys with a known start. Each also matches unfinished at the end of the text, so a key is covered while it streams in.
 const TOKENS = [
   raw`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)`,
-  raw`\b(?:(?:sk|rk|pk)_(?:live|test)_|sk-|github_pat_|glpat-|xox[abeprs]-|cr[km]_|xai-|sb_secret_|whsec_|polar_(?:oat|pat)_|tskey-)(?:[\w.-]{12,}|[\w.-]*$)`,
-  // After these starts a key is letters and digits only, unlike npm_package_version or hf_hub_download.
-  raw`\b(?:gh[pousr]_|npm_|hf_|gsk_|sbp_)(?:[A-Za-z0-9]{20,}|[A-Za-z0-9]*$)`,
+  raw`\b(?:(?:sk|rk|pk)_(?:live|test)_|sk-|github_pat_|gl(?:pat|rt|dt|ptt|cbt)-|xox[abeprs]-|xapp-|cr[km]_|xai-|sb_secret_|whsec_|tskey-|GOCSPX-|dckr_[op]at_|pscale_(?:tkn|pw|oauth)_|pypi-AgE|xkeysib-|hvs\.)(?:[\w.-]{12,}|[\w.-]*$)`,
+  // After these starts a key is letters and digits only, unlike npm_package_version or hf_hub_download. An unfinished
+  // one that reads as a word, like sk_utils, stays.
+  raw`\b(?:gh[pousr]_|npm_|hf_|gsk_|sbp_|sk_|polar_[a-z]{2,3}_(?:[a-z]_)?|vc[piark]_|ph[xs]_|lin_api_|ntn_|pplx-|rpa_|sntryu_|shp(?:at|ca|pa|ss)_|do[opr]_v1_)(?:[A-Za-z0-9]{20,}|(?![a-z]*$)[A-Za-z0-9]*$)`,
+  raw`\b(?:cf(?:k|ut|at|oat|ast)|r8|glsa)_(?:[\w-]{30,}|(?![a-z_-]*$)[\w-]*$)`,
+  raw`\bsntrys_[\w+/=-]{12,}`,
+  // A webhook's link lets anyone post, so it is a key itself.
+  raw`\b(?:discord(?:app)?\.com/api/(?:v\d+/)?webhooks/\d+|hooks\.slack\.com/(?:services|workflows|triggers))/[\w/-]+`,
   raw`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`,
   raw`\bAIza[\w-]{30,}`,
   raw`\bSG\.[\w-]{16,}\.[\w-]{16,}`,

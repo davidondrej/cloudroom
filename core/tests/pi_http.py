@@ -1,7 +1,10 @@
 """Shared Rust HTTP lifecycle with mixed Codex/Pi protocol fixtures and no database."""
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import time
@@ -336,6 +339,20 @@ class MixedHarnessTests(unittest.TestCase):
             self.assertEqual(session['reasoning'], 'high')
             self.assertEqual(session['state'], 'idle')
 
+    def test_pi_child_reports_output_limit_and_can_continue(self):
+        body = {'request_id': 'kid', 'parent_session': 'cr_codex', 'harness': 'pi', 'prompt': 'output-limit'}
+        child = self.service.request('POST', '/v1/sessions', body, 202)['session_id']
+        notice = f'notice_{child}_task_kid'
+        until(lambda: notice in self.service.session('cr_codex')['receipts'], 'parent notice', 10)
+        failed = self.service.session(child)['receipts']['task_kid']
+        self.assertEqual(failed['state'], 'failed')
+        self.assertIn('output token limit', failed.get('error') or '')
+        self.assertIn(failed['error'], self.service.session('cr_codex')['receipts'][notice]['input']['text'])
+
+        self.service.request('POST', f'/v1/sessions/{child}/prompts', {'request_id': 'again', 'text': 'continue'}, 202)
+        until(lambda: self.service.session(child)['receipts']['again']['state'] == 'completed', 'continued', 10)
+        self.assertIsNone(self.service.session(child)['receipts']['again'].get('error'))
+
     def test_pi_child_is_core_owned_and_replayed_without_a_gui(self):
         self.send('pi', 'parent', 'child')
         self.settled('pi', 'parent')
@@ -443,6 +460,35 @@ class MixedHarnessTests(unittest.TestCase):
         until(lambda:self.service.session('cr_pi')['receipts'][key]['state']=='completed','ran '+key,30)
         return json.loads(json.loads(Path(self.service.session('cr_pi')['native_path']).read_text().splitlines()[-1])['message']['content'][0]['text'])
 
+    def test_child_without_computer_access_skips_the_picker(self):
+        from workspaces import WorkspaceTests
+        api = WorkspaceTests.api(self)
+        def run(key):
+            # Two older helpers checked in without standby streams.
+            for device in ['a'*32, 'b'*32]:
+                self.service.request('GET',f'/v1/mac/jobs?device={device}',None,403)
+            connection,_ = self.service.stream('cr_pi',headers={'x-cloudroom-computer-pick':'1'})
+            self.addCleanup(connection.close)
+            self.send('pi',key,f"run computer {self.root/'mac.sock'}")
+            def card():
+                return next((r['data'] for r in self.service.records('cr_pi') if r['kind']=='computer_pick'),None)
+            until(lambda:card() or self.service.session('cr_pi')['receipts'][key]['state']=='completed','picker or refusal',10)
+            return card()
+
+        api.allow_mac = False
+        self.previews()
+        self.assertIsNone(run('sub_denied'))
+        self.assertIn('no access to the user',self.ran('sub_denied')['error'])
+
+        # A fresh Core with --secrets none --allow-mac still asks.
+        self.service.stop()
+        api.allow_mac = True
+        self.start()
+        card = run('sub_allowed')
+        self.assertEqual(card['state'],'open')
+        self.service.request('POST',f"/v1/sessions/cr_pi/computer/{card['id']}",{},202)
+        self.settled('pi','sub_allowed')
+
     def test_switching_computers_answers_the_open_card(self):
         # Two computers run the real helper; the agent itself calls Core (pi_fixture.py).
         paired = self.previews()
@@ -506,6 +552,43 @@ class MixedHarnessTests(unittest.TestCase):
         finally:
             for helper in helpers: helper.kill(); helper.wait()
             if connection: connection.close()
+
+    def test_a_preview_tunnel_rides_in_websocket_frames_behind_a_relay(self):
+        # #3896: the relay in front of a user's VPS carries only WebSocket messages and answers the handshake itself. With
+        # Sec-WebSocket-Key the tunnel's bytes ride in frames, and Core's refusal is a close with 4000 + its status.
+        self.previews()
+        device = 'c' * 32
+        self.service.request('POST', '/v1/previews/device', {'device': device, 'public_key': 'ssh-ed25519 ' + 'A' * 68})
+        app = socket.create_server(('127.0.0.1', 0)); port = app.getsockname()[1]
+        generation = self.service.request('POST', '/v1/previews', {'port': port})['generation']
+        def tunnel():
+            key = base64.b64encode(os.urandom(16)).decode()
+            mac = socket.create_connection(tuple(self.service.address.rsplit(':', 1)), timeout=10)
+            mac.sendall(f"GET /v1/previews/{port}/tunnel?device={device} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+                        f"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: {key}\r\nAuthorization: Bearer {self.env['CLOUDROOM_TOKEN']}\r\n\r\n".encode())
+            head = b''
+            while b'\r\n\r\n' not in head: head += mac.recv(1)
+            accept = base64.b64encode(hashlib.sha1((key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+            self.assertIn(f'sec-websocket-accept: {accept}\r\n', head.decode())
+            return mac
+        def message(mac):
+            first, size = mac.recv(1)[0], mac.recv(1)[0]
+            data = b''
+            while len(data) < size: data += mac.recv(size - len(data))
+            return first & 15, data
+        mac, mask = tunnel(), os.urandom(4)
+        mac.sendall(bytes([0x82, 0x84]) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(b'ping')))
+        while (served := app.accept()[0]).recv(4) != b'ping': served.close()  # Registration's own check came first.
+        served.sendall(b'pong'); self.assertEqual(message(mac), (2, b'pong'))
+        served.close(); self.assertEqual(message(mac), (8, (1000).to_bytes(2, 'big')))
+        mac.close(); app.close()
+        with tunnel() as mac:
+            self.assertEqual(message(mac)[1][:2], (4409).to_bytes(2, 'big'))  # Nothing listens on the port.
+        # The stage a tunnel stopped at reaches the agent; anything but a short plain line is refused.
+        report = {'device': device, 'port': port, 'generation': generation, 'local_port': None}
+        self.service.request('POST', '/v1/previews/report', {**report, 'error': 'Tunnel unavailable: the tunnel request got HTTP 502'})
+        self.assertEqual(self.service.request('GET', f'/v1/previews/{port}')['message'], 'Tunnel unavailable: the tunnel request got HTTP 502')
+        self.service.request('POST', '/v1/previews/report', {**report, 'error': 'Tunnel unavailable: \x1b[31m'}, 409)
 
 def computer(url, token, folder, device, name, system):
     """The real helper as one computer with a made-up name: full access, no website."""

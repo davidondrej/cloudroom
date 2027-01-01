@@ -8,7 +8,7 @@ import {
 } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { ThreadTimelineViewRow } from "@cloudroom/thread-view";
-import { Icon } from "@cloudroom/shared-ui/icon";
+import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   Tooltip,
@@ -96,8 +96,73 @@ const press = (act: () => void) => ({
   },
 });
 
-/** "Out of memory · Double it" on a command our server killed (docs/scopes/sandboxes.md, "Killed commands offer more
- *  memory"). The click is the approval: no card follows (David, 2026-12-25). So the price shows before it. */
+/** What went wrong on the left, a button on the right (David, 2026-12-27). The click is the approval: no card follows
+ *  (David, 2026-12-25). So the note says before it what it does and costs. */
+export function ResizeChip({
+  icon,
+  problem,
+  button,
+  buttonLabel,
+  title,
+  note,
+  onAnswer,
+  className,
+}: {
+  icon: IconName;
+  problem: string;
+  button: ReactNode;
+  buttonLabel: string;
+  title: string;
+  note: string;
+  onAnswer: (action: "accepted" | "dismissed") => void;
+  className?: string;
+}) {
+  return (
+    <span
+      className={cn(
+        "group/resize inline-flex shrink-0 items-center gap-0.5",
+        className,
+      )}
+    >
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span className="inline-flex h-5 items-center overflow-hidden rounded-md bg-attention/12 text-[color-mix(in_oklab,var(--attention)_62%,black)] animate-in fade-in-0 duration-300 motion-reduce:animate-none dark:text-attention/90">
+            <span className="inline-flex items-center gap-1.5 pr-2 pl-1.5">
+              <Icon name={icon} className="size-3.5" aria-hidden />
+              {/* A phone has no room for it next to the command. */}
+              <span className="max-sm:hidden">{problem}</span>
+            </span>
+            <span
+              {...press(() => onAnswer("accepted"))}
+              aria-label={buttonLabel}
+              className="inline-flex h-full cursor-pointer items-center bg-attention/25 px-2 font-medium transition-colors hover:bg-attention/40 focus-visible:bg-attention/40 focus-visible:outline-none dark:text-attention"
+            >
+              {button}
+            </span>
+          </span>
+        </TooltipTrigger>
+        <TooltipContent
+          side="bottom"
+          align="start"
+          className="max-w-64 rounded-lg border border-menu-border bg-menu-surface p-3 text-popover-foreground shadow-menu"
+        >
+          <p className="font-medium">{title}</p>
+          <p className="mt-1 text-muted-foreground">{note}</p>
+        </TooltipContent>
+      </Tooltip>
+      <span
+        {...press(() => onAnswer("dismissed"))}
+        aria-label="Dismiss"
+        className="flex size-5 cursor-pointer items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none group-hover/resize:opacity-100 pointer-coarse:opacity-100"
+      >
+        <Icon name="X" className="size-3" aria-hidden />
+      </span>
+    </span>
+  );
+}
+
+/** "Out of memory | Click to double" on a command our server killed (docs/scopes/sandboxes.md, "Killed commands offer
+ *  more memory"). */
 export function MemoryOffer({
   threadId,
   offer,
@@ -141,49 +206,23 @@ export function MemoryOffer({
   };
 
   return (
-    <span
-      className={cn(
-        "group/memory inline-flex shrink-0 items-center gap-0.5",
-        className,
-      )}
-    >
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <span
-            {...press(() => void answer("accepted"))}
-            className="inline-flex h-5 cursor-pointer items-center gap-1.5 rounded-md bg-attention/12 px-1.5 text-[color-mix(in_oklab,var(--attention)_62%,black)] transition-colors animate-in fade-in-0 duration-300 hover:bg-attention/20 focus-visible:bg-attention/20 focus-visible:outline-none motion-reduce:animate-none dark:text-attention/90"
-          >
-            <Icon name="Memory" className="size-3.5" aria-hidden />
-            <span className="pointer-coarse:hidden">
-              Out of memory · <span className="font-medium">Double it</span>
-            </span>
-            {/* A touch screen has no hover, so no note with the price. */}
-            <span className="hidden text-xs pointer-coarse:inline">
-              <span className="font-medium">Double memory</span> · {price}{" "}
-              credits/h
-            </span>
+    <ResizeChip
+      icon="Memory"
+      problem="Out of memory"
+      button={
+        <>
+          <span className="pointer-coarse:hidden">Click to double</span>
+          {/* A touch screen has no hover, so no note with the price. */}
+          <span className="hidden pointer-coarse:inline">
+            Double · {price} credits/h
           </span>
-        </TooltipTrigger>
-        <TooltipContent
-          side="bottom"
-          align="start"
-          className="max-w-64 rounded-lg border border-menu-border bg-menu-surface p-3 text-popover-foreground shadow-menu"
-        >
-          <p className="font-medium">The command needed more memory</p>
-          <p className="mt-1 text-muted-foreground">
-            Give this thread {offer.gb} GB, for {price} credits an hour while
-            it&apos;s awake. The sandbox restarts when the agent stops. Your
-            files and chat stay.
-          </p>
-        </TooltipContent>
-      </Tooltip>
-      <span
-        {...press(() => void answer("dismissed"))}
-        aria-label="Dismiss"
-        className="flex size-5 cursor-pointer items-center justify-center rounded text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none group-hover/memory:opacity-100 pointer-coarse:opacity-100"
-      >
-        <Icon name="X" className="size-3" aria-hidden />
-      </span>
-    </span>
+        </>
+      }
+      buttonLabel="Double the memory"
+      title="The command needed more memory"
+      note={`Give this thread ${offer.gb} GB, for ${price} credits an hour while it's awake. The sandbox restarts when the agent stops. Your files and chat stay.`}
+      onAnswer={(action) => void answer(action)}
+      className={className}
+    />
   );
 }

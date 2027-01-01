@@ -43,6 +43,27 @@ describe("experimental_scanPublicSdkOnly", () => {
     expect(scan.privateDependencies).toEqual([]);
   });
 
+  it("accepts scaffold imports but keeps testing helpers and escaping aliases out of plugin code", () => {
+    plant({
+      "tsconfig.json": '{"compilerOptions":{"paths":{"@/*":["./*"]}}}',
+      "server.ts": 'import "@cloudroom-dev/plugin-sdk";',
+      "server.test.ts": 'import "@cloudroom-dev/plugin-sdk/testing";',
+      "components/ui/button.tsx": "export const Button = 1;",
+      "app.tsx": `import "@cloudroom-dev/plugin-sdk/app";
+        import "@/components/ui/button";
+        import "@cloudroom-dev/plugin-sdk/testing";
+        import "@/../outside";`,
+    });
+    expect(scanPublicSdkOnly(packageRoot).violations).toEqual([
+      {
+        file: "app.tsx",
+        specifier: "@cloudroom-dev/plugin-sdk/testing",
+        reason: "outside-allowlist",
+      },
+      { file: "app.tsx", specifier: "@/../outside", reason: "outside-allowlist" },
+    ]);
+  });
+
   it("reports a private workspace import, a specifier outside the allowlist, and a testing subpath in plugin code", () => {
     plant({
       "server.ts": `import { events } from "@cloudroom/db";\nimport yaml from "yaml";\nimport "@cloudroom/plugin-sdk/testing";\n`,

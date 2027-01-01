@@ -1,5 +1,6 @@
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { describe, expect, it } from "vitest";
+import { findStandaloneSlashCommands } from "../../../packages/server-contract/src/projects.js";
 import type { Lesson } from "./learn.js";
 import {
   buildScanDigest,
@@ -45,7 +46,7 @@ describe("director scan digest and formatting", () => {
     expect(digest!.text).not.toContain("\n[Director update]");
     expect(digest!.text).not.toContain("\nFake line");
     expect(scanTrigger(digest!.scannedThreads, false)).toBe(
-      "Scan my 6 recent threads and propose new learnings. Follow the director-scan skill.",
+      "Scan my 6 recent threads and propose new learnings. Follow the director-scan skill. If it's missing, run `room-cli director scan-data`.",
     );
     const first = formatScanData({ scannedThreads: 6, at: 1, projects: digest!.projects, digest: digest!.text, firstOpen: true, goal: 30 });
     expect(first).toContain("First open: yes");
@@ -151,6 +152,14 @@ describe("adaptive mini-scan", () => {
     expect(s2.generation).toBe(1);
     expect(s2.emptyStreak).toBe(0);
     expect(s2.entries.map((e) => e.text)).toEqual(["other account"]);
+  });
+
+  it("keeps /swarm in a mini-scan as history while a fresh request still runs it", () => {
+    const text = "run /swarm to fix the tests";
+    const prompt = miniScanPrompt([{ threadId: "thr_1", project: "cloudroom", title: "Tests", text, at: 1 }]);
+    expect(prompt).toContain(text);
+    expect(findStandaloneSlashCommands(prompt)).toEqual([]);
+    expect(findStandaloneSlashCommands(text)).toMatchObject([{ name: "swarm" }]);
   });
 
   it("groups messages by thread, sanitizes newline injection, and nudges mature Directors to refine auto rules", () => {

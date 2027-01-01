@@ -334,6 +334,35 @@ describe("injected skill source discovery", () => {
     });
   });
 
+  it("walks an oversized skill only once unless dropping dependencies can help", async () => {
+    const userSkillsRootPath = await makeTempDir();
+    const root = await writeSkill({
+      rootPath: userSkillsRootPath,
+      name: "big",
+    });
+    const data = path.join(root, "data");
+    await mkdir(data);
+    for (let i = 0; i < 1000; i++) {
+      fs.writeFileSync(path.join(data, String(i)), "");
+    }
+    const { logger, warnings } = createCapturingLogger();
+    const scan = () =>
+      resolveInjectedSkillSources(logger, { userSkillsRootPath });
+    const reads = vi.spyOn(fs, "readdirSync");
+    try {
+      expect(scan()).toEqual([]);
+      expect(warnings[0]?.context).toMatchObject({
+        reason: expect.stringContaining("over the file limit"),
+      });
+      expect(reads.mock.calls.filter(([dir]) => dir === root)).toHaveLength(1);
+
+      await rename(data, path.join(root, "node_modules"));
+      expect(scan().map((source) => source.name)).toEqual(["big"]);
+    } finally {
+      reads.mockRestore();
+    }
+  });
+
   it("keeps small dependencies, drops them only from a too-big tree, and skips a skill still too big", async () => {
     const skillsRoot = await makeTempDir();
     // Sparse files: the walk only stats them, so the test stays fast.

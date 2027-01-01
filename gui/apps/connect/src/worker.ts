@@ -1,3 +1,4 @@
+import { MAX_SHARE_NAMES, isShareName } from "@cloudroom/domain/share-name";
 import { serveWithCache } from "./cache.js";
 import { OFFLINE_HEADER, messagePage, offlinePage, phoneSignInPage, reconnectingPage } from "./pages.js";
 import {
@@ -27,8 +28,11 @@ import {
   accountHandles,
   accountServers,
   cloudServer,
+  beginRetireMac,
   beginRevokeAllSessions,
+  beginRevokeMacSessions,
   beginRevokeSession,
+  claimShareName,
   sessionByToken,
   completeRevokeSessions,
   createAppCode,
@@ -42,6 +46,7 @@ import {
   deleteServerByCredential,
   deviceLabelFromUserAgent,
   endSession,
+  finishRetireMac,
   hasPhone,
   dropAppCode,
   redeemAppCode,
@@ -59,14 +64,16 @@ import {
   retireAccountServers,
   retireAccountVps,
   retireKey,
-  retireServer,
+  retireStaleMacs,
   serverByCredential,
   serverByHandle,
   serverById,
   sessionLookup,
   sessionWithServerLookup,
   setServerName,
+  shareByName,
   sha256Hex,
+  tunnelKey,
   type Server,
   type Session,
 } from "./store.js";
@@ -303,6 +310,8 @@ async function openComputer(request: Request, env: Env, ctx: ExecutionContext, s
   const label = self.name ?? "Mac";
   const created = await createMacSession(env.DB, target.id, self, label);
   if (created === null) return json({ error: "Unknown Mac." }, 401);
+  if (created === "off")
+    return json({ error: "That Mac is offline.", offline: true }, 409);
   if (!created.replaced) {
     notifySessionConnected(env, ctx, target.handle, { label, kind: "mac", at: Date.now() });
   }
@@ -588,6 +597,17 @@ async function register(request: Request, env: Env): Promise<Response> {
   const userId = await websiteUser(env, "/api/desktop/connect", authorization);
   if (userId === 401 || userId === 403) return json({ error: "Cloudroom rejected this Mac's sign-in." }, 401);
   if (userId === null) return json({ error: "Cloudroom could not verify this Mac. Try again soon." }, 503);
+  // Another account's row for this install, or this one's unfinished sign-out, ends first (#5633). Its retry finds it again.
+  for (const stale of await retireStaleMacs(env.DB, userId, installId)) {
+    if (!(await endMacAccess(env, stale)))
+      return json(
+        {
+          error: "Could not close this Mac's old connections. Try again soon.",
+        },
+        503,
+      );
+    await finishRetireMac(env.DB, stale);
+  }
   const registered = await registerServer(env.DB, userId, installId);
   if (!registered) {
     return json({ error: `This account has the most Macs Cloudroom allows (${MACS_PER_ACCOUNT}). Contact support to remove old ones.` }, 409);
@@ -878,40 +898,86 @@ async function phonesChanged(request: Request, env: Env, ctx: ExecutionContext):
   return json({ ok: true }, 202);
 }
 
+/** Closes revoked sign-ins' open connections on every relay object of the account and its phones' live events. False if
+ *  one did not answer. */
+async function closeSessions(
+  env: Env,
+  userId: string,
+  sessionIds: string[],
+  tokenHashes: string[],
+): Promise<boolean> {
+  const revokeBody = JSON.stringify({ sessionIds, tokenHashes });
+  const revoke = (stub: DurableObjectStub, host: string) =>
+    stub
+      .fetch(
+        new Request(`https://${host}/__control/revoke-session`, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: revokeBody,
+        }),
+      )
+      .then(
+        (response) => response.ok,
+        () => false,
+      );
+  const closed = await Promise.all([
+    ...(await accountHandles(env.DB, userId)).map((handle) =>
+      revoke(
+        env.TUNNEL_DO.get(env.TUNNEL_DO.idFromName(handle)),
+        `${handle}.${env.BASE_DOMAIN}`,
+      ),
+    ),
+    revoke(phoneEventsStub(env, userId), `phone.${env.BASE_DOMAIN}`),
+  ]);
+  return !closed.includes(false);
+}
+
 /** Ends one sign-in and the ones made from it (its port shares), and closes their open connections on every Mac. The
  *  Mac's per-phone sign-out and the phone's own Sign out both use it. */
 async function revokeOne(env: Env, userId: string, sessionId: string): Promise<Response> {
   const { sessionIds, tokenHashes } = await beginRevokeSession(env.DB, userId, sessionId);
   if (sessionIds.length > 0) {
-    const revokeBody = JSON.stringify({ sessionIds, tokenHashes });
-    const closed = await Promise.all([
-      ...(await accountHandles(env.DB, userId)).map((handle) =>
-        env.TUNNEL_DO.get(env.TUNNEL_DO.idFromName(handle))
-          .fetch(
-            new Request(`https://${handle}.${env.BASE_DOMAIN}/__control/revoke-session`, {
-              method: "POST",
-              headers: { "content-type": "application/json" },
-              body: revokeBody,
-            }),
-          )
-          .then((response) => response.ok, () => false),
-      ),
-      phoneEventsStub(env, userId)
-        .fetch(
-          new Request(`https://phone.${env.BASE_DOMAIN}/__control/revoke-session`, {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: revokeBody,
-          }),
-        )
-        .then((response) => response.ok, () => false),
-    ]);
-    if (closed.includes(false)) {
+    if (!(await closeSessions(env, userId, sessionIds, tokenHashes))) {
       return json({ error: "Could not close that session's connections. Try again." }, 503);
     }
     await completeRevokeSessions(env.DB, tokenHashes);
   }
   return json({ revoked: sessionIds.length > 0 });
+}
+
+/** Ends what a retired Mac key reached (#5633): its tunnel and its remote hosts' tunnels close, and the Mac-to-Mac
+ *  sign-ins it made and the ones made to it end with their port shares. Phones keep theirs. False if a relay object did
+ *  not answer: nothing is marked closed, so the caller fails and its retry closes the rest. */
+async function endMacAccess(env: Env, mac: Server): Promise<boolean> {
+  const { sessionIds, tokenHashes, hosts } = await beginRevokeMacSessions(
+    env.DB,
+    mac,
+  );
+  const closed = await Promise.all([
+    controlAll(env, [mac.handle, ...hosts], "close"),
+    sessionIds.length === 0 ||
+      closeSessions(env, mac.userId, sessionIds, tokenHashes),
+  ]);
+  if (closed.includes(false)) return false;
+  await completeRevokeSessions(env.DB, tokenHashes);
+  return true;
+}
+
+/** Remote access off, sign-out, or another account on this Mac (`PhoneRelay.retire`). The key stops working first, so it
+ *  can't open anything new meanwhile. A 503 keeps the app's saved key, and only its retry can still finish (#5633). */
+export async function unregister(
+  request: Request,
+  env: Env,
+): Promise<Response> {
+  const mac = await beginRetireMac(env.DB, bearer(request));
+  if (!mac) return json({ error: "Unknown Mac." }, 401);
+  if (!(await endMacAccess(env, mac)))
+    return json(
+      { error: "Could not close this Mac's connections. Try again." },
+      503,
+    );
+  await finishRetireMac(env.DB, mac);
+  return json({ ok: true });
 }
 
 /** The phone's own Sign out, with its Mac on or off: never the Mac's desktop sign-out. Clears the phone's cookies. */
@@ -971,6 +1037,8 @@ async function apex(request: Request, url: URL, env: Env, ctx: ExecutionContext)
     const userId = TOKEN.test(token) ? await phoneUser(env.DB, token) : null;
     return userId ? json({ userId }) : json({ error: "Unknown phone." }, 401);
   }
+  if (request.method === "POST" && url.pathname === "/api/unregister")
+    return unregister(request, env);
   if (request.method === "POST" && url.pathname.startsWith("/api/")) {
     const server = await serverByCredential(env.DB, bearer(request));
     if (!server || server.ownerServerId !== null || server.vps) return json({ error: "Unknown Mac." }, 401);
@@ -989,10 +1057,7 @@ async function apex(request: Request, url: URL, env: Env, ctx: ExecutionContext)
     }
     if (url.pathname === "/api/machines") return addMachine(request, env, server);
     if (url.pathname === "/api/machines/revoke") return removeMachine(request, env, server);
-    if (url.pathname === "/api/unregister") {
-      await retireServer(env.DB, server.id);
-      return json({ ok: true });
-    }
+    if (url.pathname === "/api/share-names") return nameShare(request, env, server);
     if (url.pathname === "/api/phone-sessions/revoke") {
       return signOutPhones(env, server.userId);
     }
@@ -1010,6 +1075,75 @@ function sessionToken(request: Request): string | null {
 
 function serverOrigin(server: Server, target: string | null, env: Env): string {
   return `https://${server.handle}${target === null ? "" : `--${target}`}.${env.BASE_DOMAIN}`;
+}
+
+const nameOrigin = (name: string, env: Env) => `https://${name}.${env.BASE_DOMAIN}`;
+
+/** Gives a shared port of a Mac, or of its remote host, a readable link. */
+async function nameShare(request: Request, env: Env, mac: Server): Promise<Response> {
+  const { port, machine, names } = await readJson(request);
+  if (
+    !PORT.test(String(port)) || Number(port) > 65535 ||
+    !Array.isArray(names) || names.length === 0 || names.length > MAX_SHARE_NAMES || !names.every(isShareName)
+  ) {
+    return json({ error: "Invalid name." }, 400);
+  }
+  const host =
+    machine === undefined ? mac
+    : typeof machine === "string" && HANDLE.test(machine) ? await serverByHandle(env.DB, machine, true)
+    : null;
+  if (!host || (host.id !== mac.id && host.ownerServerId !== mac.id)) return json({ error: "Unknown host." }, 404);
+  return json({ name: await claimShareName(env.DB, mac, host, String(port), names) });
+}
+
+/**
+ * A readable link, `<name>.cloudroom.run`: past the sign-in, the same as its port's own address. Anyone can guess a name,
+ * so until a visitor signs in to its account, every name answers the same, taken or not, and never tells its Mac's
+ * address: with that, one link seen on a screen would match all of a person's others.
+ */
+async function namedShare(request: Request, url: URL, env: Env, ctx: ExecutionContext, name: string, trace: Trace): Promise<Response> {
+  if (url.pathname === "/__pair") {
+    const share = await shareByName(env.DB, name, true);
+    const token = share && (await redeemShareCode(env.DB, url.searchParams.get("code") ?? "", share.server, share.port));
+    if (!token) return messagePage("Link expired", "Open the link again.", 400);
+    return redirect(returnUrl(nameOrigin(name, env), url.searchParams.get("return")), sessionCookie(token));
+  }
+  if (url.pathname.startsWith("/__")) return text("Not found\n", 404);
+  const token = sessionToken(request);
+  trace.stage = "session lookup";
+  const lookup = token ? await sessionLookup(env.DB, token) : { status: "missing" as const };
+  if (lookup.status === "active") {
+    const { serverId, target } = lookup.session;
+    // Read again before asking for a new sign-in: the name may have just moved to the port this sign-in is for.
+    for (const fresh of [false, true]) {
+      const share = await shareByName(env.DB, name, fresh);
+      if (share?.server.id !== serverId || share.port !== target) continue;
+      trace.stage = "mac";
+      // The Mac knows the port only by its own address, and lets the app accept requests that come from there.
+      const own = request.headers.get("origin") === nameOrigin(name, env) ? withOrigin(request, serverOrigin(share.server, target, env)) : request;
+      return forward(own, env, ctx, share.server, target);
+    }
+  }
+  let denied = text("Sign in required\n", 401);
+  if (request.method === "GET" && wantsHtml(request)) {
+    const next = new URL(`https://${APP_HANDLE}.${env.BASE_DOMAIN}/__share`);
+    next.searchParams.set("name", name);
+    next.searchParams.set("return", url.pathname + url.search);
+    denied = redirect(next.toString());
+  }
+  return lookup.status === "revoked" ? withRevokedSession(denied) : denied;
+}
+
+/** The one-time ticket for a readable link, only for the account that has the name. */
+async function nameTicket(env: Env, name: string, userId: string, url: URL, token: string): Promise<Response | null> {
+  const share = isShareName(name) ? await shareByName(env.DB, name, true) : null;
+  if (!share || share.server.userId !== userId) return null;
+  const code = await createShareCode(env.DB, share.server.id, share.port, userId, token);
+  if (code === null) return text("Sign in required\n", 401);
+  const next = new URL(`${nameOrigin(name, env)}/__pair`);
+  next.searchParams.set("code", code);
+  next.searchParams.set("return", url.searchParams.get("return") ?? "/");
+  return redirect(next.toString());
 }
 
 /** Sends a phone to the app to get a one-time ticket for a shared port, on the Mac or one of its remote hosts. */
@@ -1081,11 +1215,24 @@ async function visitor(
     if ((await sha256Hex(bearer(request))) !== server.credentialHash) {
       return text("Invalid credential\n", 401);
     }
+    // A remote host keeps its key (#4677) but stays off while its Mac has Remote access off (#5633). A 503, not a 401,
+    // keeps its daemon dialing (every 10 s at most), so it is back once the Mac registers again.
+    if (
+      server.ownerServerId !== null &&
+      (await tunnelKey(env.DB, handle))?.ownerOff !== false
+    ) {
+      return text(
+        "cloudroom: this host's computer has Remote access off\n",
+        503,
+      );
+    }
     const forward = new URL(request.url);
     forward.searchParams.set("serverId", server.id);
     const accepted = await stub.fetch(new Request(forward, request));
-    // A key retired between the check and the tunnel opening (#1920): the retire's close may have come first.
-    if ((await serverByHandle(env.DB, handle, true).catch(() => null))?.credentialHash !== server.credentialHash) {
+    // A key retired between the check and the tunnel opening (#1920), or a host's Mac turned off meanwhile: the retire's
+    // close may have come first.
+    const now = await tunnelKey(env.DB, handle).catch(() => null);
+    if (!now || now.credentialHash !== server.credentialHash || now.ownerOff) {
       await stub.fetch(new Request(`https://${server.handle}.${env.BASE_DOMAIN}/__control/close`, { method: "POST" })).catch(() => {});
     }
     return accepted;
@@ -1569,8 +1716,9 @@ async function phoneApp(request: Request, url: URL, env: Env, ctx: ExecutionCont
   const picked = lookup.status === "active" && session?.userId && session.target === null ? lookup.server : null;
   if (!token || !session?.userId || !picked || picked.userId !== session.userId) {
     const mac = url.searchParams.get("mac") ?? "";
-    if (url.pathname === "/__share" && HANDLE.test(mac)) {
-      if (url.searchParams.get("signin") !== "1") {
+    const named = isShareName(url.searchParams.get("name"));
+    if (url.pathname === "/__share" && (named || HANDLE.test(mac))) {
+      if (!named && url.searchParams.get("signin") !== "1") {
         const hop = redirect(`https://${mac}.${env.BASE_DOMAIN}/__share${url.search}`);
         return sessionRevoked ? withRevokedSession(hop) : hop;
       }
@@ -1606,10 +1754,13 @@ async function phoneApp(request: Request, url: URL, env: Env, ctx: ExecutionCont
   // Sign out in the app: ends this phone's session only.
   if (request.method === "POST" && url.pathname === "/__signout") return signOutHere(request, url, env, session.userId, session);
   if (url.pathname === "/__share") {
-    const handle = url.searchParams.get("mac") ?? "";
+    const name = url.searchParams.get("name");
+    const ticket = name === null ? null : await nameTicket(env, name, session.userId, url, token);
+    if (ticket) return ticket;
+    const handle = name === null ? (url.searchParams.get("mac") ?? "") : "";
     const mac = HANDLE.test(handle) ? await serverByHandle(env.DB, handle, true) : null;
     if (!mac || mac.userId !== session.userId || mac.ownerServerId !== null || mac.vps || mac.cloud) {
-      // Unknown and other accounts' handles get the same page, so it never confirms a handle exists (#1679).
+      // Unknown and other accounts' handles and names get the same page, so it never confirms one exists (#1679).
       // Signing out of the website keeps this relay session, so a private window is the way in.
       if (mac?.userId === session.userId || !wantsHtml(request)) return text("Not found\n", 404);
       return messagePage(
@@ -1672,6 +1823,8 @@ function route(request: Request, env: Env, ctx: ExecutionContext, trace: Trace):
   const guard = (response: Response) => guardFromOtherAddresses(request, response);
   if (host === env.BASE_DOMAIN) return apex(request, url, env, ctx).then(guard);
   if (host === `${APP_HANDLE}.${env.BASE_DOMAIN}`) return phoneApp(request, url, env, ctx).then(guard);
+  const label = host.endsWith(`.${env.BASE_DOMAIN}`) ? host.slice(0, -env.BASE_DOMAIN.length - 1) : "";
+  if (isShareName(label)) return namedShare(request, url, env, ctx, label, trace);
   const parsed = parseVisitorHost(host, env.BASE_DOMAIN);
   if (!parsed) return Promise.resolve(text("Not found\n", 404));
   const response = visitor(request, url, env, ctx, parsed, trace);

@@ -2,28 +2,35 @@ import {
   COMPUTER,
   DEFAULT_PROMPT_SUGGESTION_PROMPT,
   DIRECTOR_PLUGIN_ID,
+  EXPERIMENT_TAG,
+  NEVER_STOP_DEFAULT_MODEL,
   PERSONAL_PROJECT_ID,
   PROMPT_HISTORY_ENTRY_LIMIT,
+  childReportMentions,
+  isCloudroomNote,
   type AvailableModel,
   type PromptInput,
   type ProviderInfo,
 } from "@cloudroom/domain";
 import type { SystemExecutionOptionsResponse } from "@cloudroom/server-contract";
 import { appToast } from "@/components/ui/app-toast";
-import { cloudCanRunHarness } from "@/hooks/queries/cloudroom-queries";
+import { cloudCanRunHarness, cloudHarnessName } from "@/hooks/queries/cloudroom-queries";
 import { sidebarNavigationQueryKey } from "@/hooks/queries/query-keys";
 import { appQueryClient } from "@/lib/net/app-query";
 import { getAppSurface } from "@/lib/shell/surface";
 import { isVoiceInputBusy } from "@/lib/voice-recording-backup";
 import { formatRelativeTime } from "@/lib/threads/time";
+import { noteStop } from "@/hooks/mutations/thread-send-queue";
 import { wsManager } from "@/lib/net/socket";
 import {
   cloudApi,
+  patient,
   type CloudUncensoredCatalog,
   CloudError,
   SignedOutError,
   type CloudAttachmentRef,
   type CloudCreate,
+  type CloudHistory,
   type CloudProjectSummary,
   type CloudThreadSummary,
 } from "./cloud-api";
@@ -114,6 +121,12 @@ const RETRY_SOON_FOR_MS = 2 * 60_000;
 const BUSY_RECHECK_MS = 10_000;
 const RETRY_HISTORY_MS = 10_000;
 const AUTO_RETRIES = 3;
+/** Sessions from before agent switches shown above a thread's chat, like the iPhone app. */
+const EARLIER_SESSIONS = 8;
+/** When a session's first read can't say what it continued (nothing saved yet), it's asked again after these waits. */
+const EARLIER_ASKS = [10_000, 30_000, 90_000];
+/** A switch Core is still finishing is read for this often, this many times: Core ends one within about 2 minutes. */
+const FOLLOW_MS = 10_000, FOLLOW_TRIES = 12;
 const UNCENSORED_READY_TTL_MS = 24 * 60 * 60_000;
 const UNCENSORED_DENIED_TTL_MS = 10 * 60_000;
 const DEFAULT_UNCENSORED_MODEL = "deepseek-v4-1-flash-1214-uncensored";
@@ -335,7 +348,7 @@ const cloudEntry = (
     parentThreadId,
     sourceThreadId: null,
     originKind: null,
-    originPluginId: null,
+    originPluginId: thread.experiment ? EXPERIMENT_TAG : null,
     visibility: "visible",
     archivedAt: null,
     pinnedAt,
@@ -418,7 +431,10 @@ function projectWorkspacePath(project: CloudProjectSummary): string | null {
 }
 
 class CloudThread {
-  readonly events: CloudThreadEvents;
+  events: CloudThreadEvents;
+  /** The Core session the events are from (`CloudHistory.session`). */
+  private session: string | null = null;
+  private earlierKnown = false;
   private ready: Promise<void> | null = null;
   private inflight: Promise<void> | null = null;
   private historyLoaded = false;
@@ -432,6 +448,10 @@ class CloudThread {
   private announceTimer: ReturnType<typeof setTimeout> | undefined;
   private outbox: Outgoing[] = [];
   private started = 0;
+  /** Sends currently waiting for this sandbox. `stops` and `stopGate` end that wait immediately on Stop. */
+  private holding = 0;
+  private stops = 0;
+  private stopGate = new AbortController();
 
   constructor(
     readonly id: string,
@@ -442,6 +462,10 @@ class CloudThread {
     ) => void,
     private readonly onAsleep: () => void,
     private readonly onWorkspace: () => void,
+    /** The thread's agent now, for the "Switched" row above its session. */
+    private readonly agentNow: () => { harness: string; model: string | null } | null,
+    /** Another session answered (an agent switch here or elsewhere): the thread's row changed too. */
+    private readonly onSwitched: () => void,
   ) {
     this.events = new CloudThreadEvents(id);
   }
@@ -451,8 +475,10 @@ class CloudThread {
     requestId: string | undefined,
     surface?: string,
     attachments?: readonly CloudAttachmentRef[],
+    stops = this.stops,
   ) {
     const content = queuedPromptContent(text, attachments);
+    const events = this.events;
     const outgoing: Outgoing | null =
       requestId && this.historyLoaded
         ? {
@@ -463,16 +489,49 @@ class CloudThread {
             after: this.events.promptLog.length,
           }
         : null;
-    await cloudApi.send(
-      this.id,
-      text,
-      requestId,
-      surface,
-      attachments,
-      // An older Core doesn't keep a picked speed, so each message carries it.
-      this.events.speed || undefined,
-    );
+    // Stop arrived while this send was preparing (e.g., checking Mac status or uploading attachments).
+    if (this.stops !== stops)
+      throw new Error("Not sent: you stopped the agent.");
+    // The composer's sends wait for each other; another (a thread menu's) must not overtake one that waits.
+    if (this.holding > 0)
+      throw new CloudError("An earlier message is still waiting for its sandbox. Try again in a moment.", 409, "send_held");
+    // A sandbox busy waking for an earlier message (or held by its server) refuses for a moment: asked again, not
+    // failed. Only here, on a thread this account already has: another account would get a 404, which isn't retried.
+    // A Stop ends the wait immediately: the message comes back as not sent, so it can't restart the agent.
+    const stopSignal = this.stopGate.signal;
+    let held = false;
+    try {
+      await patient(
+        () =>
+          cloudApi.send(
+            this.id,
+            text,
+            requestId,
+            surface,
+            attachments,
+            // An older Core doesn't keep a picked speed, so each message carries it.
+            this.events.speed || undefined,
+          ),
+        {
+          waiting: () => {
+            held = true;
+            this.holding += 1;
+          },
+          still: () => this.stops === stops,
+          signal: stopSignal,
+        },
+      );
+      // A Stop arrived while an attempt was already in flight (when the sandbox may still have been waking, so that
+      // Stop was a no-op). Now that this send woke the sandbox and resumed the agent, stop it before returning.
+      if (this.stops !== stops) {
+        await cloudApi.stop(this.id).catch(() => undefined);
+      }
+    } finally {
+      if (held) this.holding -= 1;
+    }
     setCloudThreadAwake(this.id, true);
+    // An agent switch while this was sent: its `after` was the old session's prompt log.
+    if (outgoing && this.events !== events) outgoing.after = 0;
     if (outgoing && !this.logged(outgoing)) this.outbox.push(outgoing);
     if (this.historyLoaded) {
       this.keepFollowing();
@@ -502,9 +561,18 @@ class CloudThread {
       (item) => Date.now() - item.at < OUTBOX_MS,
     );
     return [
-      ...[...this.events.waiting].map(([id, item]) =>
-        this.row(id, item.content, item.at),
-      ),
+      ...[...this.events.waiting].map(([id, item]) => {
+        const row = this.row(id, item.content, item.at);
+        if (!isCloudroomNote(id, item.text)) return row;
+        const waits = !this.events.queuePaused && item.waitUntil > Date.now();
+        return {
+          ...row,
+          initiator: "system",
+          content: [{ type: "text" as const, text: item.text, mentions: childReportMentions(item.text) }],
+          sendAt: waits ? item.waitUntil : null,
+          waitingOn: waits ? { kind: "time" } : null,
+        };
+      }),
       ...this.outbox
         .filter((item) => !this.known(item.requestId))
         .map((item) => this.row(item.requestId, item.content, item.at)),
@@ -623,12 +691,25 @@ class CloudThread {
 
   private async runLoad(): Promise<void> {
     const seq = currentAwakeSeq();
+    // A restart while this read was out: its answer is for the old event list, and the new one reads from 0.
+    const events = this.events;
     const history = await cloudApi
-      .history(this.id, this.events.cursor)
+      .history(this.id, events.cursor)
       .catch((failure: unknown) => {
         if (failure instanceof SignedOutError) window.location.reload();
         throw failure;
       });
+    if (this.events !== events) return this.loaded();
+    // Another session (an agent switch, here or elsewhere) counts from 1 again: its chat is read from the start.
+    if (history.session && this.session && history.session !== this.session) {
+      this.restart();
+      this.onSwitched();
+      return this.loaded();
+    }
+    this.session = history.session ?? this.session;
+    // A first read names the session this one continued: that chat joins above once read, after this one shows.
+    if (events.cursor === 0 && history.session && (!this.historyLoaded || history.continued_from !== undefined))
+      void this.addEarlier(events, history.session, history.continued_from);
     this.add(history.records, false);
     setCloudThreadAwake(this.id, history.awake, seq);
     if (!history.awake) this.onAsleep();
@@ -647,9 +728,104 @@ class CloudThread {
     if (!this.inflight) void this.load().catch(() => undefined);
   }
 
+  /** The chat of the sessions before `current` (agent switches), oldest first, each followed by a "Switched" row, as
+   *  rows only, built apart: its state and prompts stay out of this session's. Saved records only. An unread one, an
+   *  answer for another session (an old website ignores `?session=`) or a session seen twice ends it there. */
+  private async earlier(current: string, from: string) {
+    const sessions: CloudHistory[] = [];
+    const seen = new Set([current]);
+    for (let next: string | null | undefined = from; next && sessions.length < EARLIER_SESSIONS && !seen.has(next); ) {
+      seen.add(next);
+      const read: CloudHistory | null = await cloudApi.history(this.id, 0, next).catch(() => null);
+      if (read?.session !== next) break;
+      sessions.unshift(read);
+      next = read.continued_from;
+    }
+    type Agent = CloudHistory["continued_agent"];
+    const name = (agent: NonNullable<Agent>) => `${cloudHarnessName(agent.harness)}${agent.model ? ` (${agent.model})` : ""}`;
+    const switched = (from: Agent, to: Agent) => (from && to ? `Switched from ${name(from)} to ${name(to)}` : "Switched agents");
+    const feed = new CloudThreadEvents(this.id);
+    sessions.forEach((session, index) => {
+      const to = index + 1 < sessions.length ? sessions[index + 1]!.continued_agent : this.agentNow();
+      feed.add(session.records);
+      // Its own sequence, far past any real one: the row's ID comes from it.
+      feed.cursor = 0;
+      feed.add([{ sequence: 1e12 + index, kind: "computer_switched", timestamp_ms: session.records.at(-1)?.timestamp_ms ?? null, data: { text: switched(session.continued_agent, to) } }]);
+      feed.cursor = 0;
+    });
+    return feed.events;
+  }
+
+  /** Earlier sessions' rows go above this session's, and each row's number follows its place. */
+  private prepend(rows: CloudThreadEvents["events"]) {
+    if (!rows.length) return;
+    const all = [...rows, ...this.events.events];
+    this.events.events.length = 0;
+    all.forEach(({ event, meta }, index) => this.events.events.push({ event, meta: { ...meta, id: `${this.id}:${index + 1}`, seq: index + 1 } }));
+  }
+
+  /** The sessions before `session` join above its chat once read, while the same event list is shown. What it
+   *  continued (`from`), when its first read couldn't say, is asked again: a few tries, further apart each time. */
+  private async addEarlier(events: CloudThreadEvents, session: string, from: string | null | undefined, tries = 0): Promise<void> {
+    // A foreground refresh can find the session's start while a retry from an empty first read is pending.
+    if (this.events !== events || this.earlierKnown) return;
+    if (from === undefined) {
+      if (tries >= EARLIER_ASKS.length) return;
+      await new Promise((resolve) => setTimeout(resolve, EARLIER_ASKS[tries]));
+      if (this.events !== events || this.earlierKnown) return;
+      const read = await cloudApi.history(this.id, 0, session).catch(() => null);
+      const next = read?.session === session ? read.continued_from : undefined;
+      return this.addEarlier(events, session, next, tries + 1);
+    }
+    this.earlierKnown = true;
+    if (from === null) return;
+    const rows = await this.earlier(session, from);
+    if (this.events !== events) return;
+    this.prepend(rows);
+    this.announce();
+  }
+
+  /** A switch Core is still finishing (`pending`): the chat is read again until another session answers, and
+   *  `runLoad` moves it there. */
+  followSwitch(session = this.session, tries = 0) {
+    if (!session || tries >= FOLLOW_TRIES) return;
+    setTimeout(() => {
+      if (this.session !== session) return;
+      void this.load().catch(() => undefined).finally(() => this.followSwitch(session, tries + 1));
+    }, FOLLOW_MS);
+  }
+
+  /** The thread's chat from its new session, after an agent switch: the old one's events go, its speed stays. */
+  restart() {
+    this.pause();
+    const speed = this.events.speed;
+    this.events = new CloudThreadEvents(this.id);
+    this.events.speed = speed;
+    this.session = null;
+    this.earlierKnown = false;
+    this.historyLoaded = false;
+    this.ready = null;
+    this.inflight = null;
+    // Prompts waiting to show count from the new session's first.
+    this.started = 0;
+    for (const item of this.outbox) item.after = 0;
+    this.changed(this.id, ["events-appended", "status-changed", "queue-changed"]);
+  }
+
   keepFollowing() {
     this.wakingUntil = Date.now() + WAKE_MS;
     this.wakeDelay = 2000;
+  }
+
+  get stopCount() {
+    return this.stops;
+  }
+
+  /** Stop: any send waiting for its sandbox ends immediately and isn't asked again. */
+  stopped() {
+    this.stops += 1;
+    this.stopGate.abort();
+    this.stopGate = new AbortController();
   }
 
   listenIfLoaded() {
@@ -668,6 +844,16 @@ class CloudThread {
       open: () => {
         this.delay = 2000;
       },
+      // Another session than the one held (an agent switch made elsewhere): read again from 0, not this stream's.
+      session: (session) => {
+        if (!this.session || session === this.session) {
+          this.session = session;
+          return;
+        }
+        this.restart();
+        this.onSwitched();
+        void this.loaded().catch(() => undefined);
+      },
       records: (records) => {
         if (records.length > 0) setCloudThreadAwake(this.id, true);
         this.add(records);
@@ -685,7 +871,7 @@ class CloudThread {
         this.retryLater(this.delay);
         this.delay = Math.min(this.delay * 2, 30_000);
       },
-    });
+    }, this.session);
   }
 
   private retryLater(delay: number) {
@@ -1030,6 +1216,16 @@ class CloudServer {
         return this.cloudThreadGet(cloudThread[1], cloudThread[2] ?? "");
       return (await this.copy(request, SAVED_TIMEOUT_MS)) ?? needsMac();
     }
+    // Stop: this thread's sends submitted before it and still queued behind a held one (thread-send-queue.ts) fail
+    // instead of going out after it; then the held one ends. Noted first, so a queued one can't start in between.
+    if (thread && thread[2] === "/stop") {
+      noteStop(thread[1]);
+      this.thread(thread[1]).stopped();
+    }
+    const sendStops =
+      thread && thread[2] === "/send"
+        ? (this.threads.get(thread[1])?.stopCount ?? 0)
+        : undefined;
     const onMac =
       thread &&
       [
@@ -1060,6 +1256,7 @@ class CloudServer {
         requestId,
         await this.usageSurface(),
         uploaded,
+        sendStops,
       );
       this.markRead(thread[1], Date.now());
       return json(
@@ -1176,7 +1373,7 @@ class CloudServer {
       const sameProvider =
         providerId === currentProvider ||
         (providerId === "claude-code" && currentProvider === "claude");
-      if (body.resend === true || (providerId && !sameProvider)) {
+      if (body.resend === true) {
         return needsMac(
           `Switching agents on an existing thread needs your ${COMPUTER} for now.`,
         );
@@ -1197,7 +1394,30 @@ class CloudServer {
         body.serviceTier === "fast" || body.serviceTier === "default"
           ? body.serviceTier
           : undefined;
-      if (!title && !model && !reasoning && !speed) return needsMac();
+      if (!title && !model && !reasoning && !speed && !providerId) return needsMac();
+      // Another agent, or a new model for one whose session can't change it (only Claude Code's can): Core moves the
+      // chat to a new session (web/lib/mobile/actions.ts `switchAgentForPhone`).
+      const claude = (id: string | null | undefined) => !id || id === "claude-code" || id === "claude";
+      if ((providerId && !sameProvider) || (model && !claude(providerId ?? currentProvider))) {
+        const harness = providerId ?? currentProvider;
+        if (!harness || !model) return needsMac(`Switching agents on an existing thread needs your ${COMPUTER} for now.`);
+        const switched = await cloudApi
+          .switchAgent(thread[1], { requestId: crypto.randomUUID(), harness, model, ...(reasoning ? { reasoning } : {}) })
+          .catch((failure: unknown) => {
+            // A website from before the switch doesn't know the action.
+            if (failure instanceof CloudError && failure.status === 400 && !failure.code)
+              return null;
+            throw failure;
+          });
+        if (!switched) return needsMac(`Switching agents on an existing thread needs your ${COMPUTER} for now.`);
+        const summary = this.summaryFor(thread[1]);
+        if (summary && !switched.pending) Object.assign(summary, { harness: switched.harness, model: switched.model, reasoning: switched.reasoning });
+        if (!switched.pending) this.thread(thread[1]).restart();
+        else this.thread(thread[1]).followSwitch();
+        this.list = null;
+        this.refreshSidebar();
+        return this.threadGet(thread[1], "", url);
+      }
       if (speed) {
         await cloudApi.setSpeed(thread[1], speed);
         this.thread(thread[1]).events.speed = speed;
@@ -1373,6 +1593,11 @@ class CloudServer {
       request.method === "POST"
     ) {
       return json({ ok: true });
+    }
+    // Back from paying: the next account read asks the website again.
+    if (path === "/api/v1/cloudroom/account/refresh-usage") {
+      this.usage = null;
+      return empty();
     }
     if (path === "/api/v1/cloudroom/account/activity") {
       if (Date.now() - this.warmedAt >= WARM_EVERY_MS) {
@@ -1553,7 +1778,7 @@ class CloudServer {
     const options = await withCloud(computer, provider);
     options.providers = options.providers.filter(({ id }) => cloudCanRunHarness(id));
     if (provider === "cloudroom-agent") {
-      return { ...options, models: computer.models.length ? computer.models : [{ id: "cloudroom/cloudroom-agent", model: "cloudroom/cloudroom-agent", displayName: "Cloudroom", description: "A mix of frontier models", isDefault: true, defaultReasoningEffort: "medium", supportedReasoningEfforts: ["low", "medium", "high"].map(reasoningEffort => ({ reasoningEffort, description: `${reasoningEffort} reasoning effort` })) }], modelLoadError: null };
+      return { ...options, models: computer.models.length ? computer.models : [{ id: NEVER_STOP_DEFAULT_MODEL, model: NEVER_STOP_DEFAULT_MODEL, displayName: "DeepSeek V4.1 Flash 1214", description: "Cloudroom Inference", isDefault: true, defaultReasoningEffort: "medium", supportedReasoningEfforts: ["low", "medium", "high"].map(reasoningEffort => ({ reasoningEffort, description: `${reasoningEffort} reasoning effort` })) }], modelLoadError: null };
     }
     if (provider === "uncensored") {
       const fromGrant = Array.isArray(this.uncensoredGrant?.value.models)
@@ -1573,7 +1798,7 @@ class CloudServer {
     return options;
   }
 
-  private usage: { value: Json | null; next: number } | null = null;
+  private usage: { value: Json | null; lockedModels: string[]; next: number } | null = null;
 
   /** The account's Cloud Credits from the website, so they match the Mac's (phone roadmap Phase 5c). Asked again after
    *  the website's `recheck_seconds`, like the Mac. Undefined when the website didn't answer: the saved card stays. */
@@ -1592,7 +1817,7 @@ class CloudServer {
               extraCreditsTotal: usage.extra_credits_total ?? 0,
             }
           : null;
-      this.usage = { value, next: Date.now() + Math.max(usage.recheck_seconds ?? 600, 60) * 1000 };
+      this.usage = { value, lockedModels: usage.locked_models ?? [], next: Date.now() + Math.max(usage.recheck_seconds ?? 600, 60) * 1000 };
       return value;
     } catch {
       return undefined;
@@ -1622,7 +1847,7 @@ class CloudServer {
 
   private async account(): Promise<Json> {
     const [saved, usage] = await Promise.all([this.saved("/api/v1/cloudroom/account"), this.liveUsage()]);
-    const live = usage === undefined ? {} : { planUsage: usage, ...(usage ? { plan: object(usage).plan } : {}) };
+    const live = usage === undefined ? {} : { planUsage: usage, lockedModels: this.usage?.lockedModels ?? [], ...(usage ? { plan: object(usage).plan } : {}) };
     if (saved?.account)
       return {
         ...saved,
@@ -1675,6 +1900,14 @@ class CloudServer {
           void appQueryClient.invalidateQueries({
             queryKey: ["cloudroom-thread-workspace", id],
           }),
+        () => {
+          const summary = this.summaryFor(id);
+          return summary?.harness ? { harness: summary.harness, model: summary.model ?? null } : null;
+        },
+        () => {
+          this.list = null;
+          this.refreshSidebar();
+        },
       );
       this.threads.set(id, thread);
     }
@@ -1968,17 +2201,24 @@ class CloudServer {
       (sidebar?.projects ?? []).map((project) => [project.id, keep(project)]),
     );
     // Merge synced Cloudroom projects so fresh Mac-off phones see every project even without a Mac cache.
+    // Another computer's copy of a project goes under the one shown: the Mac's own when it's saved, else the listed one.
+    const savedCopy = new Map(
+      syncedProjects
+        .filter((synced) => projects.has(synced.project_id))
+        .map((synced) => [synced.copy_of ?? synced.project_id, synced.project_id]),
+    );
+    const homes = new Map<string, Project>();
     for (const synced of syncedProjects) {
       if (synced.project_id === personal.id) continue;
-      const existing = projects.get(synced.project_id);
-      if (!existing) {
-        projects.set(
-          synced.project_id,
-          newProject(synced.project_id, synced.name, synced),
-        );
-      } else if (!existing.gitRemoteUrl && synced.repository) {
-        existing.gitRemoteUrl = synced.repository;
+      const listed = synced.copy_of ?? synced.project_id;
+      let home = projects.get(synced.project_id) ?? projects.get(savedCopy.get(listed) ?? listed);
+      if (!home) {
+        home = newProject(listed, synced.name, synced);
+        projects.set(listed, home);
+      } else if (!home.gitRemoteUrl && synced.repository) {
+        home.gitRemoteUrl = synced.repository;
       }
+      homes.set(synced.project_id, home);
     }
     const known = new Set(
       [personal, ...projects.values()].flatMap((project) =>
@@ -2005,7 +2245,7 @@ class CloudServer {
       let project =
         projectId === null || projectId === personal.id
           ? personal
-          : projects.get(projectId);
+          : (projects.get(projectId) ?? homes.get(projectId));
       if (!project) {
         project = newProject(projectId, thread.project_name);
         projects.set(projectId!, project);
@@ -2281,6 +2521,8 @@ class CloudServer {
       const thread = this.threads.get(id);
       const model = thread?.events.model || summary?.model || "";
       const awake = getCloudThreadAwake(id) ?? summary?.state === "awake";
+      // The picker's agents and other agents' models: the website switches them, but not a shared-sandbox child's.
+      const switchAgent = (await cloudApi.models()).switch_agent === true && !summary?.sandbox_thread_id;
       return json({
         authRequired: false,
         starting: false,
@@ -2297,9 +2539,11 @@ class CloudServer {
         pendingDelivery: 0,
         ...saved,
         awake,
+        commandWaiting: awake && thread?.events.commandWaiting === true,
         ...(model ? { model } : {}),
         ...(summary?.reasoning ? { reasoning: summary.reasoning } : {}),
         ...(thread?.events.speed ? { serviceTier: thread.events.speed } : {}),
+        switchAgent,
       });
     }
     if (rest === "/workspace") {

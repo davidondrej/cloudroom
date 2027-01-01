@@ -22,6 +22,7 @@ import {
 import { threadOutputText } from "../threads/thread-data.js";
 import { CloudroomError } from "./client.js";
 import { cloudroom } from "./commands.js";
+import { retry } from "./project-copy.js";
 import { isCloudThread, publicError } from "./protocol.js";
 import { hostingRequest, quote } from "./thread-site.js";
 
@@ -119,8 +120,8 @@ true`;
 const RESULT = /\.(?:mov|mp4|m4v|mkv|webm|avi|mxf|wav|aiff?|flac|psd|tiff?|zip|tar|tgz|gz|zst|7z|pdf|csv)$/i;
 
 /** The file to offer on a low Cloud disk: a result the agent told the user about, so never junk. Null when there is none.
- *  As few as needed: the smallest that ends the warning (Core's ends at 6 GB free), or else the biggest. Never wakes a
- *  sandbox. */
+ *  As few as needed: the smallest that ends the warning (at 24% free, web/lib/sandbox/runtime.ts), or else the biggest.
+ *  Never wakes a sandbox. */
 export async function movableFile(deps: AppDeps, threadId: string): Promise<{ path: string; size: number } | null> {
   const thread = requirePublicThread(deps.db, threadId), disk = cloudroom(deps).threadStatus(threadId)?.disk;
   if (!isCloudThread(thread) || !disk) return null;
@@ -132,8 +133,8 @@ export async function movableFile(deps: AppDeps, threadId: string): Promise<{ pa
   // Two files with one name are told apart by their folder.
   const files = results.filter(({ path }) => named(results.filter((other) => basename(other.path) === basename(path)).length > 1 ? path.split("/").slice(-2).join("/") : basename(path)))
     .sort((a, b) => a.size - b.size);
-  const free = (disk.totalBytes ?? 0) - (disk.usedBytes ?? 0);
-  return files.find(({ size }) => free + size >= 6e9) ?? files.at(-1) ?? null;
+  const total = disk.totalBytes ?? 0, free = total - (disk.usedBytes ?? 0);
+  return files.find(({ size }) => free + size >= Math.min(total * 0.24, 13.2e9)) ?? files.at(-1) ?? null;
 }
 
 /** A moved file leaves the sandbox, unless it changed since its upload began or something is using it. A note takes its
@@ -327,7 +328,8 @@ export function startSaveAttachments(deps: AppDeps, input: unknown): AttachmentB
   };
   attachmentBatches.set(id, { signature, state });
   attachmentBatchBySignature.set(signature, id);
-  const run = attachmentSaveQueue.then(() => uploadAttachmentBatch(deps, projectId, unique, state));
+  // Bound to the account that sent the files, so a switch while they wait never saves them to the next one.
+  const run = Promise.all([cloudroom(deps).sandboxes.bindLogin(), attachmentSaveQueue]).then(([{ signal }]) => uploadAttachmentBatch(deps, projectId, unique, state, signal));
   attachmentSaveQueue = run.catch(() => {});
   void run
     .then(() => {
@@ -335,20 +337,27 @@ export function startSaveAttachments(deps: AppDeps, input: unknown): AttachmentB
       scheduleBatchForget(id, signature);
     })
     .catch((error: unknown) => {
-      const reason = error instanceof ApiError || error instanceof CloudroomError ? error.message : null;
-      if (reason === null) deps.logger.warn({ err: error, projectId }, "Uploaded attachments could not be saved to cloud storage");
+      const left = unique.slice(state.saved), type = String(lookupMimeType(left[0] ?? ""));
+      const what = left.length > 1 ? `${left.length} files` : type.startsWith("image/") ? "Image" : "File";
+      if (!refused(error)) deps.logger.warn({ err: error, projectId }, "Uploaded attachments could not be saved to cloud storage");
       state.percent = null;
-      state.error = reason ?? (unique.length === 1 ? "The file did not upload." : "The files did not upload.");
+      state.error = refused(error) ? error.message : `${what} not saved to Cloud Storage`;
       scheduleBatchForget(id, signature);
     });
   return snapshotBatch(state);
 }
 
+/** The website's own no, such as missing credits. Its words say why, and asking again won't help. */
+const refused = (error: unknown): error is ApiError | CloudroomError =>
+  (error instanceof ApiError || error instanceof CloudroomError) && error.status !== null && error.status < 500;
+
+/** Anything but a refusal, such as a dropped connection, is tried again for about 90 seconds. */
 async function uploadAttachmentBatch(
   deps: AppDeps,
   projectId: string,
   paths: readonly string[],
   state: AttachmentBatchSave,
+  signal: AbortSignal,
 ): Promise<void> {
   const root = projectAttachmentDir(deps.config.dataDir, projectId);
   const opened: { file: NonNullable<Awaited<ReturnType<typeof openThreadFile>>>; name: string }[] = [];
@@ -362,13 +371,16 @@ async function uploadAttachmentBatch(
     const totalBytes = Math.max(1, opened.reduce((sum, item) => sum + item.file.size, 0));
     let completedBytes = 0;
     for (const { file, name } of opened) {
-      const { key, upload } = await placeInStorage(deps, projectId, name, { size: file.size, changedAt: file.changedAt });
-      if (upload) {
-        await uploadToStorage(upload, file, (sent) => {
-          state.percent = Math.min(99, Math.floor(((completedBytes + sent) / totalBytes) * 100));
-        });
-        await commitStored(deps, upload, file.size);
-      }
+      const key = await retry(async () => {
+        const { key, upload } = await placeInStorage(deps, projectId, name, { size: file.size, changedAt: file.changedAt });
+        if (upload) {
+          await uploadToStorage(upload, file, (sent) => {
+            state.percent = Math.min(99, Math.floor(((completedBytes + sent) / totalBytes) * 100));
+          });
+          await commitStored(deps, upload, file.size);
+        }
+        return key;
+      }, signal, (error) => !refused(error));
       completedBytes += file.size;
       state.saved += 1;
       state.keys.push(key);

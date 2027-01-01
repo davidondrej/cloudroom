@@ -5,6 +5,7 @@ import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   credentialArgsWithoutSelector,
+  findDirtySubmodule,
   findWorktreeForBranch,
   getCurrentBranch,
   getGitCommonDir,
@@ -183,18 +184,23 @@ export async function hasUncommittedWork(
   }
   try {
     // Explicit flags, so user config can't hide changes; no optional locks, so
-    // the agent's own Git commands aren't blocked.
+    // the agent's own Git commands aren't blocked. A submodule's own changes
+    // are read by a Git that runs no program its config names (#5367).
     const status = await runGit(
       [
         "--no-optional-locks",
         "status",
         "--porcelain",
         "--untracked-files=normal",
-        "--ignore-submodules=none",
+        "--ignore-submodules=dirty",
       ],
       { cwd: targetPath, ...signalOptions(signal), allowFailure: true },
     );
-    return status.exitCode !== 0 || status.stdout.trim() !== "";
+    return (
+      status.exitCode !== 0 ||
+      status.stdout.trim() !== "" ||
+      (await findDirtySubmodule(targetPath, signalOptions(signal))) !== null
+    );
   } catch (error) {
     if (signal?.aborted) throw error;
     return true;
@@ -537,6 +543,8 @@ export async function fetchRemoteBaseBranch(args: {
                 "fetch",
                 "--quiet",
                 "--no-recurse-submodules",
+                // The checkout's config names the remote.
+                "--end-of-options",
                 remoteBase.remote,
                 refspec,
               ],
@@ -966,7 +974,8 @@ async function holdsOnlyCheckedOutFiles(args: {
         "-z",
         "--ignored",
         "--untracked-files=all",
-        "--ignore-submodules=none",
+        // No nested .git above, so nothing is hidden; a Git in one would run its config (#5367).
+        "--ignore-submodules=dirty",
       ],
       options,
     );

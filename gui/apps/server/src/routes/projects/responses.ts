@@ -1,5 +1,6 @@
 import {
   getInstalledPlugin,
+  getMcpScope,
   getPersonalProject,
   listProjectExecutionDefaultsByProjectIds,
   listProjectSourcesByProjectIds,
@@ -85,6 +86,7 @@ export function attachSourcesToProjects(
 
   return rows.map((row) => ({
     ...serializeProjectCore(row),
+    mcpConfig: getMcpScope(deps.db, row.id),
     sources: sourcesByProject.get(row.id) ?? [],
   }));
 }

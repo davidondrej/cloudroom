@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createFakePluginHost,
@@ -48,6 +49,8 @@ const rpcMethods = [
   "wake_events",
   "running_in_thread",
   "loop_grant",
+  "move_my_time",
+  "hand_over",
   "scans_agent_sessions",
   "scans_card",
   "plan_loops",
@@ -296,6 +299,68 @@ describe("automations server plugin harness", () => {
     await harness.dispose();
   });
 
+  it("Workflow scan finds Local and Cloud loops outside Personal and keeps Personal loops (#5460)", async () => {
+    const { harness } = await bootAutomationsPlugin();
+    await createAgentAutomation(harness, { name: "Local digest" });
+    harness.sdk.stub("cloudroom.automations", async () => ({
+      automations: [
+        { id: "c1", name: "Cloud digest", thread_id: PROJECT_ID },
+        { id: "c2", name: "Personal digest", thread_id: "proj_personal" },
+      ],
+    }));
+
+    const skill = await readFile(new URL("../skills/workflow-scan/SKILL.md", import.meta.url), "utf8");
+    const list = skill.match(/`room-cli loop (list [^`]*)`/);
+    const args = list![1].replace('"$ROOM_PROJECT_ID"', "proj_personal").split(" ");
+    const { stdout } = await harness.runCli(args);
+    const overview = skill.match(/`room-cli plugin rpc call automations (automations_overview) --json`/);
+    const local = overview && await harness.callRpc(overview[1]);
+    await harness.dispose();
+    expect(stdout).toContain("Personal digest");
+    expect(stdout).toContain("Cloud digest");
+    expect(local).toMatchObject({ automations: [{ automation: { name: "Local digest" } }] });
+  });
+
+  it("loop list shows cron times in the schedule timezone and one-off times locally (#5886)", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date("2026-01-15T12:00:00Z"));
+    const { harness } = await bootAutomationsPlugin();
+    const next = new Date("2026-01-15T13:00:00Z");
+    const timezone = "America/New_York";
+    await createAgentAutomation(harness, {
+      name: "Daily",
+      trigger: { triggerType: "schedule", cron: "0 8 * * *", timezone },
+    });
+    await createAgentAutomation(harness, {
+      name: "Once",
+      trigger: { triggerType: "once", runAt: next.getTime() },
+    });
+
+    const { stdout } = await harness.runCli(["list", "--project", PROJECT_ID]);
+    await harness.dispose();
+    const nextRun = (name: string) =>
+      stdout?.split("\n").find((row) => row.includes(name))?.split(/  +/)[6];
+    expect(nextRun("Daily")).toBe(
+      next.toLocaleString(undefined, { timeZone: timezone, timeZoneName: "short" }),
+    );
+    expect(nextRun("Once")).toBe(next.toLocaleString());
+  });
+
+  it("loop show uses the thread's permission for same-thread runs only (#729)", async () => {
+    const { harness } = await bootAutomationsPlugin();
+    const trigger = { triggerType: "schedule" as const, cron: "0 9 * * *", timezone: "UTC" };
+    const same = await createAgentAutomation(harness, { trigger, targetThreadId: THREAD_ID });
+    const fresh = await createAgentAutomation(harness, { trigger });
+    const show = (id: string) => harness.runCli(["show", id, "--project", PROJECT_ID]);
+    const target = await show(same.id);
+    const spawned = await show(fresh.id);
+    await harness.dispose();
+
+    expect(target.stdout).toContain("Permission: set on the target thread");
+    expect(target.stdout).not.toContain("Permission: accept-edits");
+    expect(spawned.stdout).toContain("Permission: accept-edits");
+  });
+
   it("creates a script automation through CLI and lists it through both CLI and RPC", async () => {
     const { harness } = await bootAutomationsPlugin();
     const runAt = new Date(Date.now() + 60_000).toISOString();
@@ -323,6 +388,7 @@ describe("automations server plugin harness", () => {
       execution: expect.objectContaining({ mode: "script" }),
     });
 
+    harness.sdk.stub("cloudroom.snippets", async () => null); // Signed out, so the Local list is complete.
     const cliList = await harness.runCli([
       "list",
       "--project",

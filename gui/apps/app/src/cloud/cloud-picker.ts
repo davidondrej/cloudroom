@@ -1,4 +1,4 @@
-import { DSH, MODEL_LEVELS, type ProviderInfo } from "@cloudroom/domain";
+import { DSH, MODEL_LEVELS, withVersions, type ProviderInfo } from "@cloudroom/domain";
 import type { SystemExecutionOptionsResponse } from "@cloudroom/server-contract";
 import { cloudHarness, cloudHarnessName, cloudroomConnectionQuery, coreHarnessId } from "@/hooks/queries/cloudroom-queries";
 import { antigravityCloudModels } from "@/lib/antigravity-cloud";
@@ -27,17 +27,25 @@ export const cloudProviders = (computer: readonly ProviderInfo[], cloud: readonl
     .filter(({ id }, index, all) => all.findIndex((other) => other.id === id) === index);
 
 const LEVELS = ["low", "medium", "high", "xhigh"];
+const CLAUDE_CODE_MODELS = CLAUDE_CODE_ACTIVE_CATALOG_DATA.map(({ model }) => ({
+  model,
+  reasoning_levels: [...LEVELS, "max"],
+}));
 /** Offered when no computer list is known and nothing is awake in Cloud. Claude Code's is the computer's own, and joins
  *  Cloud's list too: its CLI runs exact models it doesn't list. Antigravity and Pi need a real list; any other harness
  *  runs its own default. */
 const BUILT_IN_MODELS: Record<string, CloudModel[]> = {
   "claude-code": [
-    ...CLAUDE_CODE_ACTIVE_CATALOG_DATA.map(({ model }) => ({ model, reasoning_levels: [...LEVELS, "max"] })),
+    ...CLAUDE_CODE_MODELS,
     ...MODEL_LEVELS.map(({ claudeModel, claudeEfforts }) => ({ model: claudeModel, reasoning_levels: claudeEfforts.length ? [...claudeEfforts] : ["none"] })),
   ],
   codex: ["gpt-6.1-sol", "gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra"].map((model) => ({ model, reasoning_levels: LEVELS })),
   antigravity: [],
   pi: [],
+};
+/** Preselected on a built-in list: its first row until 5.6 came first. Whether it changes is still open (#5222). */
+const BUILT_IN_DEFAULT: Record<string, string> = {
+  "claude-code": "claude-opus-5-5[1m]",
 };
 /** What a Cloud thread can pick: the computer's own answer (live, or the phone's saved copy) plus what Cloud adds. */
 export async function withCloud(computer: SystemExecutionOptionsResponse, providerId: string | null): Promise<SystemExecutionOptionsResponse> {
@@ -55,8 +63,25 @@ export async function withCloud(computer: SystemExecutionOptionsResponse, provid
   const known = computer.models.length || core !== "antigravity"
     ? computer.models
     : antigravityCloudModels(String((await cloudApi.antigravity({ action: "status" }).catch(() => null))?.catalog ?? ""));
+  // A list saved by an older app, or from a Mac on one, gets the newer Claude Code versions it lacks, each above the
+  // older ones of its family. Its own rows, order and default stay (#5222).
+  const listed =
+    core === "claude-code"
+      ? withVersions(known, cloudModelOptions(CLAUDE_CODE_MODELS, "high", known).slice(known.length))
+      : known;
   const builtIn = known.length || (live.length && core !== "claude-code")
     ? []
     : BUILT_IN_MODELS[core] ?? [{ model: "acp-default", reasoning_levels: ["medium"] }];
-  return { ...computer, providers, models: cloudModelOptions([...builtIn, ...live], "high", known), modelLoadError: null };
+  const models = cloudModelOptions([...builtIn, ...live], "high", listed);
+  const preselect = builtIn.length
+    ? models.find(({ model }) => model === BUILT_IN_DEFAULT[core])
+    : undefined;
+  return {
+    ...computer,
+    providers,
+    models: preselect
+      ? models.map((m) => ({ ...m, isDefault: m === preselect }))
+      : models,
+    modelLoadError: null,
+  };
 }

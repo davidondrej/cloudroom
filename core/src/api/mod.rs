@@ -1901,19 +1901,23 @@ async fn attach(
                 error.kind(),
                 error.raw_os_error()
             );
-            session::Error::Conflict(match error.kind() {
-                std::io::ErrorKind::WouldBlock => "storage unsafe; uploads are blocked",
-                std::io::ErrorKind::PermissionDenied => "Cloud folder permission denied",
-                std::io::ErrorKind::FileTooLarge if query.kind == "image" => {
-                    "image exceeds the 10 MiB limit"
-                }
-                std::io::ErrorKind::FileTooLarge => "file exceeds the 100 MiB limit",
-                _ => "attachment upload failed",
-            })
+            attachment_error(error.kind(), &query.kind)
         })?;
     let receipt = manager.command(&id, query.request_id, "attach", written)?;
     PARTS.lock().unwrap().remove(&key);
     Ok(accepted(&manager, &id, receipt))
+}
+
+fn attachment_error(kind: std::io::ErrorKind, media: &str) -> session::Error {
+    session::Error::Conflict(match kind {
+        // A 503 would retry a queued "Send now" steer without cancelling the original message.
+        std::io::ErrorKind::TimedOut => "Attachment upload timed out. Try again in a moment",
+        std::io::ErrorKind::WouldBlock => "storage unsafe; uploads are blocked",
+        std::io::ErrorKind::PermissionDenied => "Cloud folder permission denied",
+        std::io::ErrorKind::FileTooLarge if media == "image" => "image exceeds the 10 MiB limit",
+        std::io::ErrorKind::FileTooLarge => "file exceeds the 100 MiB limit",
+        _ => "attachment upload failed",
+    })
 }
 
 /// Attachments arriving in parts, by session and request: (total size, bytes so far, last part). Some sandbox
@@ -2090,6 +2094,29 @@ async fn stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn attachment_timeout_advises_retry_and_keeps_the_conflict_status() {
+        use std::io::ErrorKind;
+        for (kind, code) in [
+            (ErrorKind::TimedOut, "request_rejected"),
+            (ErrorKind::Other, "invalid_attachment"),
+        ] {
+            let response = attachment_error(kind, "image").into_response();
+            assert_eq!(response.status(), 409);
+            let bytes = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["code"], code);
+            if kind == ErrorKind::TimedOut {
+                assert_eq!(
+                    body["error"],
+                    "Attachment upload timed out. Try again in a moment"
+                );
+            }
+        }
+    }
 
     fn sign_data_token(secret: &str, exp: u64, scope: &str) -> String {
         let payload = format!("crdp.{exp}.{scope}");

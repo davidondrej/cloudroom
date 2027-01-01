@@ -5,6 +5,7 @@ import {
   type ThreadDelta,
 } from "@cloudroom/plugin-sdk/provider-bridge";
 import { foldClaudeTaskToolResult } from "../plan-fold.js";
+import { closeForegroundBashTask } from "../task-translation.js";
 import { claudeUserMessageSchema } from "../schemas.js";
 import {
   extractClaudeCommandExecutionOutput,
@@ -124,6 +125,9 @@ export function translateUserMessage(
       item: finalizeItemShape(base.shape, output),
       presentation: base.presentation,
     });
+    deltas.push(
+      ...closeForegroundBashTask(state.tasksById, res.toolUseId, res.isError),
+    );
 
     const toolName =
       tracked?.shape.type === "tool" ? tracked.shape.tool : res.toolName;

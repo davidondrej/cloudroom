@@ -1,14 +1,14 @@
 import { createHash } from "node:crypto";
 import { fableCreditsTitle } from "@cloudroom/thread-view";
 import { commandGuardBlockReason } from "@cloudroom/plugin-sdk/internal/command-guard";
-import { cloudroomCommands, cloudroomThreads, deleteThreadEventSuffixInTransaction, deleteThreadSearchSegment, deriveStoredEventItemFields, events, isLiveStreamEventType, listOpenBackgroundTaskItemRowsForThread, refreshThreadEventCacheInTransaction, runAfterTransactionCommit, threads, threadConversationOutlines, getThread, getThreadSpeed, setThreadExecutionOverride, type DbConnection, type DbQueryConnection, type DbTransaction, type AppendStoredThreadEventArgs, type LiveStreamBuffer } from "@cloudroom/db";
+import { getThreadPluginMetadata, patchThreadPluginMetadata, cloudroomCommands, cloudroomThreads, deleteThreadEventSuffixInTransaction, deleteThreadSearchSegment, deriveStoredEventItemFields, events, getLatestBackgroundTaskEventRow, isLiveStreamEventType, listOpenBackgroundTaskItemRowsForThread, refreshThreadEventCacheInTransaction, runAfterTransactionCommit, threads, threadConversationOutlines, getThread, getThreadSpeed, setThreadExecutionOverride, type DbConnection, type DbQueryConnection, type DbTransaction, type AppendStoredThreadEventArgs, type LiveStreamBuffer } from "@cloudroom/db";
 import { and, desc, eq, gt } from "drizzle-orm";
 import { appendThreadEventsInTransaction, appendThreadProvisioningEventInTransaction, materializeBufferedLiveDeltasInTransaction } from "../threads/thread-events.js";
 import { markCustomInstructionsLost } from "../threads/custom-instructions.js";
 import { cloudTurnFailure, noteCloudReceiptError } from "../system/auth-failure-telemetry.js";
 import { CORE_PLAN_LIMIT, LIMIT_RESUME } from "../system/plan-limit-telemetry.js";
-import { cloudTurnsElsewhere, emitPluginProviderRateLimits, emitPluginTurnFailed } from "../plugins/plugin-thread-events.js";
-import { DSH, LEGACY_CODEX_GOAL_EXTENSION_KIND, CLOUD_AGENT_GONE_STATES, THREAD_ACCOUNT_SWITCH_OPERATION, THREAD_CONTEXT_CLEAR_OPERATION, cloudBackgroundCommandEnd, cloudBackgroundCommandEvent, cloudClaudeRateLimitsEvent, cloudDeltaEvent, cloudItemEvent, codexItemEvent, isStoredFile, isStreamDeltaEvent, joinStreamDeltas, reasoningLevelSchema, serviceTierSchema, threadEventSchema, threadScope, turnScope, encodeClientTurnRequestIdNumber, isCloudroomNote, type ProviderRateLimitState, type ProvisioningTranscriptEntry, type SystemThreadProvisioningStatus, type ThreadEvent, type ThreadEventTurnStatus, type CloudBackgroundCommand } from "@cloudroom/domain";
+import { announceCloudTurnFailed, cloudTurnsElsewhere, emitPluginProviderRateLimits, emitPluginTurnFailed } from "../plugins/plugin-thread-events.js";
+import { CHILD_NOTICE, DSH, LEGACY_CODEX_GOAL_EXTENSION_KIND, CLOUD_AGENT_GONE_STATES, THREAD_ACCOUNT_SWITCH_OPERATION, THREAD_CONTEXT_CLEAR_OPERATION, cloudBackgroundCommandEnd, cloudBackgroundCommandEvent, cloudClaudeRateLimitsEvent, cloudDeltaEvent, cloudItemEvent, codexItemEvent, isStoredFile, isStreamDeltaEvent, joinStreamDeltas, reasoningLevelSchema, serviceTierSchema, threadEventSchema, threadScope, turnScope, encodeClientTurnRequestIdNumber, isCloudroomNote, type ProviderRateLimitState, type ProvisioningTranscriptEntry, type SystemThreadProvisioningStatus, type ThreadEvent, type ThreadEventTurnStatus, type CloudBackgroundCommand } from "@cloudroom/domain";
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
 import { cloudAccountSwitch } from "./account-switches.js";
@@ -20,10 +20,10 @@ import { binding, command, commands, coreFailure, isRetryOfFirst, queuedPrompts,
 const object = z.record(z.string(), z.unknown());
 const nativeFrame = z.object({ method: z.string(), params: object.optional() });
 // GUI provider ID → cloud core harness ID.
-export const CLOUD_HARNESSES = { codex: "codex", pi: "pi", uncensored: "pi", "cloudroom-agent": "pi", "claude-code": "claude-code", "acp-cursor": "cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "hermes", "acp-devin": "devin", "acp-droid": "droid", "acp-kimi": "kimi", "acp-antigravity": "antigravity", "acp-openclaw": "openclaw", "acp-agent-zero": "agent-zero", "acp-omp": "omp", [DSH.providerId]: DSH.harness, "acp-a0lite": "a0lite" } as const;
+export const CLOUD_HARNESSES = { codex: "codex", pi: "pi", uncensored: "pi", "cloudroom-agent": "pi", "claude-code": "claude-code", "acp-cursor": "cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "hermes", "acp-devin": "devin", "acp-droid": "droid", "acp-kimi": "kimi", "acp-antigravity": "antigravity", "acp-openclaw": "openclaw", "acp-agent-zero": "agent-zero", "acp-omp": "omp", "acp-grok": "grok", [DSH.providerId]: DSH.harness, "acp-a0lite": "a0lite" } as const;
 export type CloudProvider = keyof typeof CLOUD_HARNESSES;
 export const isCloudProvider = (id: string | undefined): id is CloudProvider => id !== undefined && Object.hasOwn(CLOUD_HARNESSES, id);
-export const HARNESS_NAMES: Record<CloudProvider, string> = { codex: "Codex", pi: "Pi", uncensored: "Uncensored", "cloudroom-agent": "Cloudroom", "claude-code": "Claude Code", "acp-cursor": "Cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "Hermes Agent", "acp-devin": "Devin", "acp-droid": "Droid", "acp-kimi": "Kimi Code", "acp-antigravity": "Antigravity", "acp-openclaw": "OpenClaw", "acp-agent-zero": "Agent Zero", "acp-omp": "omp", [DSH.providerId]: DSH.name, "acp-a0lite": "A0 Lite" };
+export const HARNESS_NAMES: Record<CloudProvider, string> = { codex: "Codex", pi: "Pi", uncensored: "Uncensored", "cloudroom-agent": "Cloudroom", "claude-code": "Claude Code", "acp-cursor": "Cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "Hermes Agent", "acp-devin": "Devin", "acp-droid": "Droid", "acp-kimi": "Kimi Code", "acp-antigravity": "Antigravity", "acp-openclaw": "OpenClaw", "acp-agent-zero": "Agent Zero", "acp-omp": "omp", "acp-grok": "Grok Build", [DSH.providerId]: DSH.name, "acp-a0lite": "A0 Lite" };
 /** Uncensored and Cloudroom run on Core's Pi with their own providers, so Pi's rules cover all three. */
 export const isPi = (id: string | null | undefined): id is "pi" | "uncensored" | "cloudroom-agent" => id === "pi" || id === "uncensored" || id === "cloudroom-agent";
 /** The app's agent for one of Core's harnesses. */
@@ -101,13 +101,14 @@ function owningTurn(db: DbQueryConnection, threadId: string, turnId: string): st
   return turnStarted(db, threadId, turnId) ? turnId : lastStartedTurn(db, threadId);
 }
 
-const CHILD_NOTICE = /^\[Cloudroom\] Child thread (?:"(.*)" \((\S+)\)|(\S+)) (completed:|was interrupted\.|failed or)/;
-
 /** Who sent a prompt that no thread sent: the user, or Cloudroom itself. */
 function noticeSender(db: DbQueryConnection, saved: Binding, request: Command, text: unknown) {
   if (!isCloudroomNote(request.id, text)) return { initiator: "user" };
   const match = CHILD_NOTICE.exec(text);
   if (!match) return { initiator: "system" };
+  // Core joins the reports of several children into one (docs/scopes/queue.md).
+  const count = text.match(new RegExp(CHILD_NOTICE, "gm"))!.length;
+  if (count > 1) return { initiator: "system", systemMessageKind: "child-outcome-batch", systemMessageSubject: { kind: "thread-batch", count } };
   const [, title, titledId, untitledId, state] = match;
   const sessionId = (titledId ?? untitledId)!;
   // A child in a sandbox of its own (ADR 0229) is named by its thread ID.
@@ -284,6 +285,18 @@ export function recordSaving(record: SessionRecord): "wait" | "now" | "alone" {
 
 /** Where showing an earlier session's history left off, carried from one page to the next. */
 export type EarlierSession = { session: string; after: number; nativeId: string | null; turnId: string | null; harness: string | null };
+
+const historyReadPlugin = "cloudroom.history-read";
+export function historyProgress(db: DbConnection, threadId: string): EarlierSession | undefined {
+  return getThreadPluginMetadata(db, threadId, historyReadPlugin).metadata.progress as EarlierSession | undefined;
+}
+
+export function saveHistoryProgress(db: DbConnection, threadId: string, progress?: EarlierSession) {
+  const result = patchThreadPluginMetadata(db, { threadId, pluginId: historyReadPlugin,
+    set: progress ? { progress } : {}, remove: progress ? [] : ["progress"] });
+  if (!result.ok) throw new Error("Could not save Cloud history progress");
+}
+
 /** The app's agent for a session, from its start receipt (Core names its own harness). */
 export function sessionHarness(records: readonly SessionRecord[]): string | null {
   const start = records.find((record) => record.kind === "receipt" && (record.data as { command?: unknown }).command === "start")?.data as { input?: { harness?: unknown; provider?: unknown; model?: unknown } } | undefined;
@@ -296,10 +309,14 @@ export function sessionHarness(records: readonly SessionRecord[]): string | null
 /** Saved history shown here (#237, App 4): never acted on, and its turns change no status or date and tell no plugin.
  *  For a session before the thread's current one (`earlier`), the thread points at that session inside one
  *  transaction, with its own agent and where its last page left off, then back, so no send or stream sees it. */
-export function projectShown(db: DbConnection, threadId: string, records: readonly SessionRecord[], earlier?: EarlierSession): { types: ThreadEvent["type"][]; earlier?: EarlierSession } {
+export function projectShown(db: DbConnection, threadId: string, records: readonly SessionRecord[], next?: "more" | EarlierSession, earlier?: EarlierSession): { types: ThreadEvent["type"][]; earlier?: EarlierSession } {
   return db.transaction((tx) => {
     const current = binding(tx, threadId), thread = tx.select().from(threads).where(eq(threads.id, threadId)).get();
-    if (!current || !thread || !records.length) return { types: [], ...(earlier ? { earlier } : {}) };
+    if (!current?.sessionId || !thread) return { types: [] };
+    if (!records.length) {
+      if (next !== "more" && (current.cursor || next)) saveHistoryProgress(db, threadId, next);
+      return { types: [] };
+    }
     showingEarlier.add(threadId);
     try {
       if (earlier) {
@@ -307,13 +324,16 @@ export function projectShown(db: DbConnection, threadId: string, records: readon
         if (earlier.harness) tx.update(threads).set({ providerId: earlier.harness }).where(eq(threads.id, threadId)).run();
       }
       const types = projectRecords(tx as unknown as DbConnection, threadId, records);
-      const reached = earlier ? binding(tx, threadId)! : null;
+      // Save the next page with its events. A switch may reset the live binding before we retry.
+      const reached = binding(tx, threadId)!;
+      const progress = { session: reached.sessionId!, after: reached.cursor, nativeId: reached.nativeId, turnId: reached.turnId, harness: earlier ? earlier.harness : thread.providerId };
+      saveHistoryProgress(db, threadId, next === "more" ? progress : next);
       if (earlier) {
         const { threadId: _same, ...restore } = current;
         saveBinding(tx, threadId, restore);
       }
       tx.update(threads).set({ status: thread.status, updatedAt: thread.updatedAt, latestAttentionAt: thread.latestAttentionAt, providerId: thread.providerId }).where(eq(threads.id, threadId)).run();
-      return { types, ...(earlier && reached ? { earlier: { ...earlier, after: reached.cursor, nativeId: reached.nativeId, turnId: reached.turnId } } : {}) };
+      return { types, earlier: progress };
     } finally { showingEarlier.delete(threadId); }
   });
 }
@@ -353,6 +373,7 @@ export function projectRecords(
       held.piece = null;
       return piece ? [piece] : [];
     };
+    let advanced = false;
     const types = records.flatMap((record) => {
     // Only a streamed piece may follow a held one unwritten: anything else may read or cut the saved events.
     if (!isStreamDelta(record)) appendThreadEventsInTransaction(tx, takeHeld());
@@ -605,7 +626,8 @@ export function projectRecords(
           turn: request ? cloudTurnFailure(db, threadId, roomRequestId(request), harness) : undefined,
         } : undefined;
         const entered = !quietStart && saveStatus(tx, threadId, waiting ? "active" : status, failure, record.timestamp_ms);
-        if (entered && status === "error") turnedError = true;
+        // A turn that fails on a live agent leaves the thread idle, one record after the receipt that says it failed.
+        if (entered && (status === "error" || (status === "idle" && saved.turnId && command(tx, saved.turnId)?.state === "failed"))) turnedError = true;
         if (entered && status === "error" && !cloudTurnsElsewhere.has(threadId) && ((typeof data.reason === "string" && data.reason.includes(CORE_PLAN_LIMIT)) || receiptPlanLimit)) {
           cloudPlanLimit = true;
         }
@@ -629,8 +651,7 @@ export function projectRecords(
     }
     // Claude's background commands live outside turns: one often ends between turns and starts the next by itself.
     const openCommand = (id: string): CloudBackgroundCommand | null => {
-      const row = tx.select({ type: events.type, data: events.data, createdAt: events.createdAt }).from(events)
-        .where(and(eq(events.threadId, threadId), eq(events.itemId, id))).orderBy(desc(events.sequence)).limit(1).get();
+      const row = getLatestBackgroundTaskEventRow(tx, { threadId, itemId: id });
       return row?.type === "item/backgroundTask/progress" ? { description: String(JSON.parse(row.data).item?.description ?? ""), startedAt: row.createdAt } : null;
     };
     const commandBase = saved.nativeId ? { threadId, providerThreadId: saved.nativeId, scope: threadScope() } : null;
@@ -843,9 +864,12 @@ export function projectRecords(
     appendThreadEventsInTransaction(tx, writes);
     if (record.kind === "rewind" || projected.some((event) => event.type === "turn/started")) codexTurn = null;
     saveBinding(tx, threadId, { cursor: record.sequence, error: null });
+    advanced = true;
     return projected.map((event) => event.type);
     });
     appendThreadEventsInTransaction(tx, takeHeld());
+    // Retire the website cursor in the same commit, before a switch can reset the live cursor.
+    if (advanced && !showingEarlier.has(threadId) && historyProgress(db, threadId)) saveHistoryProgress(db, threadId);
     if (pendingLiveOps.length > 0) {
       runAfterTransactionCommit(tx, () => {
         for (const op of pendingLiveOps) op();
@@ -858,6 +882,8 @@ export function projectRecords(
   }
   if (cloudPlanLimit && getThread(db, threadId)?.status === "error") {
     emitPluginTurnFailed(threadId);
+  } else if ((turnedError || receiptErrors.length > 0) && !cloudTurnsElsewhere.has(threadId) && !showingEarlier.has(threadId)) {
+    announceCloudTurnFailed(threadId);
   }
   const captureReceiptFailure = !turnedError && !cloudTurnsElsewhere.has(threadId);
   for (const receiptError of receiptErrors) {

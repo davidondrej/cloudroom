@@ -7,6 +7,7 @@ import {
 import { and, desc, eq, gt, inArray, isNull, lte, ne } from "drizzle-orm";
 import type { CommandResultSideEffectsDeps } from "../../internal/command-result-side-effects.js";
 import type { SandboxDirectory } from "../cloudroom/sandboxes.js";
+import { redactSecrets } from "../cloudroom/shares.js";
 import { runtimeErrorLogFields } from "../lib/error-log-fields.js";
 import { getLastThreadOutput } from "./thread-data.js";
 import { appendThreadEvent } from "./thread-events.js";
@@ -216,8 +217,8 @@ function checkThread(current: Tracker, threadId: string): void {
   const expectedProvider = thread.providerId;
   void current.website
     .isSoftRefusal({
-      userMessage: userMessage.slice(0, MAX_STATE_CHARS),
-      agentReply: reply.slice(0, MAX_STATE_CHARS),
+      userMessage: redactSecrets(userMessage, []).slice(0, MAX_STATE_CHARS),
+      agentReply: redactSecrets(reply, []).slice(0, MAX_STATE_CHARS),
     })
     .then((refused) => {
       if (!refused) return;

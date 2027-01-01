@@ -22,7 +22,7 @@ const AUTO_UPDATE_DEBOUNCE_MS = 2_500;
 const AUTO_UPDATE_COOLDOWN_MS = 30_000;
 const AUTO_UPDATE_RETRY_MS = 15_000;
 const MAC_VARS_CACHE_MS = 5 * 60_000;
-const REMOVED = "[secret removed]";
+export const REMOVED = "[secret removed]";
 /** The agents that may continue a share, in order: each starts in accept-edits, so it asks before it runs commands.
  *  Pi has only full access, so a Pi share continues in one of these. */
 const SHARE_AGENTS = ["claude-code", "codex"];
@@ -115,17 +115,29 @@ const SECRET_PATTERNS = [
   // Whole, with dots and dashes: GitHub App installation tokens are `ghs_<app id>_<JWT>` (#1847).
   /\b(?:glpat|gloas)-[\w.-]{12,}/g,
   /\b(?:gh[pousr]|github_pat)_[\w.-]{29,}\w/g,
-  /\bglpat-[A-Za-z0-9_-]{20,}/g,
   /\bxox[abeprs]-[A-Za-z0-9-]{10,}/g,
-  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
   /\bAIza[0-9A-Za-z_-]{35}/g,
   /\bnpm_[A-Za-z0-9]{36}/g,
-  // Cloudroom's own Compute API keys (web/lib/compute-api.ts).
+  // Cloudroom's own Compute API keys (web/lib/compute-api.ts) and Uncensored / Cloudroom Inference tokens.
   /cr[km]_[A-Za-z0-9]{40}/g,
+  /\b(?:uncs?|cras?)_[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.[\w.-]{19,}[\w-]/g,
+  // Stripe, Supabase, Vercel, Polar, Groq, DeepAPI, Hugging Face, Tavily and Firecrawl. A placeholder has no digit and stays.
+  /\b(?:whsec|sbp|sb_secret|vcp|polar_oat|gsk|dapi)_(?=[\w+/-]{0,39}\d)[\w+/=-]{20,}/g,
+  /\b(?:hf_[A-Za-z0-9]{30,}|tvly-(?=[\w-]{0,39}\d)[\w-]{20,}|fc-(?=[a-f0-9]{0,31}\d)[a-f0-9]{32}\b)/g,
+  // Telegram bot tokens, also after "bot" in their URL.
+  /(?<!\d)\d{6,12}:AA[\w-]{30,}/g,
+  // Anyone who has a Slack or Discord webhook's address can post there.
+  /\bhooks\.slack\.com\/\w+(?:\/\w+){2,3}\/(?=[A-Za-z]{0,39}\d)\w{20,}/g,
+  /\bdiscord(?:app)?\.com\/api\/(?:v\d+\/)?webhooks\/\d{15,20}\/[\w-]{60,}/g,
   /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
   /\b(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{20,}/g,
 ];
 const ASSIGNMENT = /\b([A-Za-z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD|PASSWD)[A-Za-z0-9_]*["']?\s*[:=]\s*["']?)([^\s"'`,;]{12,})/gi;
+/** A password after its name. People pick these, so they are shorter than keys. Not a reference (`$DB_PASSWORD`,
+ *  `${DB_PASSWORD:-dev123}`), a call, or a setting about passwords (`PASSWORD_ALGORITHM=sha256`): a setup's script must run. */
+const PASSWORD = /(?<!\$\{)\b(\w{0,60}(?:PASSWORD|PASSWD|PASSPHRASE)\\{0,3}["']?\s{0,5}[:=]\s{0,5}\\{0,3}["']?)(?![$<{[(]|[\w.]{1,60}\()([^\s"'`,;\\]{6,})/gi;
+const mixed = (value: string) => /[A-Za-z]/.test(value) && /\d/.test(value);
 /** A URL's whole login, since Git prints token-only ones too: `https://<token>@github.com` (#1847). */
 const URL_LOGIN = /(\b[a-z][a-z0-9+.-]*:\/\/)[^/?#@\s]+@/gi;
 /** Git echoes a credential helper's malformed output line verbatim, often a bare token (#1847). */
@@ -135,7 +147,8 @@ export function redactSecrets(text: string, known: readonly string[]): string {
   let result = known.reduce((current, value) => value ? current.split(value).join(REMOVED) : current, text);
   for (const pattern of SECRET_PATTERNS) result = result.replace(pattern, REMOVED);
   return result
-    .replace(ASSIGNMENT, (match, name: string, value: string) => /[A-Za-z]/.test(value) && /\d/.test(value) ? `${name}${REMOVED}` : match)
+    .replace(ASSIGNMENT, (match, name: string, value: string) => mixed(value) ? `${name}${REMOVED}` : match)
+    .replace(PASSWORD, (match, name: string, value: string) => mixed(value) ? `${name}${REMOVED}` : match)
     .replace(URL_LOGIN, `$1${REMOVED}@`)
     .replace(CREDENTIAL_LINE, `$1${REMOVED}`);
 }
@@ -254,6 +267,27 @@ export async function threadShare(deps: AppDeps, threadId: string, fresh = false
   return result;
 }
 
+/** The signed-in account, for a click that changes a thread's link. The website changes only this account's shares, so
+ *  another account's link — including an older record without accountId — is never replaced or forgotten while it still opens. */
+async function sharingAccount(deps: AppDeps, threadId: string, entry: StoredShare | undefined, checkOpen = true): Promise<string | undefined> {
+  const account = await cloudroom(deps).sandboxes.account();
+  if (!account) throw new ApiError(409, "cloudroom_signed_out", "Sign in to Cloudroom to share threads.");
+  const accountId = accountIdOf(account);
+  if (!entry) return accountId;
+  if (entry.accountId && accountId && entry.accountId === accountId) return accountId;
+  const token = entry.url.match(TOKEN)?.[1];
+  if (!entry.accountId || !accountId) {
+    const remote = shareLinkSchema.nullable().catch(null).parse((await website(deps, { action: "get", thread: threadId }) as { share?: unknown }).share ?? null);
+    if (token && remote?.url.match(TOKEN)?.[1] === token) return accountId;
+  }
+  const opens = !checkOpen || await website(deps, { action: "open", token }).then(() => true, (error: unknown) => {
+    if (error instanceof ApiError && error.status === 404) return false;
+    throw error;
+  });
+  if (opens) throw new ApiError(409, "cloudroom_other_account", "Another Cloudroom account shared this thread. Sign in to that account to update or stop it.");
+  return accountId;
+}
+
 export async function shareThread(deps: AppDeps, threadId: string): Promise<ThreadShare> {
   const thread = getThread(deps.db, threadId);
   if (!thread || thread.deletedAt) throw new ApiError(404, "thread_not_found", "Thread not found.");
@@ -264,7 +298,7 @@ export async function shareThread(deps: AppDeps, threadId: string): Promise<Thre
   if (!raw.messages.length) throw new ApiError(409, "nothing_to_share", "This thread has no messages to share yet.");
   const built = (await buildSharePayload(thread, raw))!;
   const existing = (await readStore(deps))[threadId];
-  const accountId = accountIdOf(await cloudroom(deps).sandboxes.account().catch(() => null));
+  const accountId = await sharingAccount(deps, threadId, existing);
   const value = await website(deps, { action: "save", ...built.payload });
   const link = shareLinkSchema.parse((value as { share?: unknown }).share);
   // New shares default to auto-update after replies; older grandfathered shares keep their saved preference.
@@ -429,8 +463,9 @@ async function runAutoUpdateShare(deps: AppDeps, threadId: string): Promise<void
   }
 }
 
-export async function stopSharing(deps: AppDeps, threadId: string): Promise<void> {
-  const link = (await readStore(deps))[threadId]?.url;
+async function stopShareEntry(deps: AppDeps, threadId: string, checkOpen: boolean): Promise<void> {
+  const entry = (await readStore(deps))[threadId], link = entry?.url;
+  await sharingAccount(deps, threadId, entry, checkOpen);
   cancelAutoUpdate(deps.config.dataDir, threadId);
   await website(deps, { action: "stop", thread: threadId });
   await updateStore(deps, (store) => { delete store[threadId]; });
@@ -438,13 +473,22 @@ export async function stopSharing(deps: AppDeps, threadId: string): Promise<void
   track(deps, "stopped", link, threadId);
 }
 
+export function stopSharing(deps: AppDeps, threadId: string): Promise<void> {
+  return stopShareEntry(deps, threadId, true);
+}
+
 /** Deleting a thread or project also deletes its shared copies, so old links stop working. Checks every share this
- *  computer made, so one a signed-out or offline delete missed goes with the next delete. */
+ *  computer made, so one that a signed-out or offline delete, or one under another account, missed goes with the next delete. */
 export async function stopSharingDeleted(deps: AppDeps): Promise<void> {
   try {
-    for (const threadId of Object.keys(await readStore(deps))) {
+    const account = await cloudroom(deps).sandboxes.account();
+    if (!account) return;
+    const accountId = accountIdOf(account);
+    for (const [threadId, entry] of Object.entries(await readStore(deps))) {
+      // Another account's link waits for that account. Asking whether it still opens would load the whole thread each time.
+      if (entry.accountId && accountId && entry.accountId !== accountId) continue;
       const thread = getThread(deps.db, threadId);
-      if (!thread || thread.deletedAt) await stopSharing(deps, threadId).catch(() => {});
+      if (!thread || thread.deletedAt) await stopShareEntry(deps, threadId, false).catch(() => {});
     }
   } catch { /* never fails a delete; the next one tries again */ }
 }

@@ -1,6 +1,10 @@
 import { dshModels, isStandaloneBuiltinCompactCommand } from "@cloudroom/domain";
 import type { AvailableModel } from "@cloudroom/domain";
-import { syncHermesLocalProvidersConfig } from "@cloudroom/process-utils/local-models";
+import {
+  isLocalProviderId,
+  localEngineForModel,
+  syncHermesLocalProvidersConfig,
+} from "@cloudroom/process-utils/local-models";
 import {
   BRIDGE_JSON_RPC_ERRORS,
   BRIDGE_NOTIFICATION_METHODS,
@@ -51,7 +55,7 @@ import {
   type AcpPendingTurnInput,
   type BridgeIoPort,
 } from "./bridge-types.js";
-import { splitPrimaryModels } from "./model-catalog.js";
+import { ensureOneDefault, splitPrimaryModels } from "./model-catalog.js";
 import type { ModelDiscoveryService } from "./model-discovery.js";
 import {
   acpInstallerCommand,
@@ -265,30 +269,13 @@ export function createAcpBridgeRouter(deps: AcpBridgeRouterDeps): {
         ...(dialectId === undefined ? {} : { dialectId }),
         command: params.listCommand?.command ?? "",
       });
-      let models = catalog.models.filter(
+      const models = catalog.models.filter(
         (model) => !listDialect.hidesModel?.(model.id),
       );
-      let primaryModels = params.primaryModels;
-      // Grok's own "(default)" model leads the picker ahead of the curated order (#3335).
-      const cliDefault =
-        listDialect.id === "grok" ? catalog.cliDefaultModelId : undefined;
-      if (cliDefault !== undefined && models.some((m) => m.id === cliDefault)) {
-        models = [
-          ...models.filter((m) => m.id === cliDefault),
-          ...models.filter((m) => m.id !== cliDefault),
-        ].map((m) => ({ ...m, isDefault: m.id === cliDefault }));
-        if (models.some((m) => primaryModels.includes(m.id))) {
-          primaryModels = [
-            cliDefault,
-            ...primaryModels.filter((entry) => entry !== cliDefault),
-          ];
-        }
-      }
       replyWithModels(
         params.parameterizedModelPicker && dialectId === "cursor"
           ? buildCursorParameterizedModelCatalog(models)
           : models,
-        primaryModels,
       );
       return;
     }
@@ -300,8 +287,10 @@ export function createAcpBridgeRouter(deps: AcpBridgeRouterDeps): {
             ...(dialectId === undefined ? {} : { dialectId }),
             command: params.agent.command,
           });
-    // Hermes local-model sync shares the 29.5 s model-list budget (#3605).
-    const deadline = Date.now() + ACP_NATIVE_MODEL_LIST_BUDGET_MS;
+    // Hermes local-model sync shares the model-list budget (#3605).
+    const deadline =
+      Date.now() +
+      (agentDialect?.modelListBudgetMs ?? ACP_NATIVE_MODEL_LIST_BUDGET_MS);
 
     if (
       agentDialect?.id === "hermes" &&
@@ -330,8 +319,32 @@ export function createAcpBridgeRouter(deps: AcpBridgeRouterDeps): {
       replyWithModels(dshModels(discovered.models));
       return;
     }
+    if (agentDialect?.id === "hermes" && discovered.models) {
+      // Hermes also discovers shards directly from the router, beyond our configured list.
+      const models = discovered.models.filter(({ id }) => {
+        if (localEngineForModel(id) !== "llamacpp") return true;
+        const shard = id.match(/-(\d{5})-of-\d{5}(?:\.gguf)?$/iu);
+        return !shard || shard[1] === "00001";
+      });
+      // Hermes config options identify the local provider only in the model ID.
+      replyWithModels(
+        ensureOneDefault(models).map((model) =>
+          isLocalProviderId(model.id.replace(/^custom:/iu, ""))
+            ? { ...model, localOnly: true }
+            : model,
+        ),
+      );
+      return;
+    }
     if (discovered.models) {
-      replyWithModels(discovered.models);
+      // The model Grok itself defaults to leads the picker (#3335).
+      const own = discovered.models.find((model) => model.isDefault);
+      replyWithModels(
+        discovered.models,
+        agentDialect?.id === "grok" && own
+          ? [own.id, ...params.primaryModels]
+          : params.primaryModels,
+      );
       return;
     }
     if (dialectId === "cursor") {
@@ -519,6 +532,7 @@ export function createAcpBridgeRouter(deps: AcpBridgeRouterDeps): {
           try {
             const selected = await selectAcpNativeModel({
               connection: session.connection,
+              dialectId: session.dialect.id,
               sessionId: session.providerThreadId,
               configOptions: session.configOptions,
               models: session.models,

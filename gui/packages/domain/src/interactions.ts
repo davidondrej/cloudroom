@@ -471,6 +471,19 @@ export const pendingInteractionSchema = z.union([
 ]);
 export type PendingInteraction = z.infer<typeof pendingInteractionSchema>;
 
+/**
+ * High-trust plugin cards (GPU spend per ADR 0331, computer-use approvals, the
+ * Connect Mac-command host picker per #232, and Accounts) need a verified
+ * desktop human click or signed-in Connect phone session, never a remote
+ * machine, CLI, or forged call.
+ */
+export const USER_ONLY_INTERACTION_PLUGINS: ReadonlySet<string> = new Set([
+  "gpu",
+  "computer-use",
+  "connect",
+  "accounts",
+]);
+
 export const isPluginPendingInteraction = (
   interaction: PendingInteraction,
 ): interaction is PluginPendingInteraction =>

@@ -1,6 +1,10 @@
 import { access } from "node:fs/promises";
-import { join } from "node:path";
-import { runGit, WorkspaceError } from "room-environment-provider-host/git";
+import {
+  detectActiveGitOperationKind,
+  runGit,
+  WorkspaceError,
+  type ActiveGitOperationKind,
+} from "room-environment-provider-host/git";
 import { tryWithCheckoutMutationLock } from "room-environment-provider-host/locks";
 import {
   emitStep,
@@ -21,18 +25,8 @@ import {
 const HEADS_PREFIX = "refs/heads/";
 const OID_HEADER = "# branch.oid ";
 
-type ActiveOperationKind = Exclude<WorkspaceGitOperation["kind"], "none">;
 type StepPhase = "waiting" | "ready" | "running" | "done" | "failed";
 type ExistingBranchLocation = "local" | "origin" | "missing";
-
-const OPERATION_MARKERS: ReadonlyArray<
-  readonly [ActiveOperationKind, readonly string[]]
-> = [
-  ["rebase", ["rebase-merge", "rebase-apply"]],
-  ["merge", ["MERGE_HEAD"]],
-  ["cherry-pick", ["CHERRY_PICK_HEAD"]],
-  ["revert", ["REVERT_HEAD"]],
-];
 
 const STEP_VERBS: Record<CheckoutBranch["kind"], Record<StepPhase, string>> = {
   new: {
@@ -81,17 +75,6 @@ async function probeWorkTree(
   return insideWorkTree === "true" && gitDir
     ? { isGitRepo: true, gitDir }
     : { isGitRepo: false };
-}
-
-async function detectOperationKind(
-  gitDir: string,
-): Promise<ActiveOperationKind | null> {
-  for (const [kind, markers] of OPERATION_MARKERS) {
-    for (const marker of markers) {
-      if (await exists(join(gitDir, marker))) return kind;
-    }
-  }
-  return null;
 }
 
 /** Reads HEAD by full ref (`refs/heads/<name>`) so same-name tags never produce `heads/<name>`. */
@@ -169,7 +152,7 @@ function toCheckoutRef(
 }
 
 const toOperation = (
-  active: ActiveOperationKind | null,
+  active: ActiveGitOperationKind | null,
   hasConflicts: boolean,
 ): WorkspaceGitOperation =>
   active === null ? { kind: "none" } : { kind: active, hasConflicts };
@@ -255,7 +238,7 @@ async function inspectWorkTree(
   cwd: string,
   gitDir: string,
   options: {
-    activeOp?: ActiveOperationKind | null;
+    activeOp?: ActiveGitOperationKind | null;
     symbolicBranch?: string | null;
     trustCheckoutConfig: boolean;
     signal?: AbortSignal | undefined;
@@ -264,7 +247,7 @@ async function inspectWorkTree(
   const activeOp =
     options.activeOp !== undefined
       ? options.activeOp
-      : await detectOperationKind(gitDir);
+      : await detectActiveGitOperationKind(gitDir);
   const [symbolicBranch, status] = await Promise.all([
     options.symbolicBranch !== undefined
       ? Promise.resolve(options.symbolicBranch)
@@ -293,7 +276,7 @@ async function planBranchSwitch(
 > {
   throwIfProvisionAborted(signal);
   const [activeOp, symbolicBranch] = await Promise.all([
-    detectOperationKind(gitDir),
+    detectActiveGitOperationKind(gitDir),
     readSymbolicBranch(cwd, signal),
   ]);
 

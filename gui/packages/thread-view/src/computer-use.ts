@@ -85,6 +85,7 @@ const LOW_NOISE_CU_TOOLS = new Set([
   "get_screen_size",
   "get_cursor_position",
   "get_agent_cursor_state",
+  "set_agent_cursor",
   "set_agent_cursor_enabled",
   "set_agent_cursor_motion",
   "set_agent_cursor_theme",
@@ -734,6 +735,11 @@ export function parseComputerUseRow(
     case "get_window_state":
       return action("Eye", "Inspecting", "Inspected", purpose ?? formatWindowTarget(appName, windowTitle));
     case "get_desktop_state":
+      // metadata_only reads the screen size or pointer, with no screenshot.
+      if (args.metadata_only === "display" || args.metadata_only === "pointer")
+        return action("Search", "Checking", "Checked", args.metadata_only === "display" ? "screen size" : "pointer", {
+          isLowNoise: true,
+        });
       return action("Eye", "Inspecting", "Inspected", purpose ?? "screen");
     case "list_windows":
       return action("Eye", "Checking", "Checked", appName ? `${appName} windows` : "open windows");
@@ -745,12 +751,15 @@ export function parseComputerUseRow(
     case "double_click":
     case "right_click":
     case "browser_click": {
+      // Since Cua 0.86, click takes count and button instead of double_click, right_click and move_cursor.
       const [pending, completed] =
-        tool === "double_click"
+        tool === "double_click" || args.count === 2
           ? ["Double-clicking", "Double-clicked"]
-          : tool === "right_click"
+          : tool === "right_click" || args.button === "right"
             ? ["Right-clicking", "Right-clicked"]
-            : ["Clicking", "Clicked"];
+            : args.button === "none"
+              ? ["Pointing at", "Pointed at"]
+              : ["Clicking", "Clicked"];
       return action("Cursor", pending!, completed!, cleanHint ?? (appName ? `in ${appName}` : "element"), { kind: toolKind });
     }
     case "type_text":
@@ -777,7 +786,7 @@ export function parseComputerUseRow(
         tool === "hotkey"
           ? formatKeys(args.keys ?? args.key)
           : typeof args.key === "string"
-            ? args.key
+            ? formatKeys([...(Array.isArray(args.modifiers) ? args.modifiers : []), args.key])
             : null;
       return action("Cursor", "Pressing", "Pressed", purpose ?? key ?? summary ?? "key");
     }
@@ -794,6 +803,17 @@ export function parseComputerUseRow(
         kind: "browser",
         appName: appName ?? "Browser",
       });
+    case "browser_cdp": {
+      const params = args.params && typeof args.params === "object" ? (args.params as Record<string, unknown>) : {};
+      const url = args.method === "Page.navigate" ? shortUrl(params.url) : null;
+      return action(
+        "Globe",
+        url ? "Opening" : "Using",
+        url ? "Opened" : "Used",
+        purpose ?? url ?? summary ?? "browser",
+        { kind: "browser", appName: appName ?? "Browser" },
+      );
+    }
     case "get_browser_state":
     case "browser_prepare":
       return action(

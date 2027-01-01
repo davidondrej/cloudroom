@@ -1,8 +1,7 @@
 import { isUtf8 } from "node:buffer";
 import { execFile } from "node:child_process";
-import { constants, existsSync } from "node:fs";
+import { existsSync } from "node:fs";
 import {
-  cp,
   lstat,
   mkdir,
   readdir,
@@ -17,6 +16,14 @@ import {
   gitSafetyArgs,
   repoConfigSafety,
 } from "@cloudroom/host-workspace";
+import {
+  copyWithoutLinks,
+  measureBytesWithoutLinks,
+  readWithoutLinks,
+  removeWithoutLinks,
+  type CopySkipReason,
+  type CopyWithoutLinksResult,
+} from "@cloudroom/process-utils";
 
 const SAVE_MESSAGE =
   "Cloudroom: save unfinished work before removing the worktree";
@@ -97,17 +104,8 @@ const REBUILT_BESIDE = new Map([
 const CACHE_TAG = "CACHEDIR.TAG";
 // The most a worktree's own ignored files may hold and still be kept.
 const MAX_OWN_IGNORED_BYTES = 200e6;
-// A clone where the disk can make one, so keeping a file costs no space twice.
-// Sockets and pipes can't be copied (`ERR_FS_CP_SOCKET`), so they are skipped.
-const COPY = {
-  recursive: true,
-  verbatimSymlinks: true,
-  mode: constants.COPYFILE_FICLONE,
-  filter: async (source: string) => {
-    const stat = await lstat(source);
-    return stat.isFile() || stat.isDirectory() || stat.isSymbolicLink();
-  },
-};
+// Sockets, FIFOs, and device nodes cannot be copied and are skipped on backup/restore.
+const SKIP_ALLOWED_ON_COPY = new Set<CopySkipReason>(["not_a_file"]);
 
 export const UNMERGED_REASON = "it has unresolved conflicts";
 
@@ -187,6 +185,8 @@ function describeWorktreeSaveError(error: unknown): WorktreeSaveError {
     reason = "repository has unsupported submodule config";
   } else if (tag === "Invalid submodule path") {
     reason = "a submodule path could not be read";
+  } else if (tag === "Unsafe link") {
+    reason = "a file or folder in the worktree could not be safely copied";
   } else if (typeof rawCode === "string") {
     reason =
       ERRNO_REASONS[rawCode] ??
@@ -593,9 +593,9 @@ async function submoduleIgnoreArgs(folder: string): Promise<string[]> {
  * that crossed `MAX_OWN_IGNORED_BYTES` when they are too big to keep.
  */
 async function ownIgnoredFiles(
-  folder: string,
+  realFolder: string,
 ): Promise<{ own: string[] } | { tooBigEntry: string }> {
-  const listed = await git(folder, [
+  const listed = await git(realFolder, [
     "ls-files",
     "--others",
     "--ignored",
@@ -603,32 +603,44 @@ async function ownIgnoredFiles(
     "--directory",
     "-z",
   ]);
-  const own = listed
+  const candidates = listed
     .split("\0")
     .filter(Boolean)
     .map((entry) => entry.replace(/\/$/u, ""))
     .filter(
-      (entry) =>
-        entry !== NOTES &&
-        !REBUILT.has(path.basename(entry)) &&
-        !REBUILT_BESIDE.get(path.basename(entry))?.some((file) =>
-          existsSync(path.join(folder, path.dirname(entry), file)),
-        ) &&
-        !existsSync(path.join(folder, entry, CACHE_TAG)),
+      (entry) => entry !== NOTES && !REBUILT.has(path.basename(entry)),
     );
+  const isMarkerFile = async (relative: string): Promise<boolean> =>
+    (await readWithoutLinks(realFolder, relative, 0)) !== null;
+  const own: string[] = [];
+  for (const entry of candidates) {
+    const beside = REBUILT_BESIDE.get(path.basename(entry));
+    let skip = false;
+    if (beside !== undefined) {
+      for (const file of beside) {
+        if (await isMarkerFile(path.join(path.dirname(entry), file))) {
+          skip = true;
+          break;
+        }
+      }
+    }
+    if (!skip && !(await isMarkerFile(path.join(entry, CACHE_TAG)))) {
+      own.push(entry);
+    }
+  }
   let bytes = 0;
   for (const entry of own) {
-    const pending = [path.join(folder, entry)];
-    for (let file = pending.pop(); file !== undefined; file = pending.pop()) {
-      const stat = await lstat(file);
-      if (stat.isDirectory()) {
-        const inside = file;
-        pending.push(
-          ...(await readdir(inside)).map((name) => path.join(inside, name)),
-        );
-      } else if ((bytes += stat.size) > MAX_OWN_IGNORED_BYTES)
-        return { tooBigEntry: entry };
+    const measured = await measureBytesWithoutLinks(
+      realFolder,
+      entry,
+      MAX_OWN_IGNORED_BYTES - bytes,
+    );
+    if (measured.kind === "too_big") return { tooBigEntry: entry };
+    if (measured.kind !== "size") {
+      throw new Error(`Unsafe link\n${entry} (${measured.kind})`);
     }
+    bytes += measured.bytes;
+    if (bytes > MAX_OWN_IGNORED_BYTES) return { tooBigEntry: entry };
   }
   return { own };
 }
@@ -674,8 +686,9 @@ export async function saveWorktreeWork(
     // Refuse to park a partial clone or sparse checkout whose HEAD or index
     // objects are missing locally, before touching notes, HEAD, or the index (#2189).
     await git(folder, CHECK_OBJECTS);
+    const realFolder = await realpath(folder);
     // A folder that must keep them stays too when they can't be listed.
-    const ignored = await ownIgnoredFiles(folder).catch((error: unknown) => {
+    const ignored = await ownIgnoredFiles(realFolder).catch((error: unknown) => {
       if (onIgnoredTooBig !== undefined) throw error;
       return null;
     });
@@ -699,7 +712,7 @@ export async function saveWorktreeWork(
       throw new Error("Submodule changes");
     }
     // Copies first: if one fails, nothing was committed yet.
-    await backUpNotes(folder, notesDir, own);
+    await backUpNotes(realFolder, notesDir, own);
     // A branch another worktree also has checked out would move under that
     // worktree too, so the work goes to the unique branch instead (#2415).
     const holders = (await git(folder, ["worktree", "list", "--porcelain"]))
@@ -930,19 +943,81 @@ export async function undoWorktreeSave(
     await rm(dir, { recursive: true, force: true });
 }
 
+function assertBackupCopied(
+  result: CopyWithoutLinksResult,
+  label: string,
+): void {
+  const disallowed = result.skipped.find(
+    (entry) => !SKIP_ALLOWED_ON_COPY.has(entry.reason),
+  );
+  if (disallowed !== undefined) {
+    throw new Error(
+      `Unsafe link\n${label}: ${disallowed.path} (${disallowed.reason})`,
+    );
+  }
+}
+
 /** `own` replaces the kept ignored files: null keeps none, undefined leaves the earlier ones. */
 async function backUpNotes(
-  folder: string,
+  realFolder: string,
   notesDir: string,
   own?: string[] | null,
 ): Promise<void> {
-  if (existsSync(path.join(folder, NOTES)))
-    await cp(path.join(folder, NOTES), notesDir, COPY);
+  const resolvedNotes = path.resolve(notesDir);
+  const notesParent = path.dirname(resolvedNotes);
+  const notesName = path.basename(resolvedNotes);
+  await mkdir(notesParent, { recursive: true, mode: 0o700 });
+  const notesRoot = await realpath(notesParent);
+  const notesTarget = path.join(notesRoot, notesName);
+  const hadNotes = (await lstat(notesTarget).catch(missingOnly)) !== null;
+
+  try {
+    const notesResult = await copyWithoutLinks({
+      sourceRoot: realFolder,
+      sourcePath: NOTES,
+      targetRoot: notesRoot,
+      targetPath: notesName,
+      mode: "mirror",
+    });
+    const missingTopLevelNotes =
+      notesResult.copied.length === 0 &&
+      notesResult.skipped.length === 1 &&
+      notesResult.skipped[0]?.path === NOTES &&
+      notesResult.skipped[0]?.reason === "missing";
+    if (!missingTopLevelNotes) {
+      assertBackupCopied(notesResult, NOTES);
+    }
+  } catch (error) {
+    if (!hadNotes) {
+      await rm(notesTarget, { recursive: true, force: true }).catch(
+        () => undefined,
+      );
+    }
+    throw error;
+  }
+
   if (own === undefined) return;
-  const kept = ownIgnoredDir(notesDir);
+  const kept = path.join(notesRoot, path.basename(ownIgnoredDir(resolvedNotes)));
   await rm(kept, { recursive: true, force: true });
-  for (const entry of own ?? [])
-    await cp(path.join(folder, entry), path.join(kept, entry), COPY);
+  const entries = own ?? [];
+  if (entries.length === 0) return;
+
+  await mkdir(kept, { mode: 0o700 });
+  try {
+    for (const entry of entries) {
+      const result = await copyWithoutLinks({
+        sourceRoot: realFolder,
+        sourcePath: entry,
+        targetRoot: kept,
+        targetPath: entry,
+        mode: "mirror",
+      });
+      assertBackupCopied(result, entry);
+    }
+  } catch (error) {
+    await rm(kept, { recursive: true, force: true }).catch(() => undefined);
+    throw error;
+  }
 }
 
 /** Records the saved HEAD in `marker` before the folder's removal starts. */
@@ -951,7 +1026,7 @@ export async function markRemovalStarted(
   marker: string,
 ): Promise<void> {
   const head = (await git(folder, ["rev-parse", "HEAD"])).trim();
-  await mkdir(path.dirname(marker), { recursive: true });
+  await mkdir(path.dirname(marker), { recursive: true, mode: 0o700 });
   await writeFile(marker, head);
 }
 
@@ -977,25 +1052,65 @@ export async function savedBeforeRemoval(
       return null;
     const branch = (await git(folder, ["branch", "--show-current"])).trim();
     if (branch === "") return null;
-    await backUpNotes(folder, notesDir);
+    const realFolder = await realpath(folder);
+    await backUpNotes(realFolder, notesDir);
     return branch;
   } catch {
     return null;
   }
 }
 
-/** Copies `from` onto `to`, replacing whatever is in the way: the saved copy wins. */
-async function copyOver(from: string, to: string): Promise<void> {
-  if (!(await lstat(from)).isDirectory()) {
-    await rm(to, { recursive: true, force: true });
-    await cp(from, to, COPY);
-    return;
+/** Copies `sourcePath` below `sourceRoot` onto `targetPath` below `targetRoot` without following links.
+ *  Replaces file-vs-folder conflicts in the target using `removeWithoutLinks` so the saved copy wins. */
+async function restoreEntry(
+  sourceRoot: string,
+  sourcePath: string,
+  targetRoot: string,
+  targetPath: string,
+): Promise<void> {
+  const first = await copyWithoutLinks({
+    sourceRoot,
+    sourcePath,
+    targetRoot,
+    targetPath,
+    mode: "mirror",
+  });
+  const conflicts: { sourcePath: string; targetPath: string }[] = [];
+  for (const skip of first.skipped) {
+    if (SKIP_ALLOWED_ON_COPY.has(skip.reason)) continue;
+    if (skip.reason !== "exists") {
+      throw new Error(`Unsafe link\nrestore: ${skip.path} (${skip.reason})`);
+    }
+    const sub = path.posix.relative(sourcePath, skip.path);
+    if (sub === ".." || sub.startsWith("../") || path.posix.isAbsolute(sub)) {
+      throw new Error(`Unsafe link\nrestore: ${skip.path} (outside)`);
+    }
+    conflicts.push({
+      sourcePath: skip.path,
+      targetPath: sub === "" ? targetPath : path.posix.join(targetPath, sub),
+    });
   }
-  const there = await lstat(to).catch(() => null);
-  if (there !== null && !there.isDirectory()) await rm(to, { force: true });
-  await mkdir(to, { recursive: true });
-  for (const name of await readdir(from))
-    await copyOver(path.join(from, name), path.join(to, name));
+  for (const item of conflicts) {
+    const removed = await removeWithoutLinks(targetRoot, item.targetPath);
+    if (removed !== "removed" && removed !== "missing") {
+      throw new Error(
+        `Unsafe link\nrestore remove: ${item.targetPath} (${removed})`,
+      );
+    }
+    const retry = await copyWithoutLinks({
+      sourceRoot,
+      sourcePath: item.sourcePath,
+      targetRoot,
+      targetPath: item.targetPath,
+      mode: "mirror",
+    });
+    const bad = retry.skipped.find(
+      (entry) => !SKIP_ALLOWED_ON_COPY.has(entry.reason),
+    );
+    if (bad !== undefined) {
+      throw new Error(`Unsafe link\nrestore: ${bad.path} (${bad.reason})`);
+    }
+  }
 }
 
 /** Undoes `saveWorktreeWork` in the rebuilt folder: the work is uncommitted again and the saved notes and ignored files replace any copies the rebuild made. */
@@ -1003,14 +1118,30 @@ export async function restoreWorktreeWork(
   folder: string,
   notesDir: string,
 ): Promise<void> {
-  if ((await git(folder, ["log", "-1", "--format=%s"])).trim() === SAVE_MESSAGE)
-    await git(folder, ["reset", "-q", "HEAD~1"]);
-  for (const [saved, target] of [
-    [notesDir, path.join(folder, NOTES)],
-    [ownIgnoredDir(notesDir), folder],
-  ] as const) {
-    if (!existsSync(saved)) continue;
-    await copyOver(saved, target);
-    await rm(saved, { recursive: true, force: true });
+  const realFolder = await realpath(folder);
+  if ((await git(realFolder, ["log", "-1", "--format=%s"])).trim() === SAVE_MESSAGE)
+    await git(realFolder, ["reset", "-q", "HEAD~1"]);
+
+  const resolvedNotes = path.resolve(notesDir);
+  const notesParent = path.dirname(resolvedNotes);
+  const notesName = path.basename(resolvedNotes);
+  const notesStat = await lstat(resolvedNotes).catch(missingOnly);
+  if (notesStat !== null) {
+    const notesRoot = await realpath(notesParent);
+    await restoreEntry(notesRoot, notesName, realFolder, NOTES);
+    await rm(path.join(notesRoot, notesName), { recursive: true, force: true });
+  }
+
+  const keptPath = ownIgnoredDir(resolvedNotes);
+  const keptStat = await lstat(keptPath).catch(missingOnly);
+  if (keptStat !== null) {
+    if (!keptStat.isDirectory()) {
+      throw new Error(`Unsafe link\nrestore: ${keptPath} (not_a_folder)`);
+    }
+    const keptRoot = await realpath(keptPath);
+    for (const name of await readdir(keptRoot)) {
+      await restoreEntry(keptRoot, name, realFolder, name);
+    }
+    await rm(keptRoot, { recursive: true, force: true });
   }
 }

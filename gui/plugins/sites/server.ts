@@ -6,6 +6,10 @@ import { z } from "zod";
 export interface Site {
   slug: string;
   url: string;
+  target?: "r2" | "metal";
+  tier?: string;
+  sleepMinutes?: number;
+  runtime?: string;
   visibility: "private" | "public";
   status: "active" | "grace" | "paused" | "killed";
   updatedAt: string;
@@ -25,6 +29,7 @@ const key = z.string().min(1).max(1_000);
 export const rpcContract = defineRpcContract({
   view: { input: z.null(), output: z.custom<View>() },
   setVisibility: { input: z.object({ slug, visibility: z.enum(["private", "public"]) }), output: z.null() },
+  shareLink: { input: z.object({ slug }), output: z.object({ shareUrl: z.string() }) },
   deleteSite: { input: z.object({ slug }), output: z.null() },
   /** A link to one file. It works for an hour. */
   fileLink: { input: z.object({ key }), output: z.object({ url: z.string() }) },
@@ -43,7 +48,7 @@ export default function sitesPlugin(room: RoomPluginApi): void {
     view: async () => {
       const [sites, files] = await Promise.all([
         half(
-          hosting({ action: "list" }).then((reply) => {
+          hosting({ action: "list", runtimeState: true }).then((reply) => {
             const { sites, cost } = reply as { sites: Site[]; cost?: string };
             return { items: sites, cost: cost ?? null };
           }),
@@ -64,6 +69,10 @@ export default function sitesPlugin(room: RoomPluginApi): void {
     setVisibility: async ({ slug, visibility }) => {
       await hosting({ action: "set-visibility", slug, visibility });
       return null;
+    },
+    shareLink: async ({ slug }) => {
+      const { shareUrl } = (await hosting({ action: "share-link", slug })) as { shareUrl: string };
+      return { shareUrl };
     },
     deleteSite: async ({ slug }) => {
       await hosting({ action: "delete", slug });

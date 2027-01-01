@@ -45,6 +45,7 @@ import {
   MACOS_APP_REGION_NO_DRAG_CLASS,
   MACOS_WINDOW_NO_DRAG_CLASS,
 } from "@/lib/room-desktop";
+import { FileStatusDot, useFileBar } from "./file-bar";
 
 export const SECONDARY_PANEL_TAB_STRIP_FADE_TONE: OverflowFadeTone = "sidebar";
 
@@ -71,27 +72,44 @@ export interface SecondaryPanelTabStripProps {
   isPanelOpen: boolean;
 }
 
+/** A file's folder is only in its tooltip, so the tab has room for its name. */
+function tooltipOf({ tab, label, statusLabel }: SecondaryPanelRenderableTab) {
+  const path =
+    "path" in tab
+      ? tab.path
+      : tab.kind === "plugin-panel"
+        ? tab.fileOpenerOwner?.tab.path
+        : undefined;
+  return statusLabel ? `${path ?? label} (${statusLabel})` : (path ?? label);
+}
+
 function PanelTabPill({
   tab,
   isActive,
+  isOnly = false,
 }: {
   tab: SecondaryPanelRenderableTab;
   isActive: boolean;
+  isOnly?: boolean;
 }) {
   const isFilePreview =
     tab.tab.kind === "workspace-file-preview" ||
     tab.tab.kind === "host-file-preview" ||
     tab.tab.kind === "thread-storage-file-preview";
+  const status = useFileBar()?.status;
+  const fileState = isActive && status ? status : null;
+  const title = tooltipOf(tab);
 
   return (
     <TabPill
       label={tab.label}
-      leadingVisual={tab.leadingVisual}
+      leadingVisual={fileState ? <FileStatusDot /> : tab.leadingVisual}
       secondaryLabel={tab.statusLabel ? `(${tab.statusLabel})` : null}
-      title={tab.statusLabel ? `${tab.label} (${tab.statusLabel})` : tab.label}
+      title={fileState ? `${title}: ${fileState}` : title}
       isActive={isActive}
       onSelect={tab.onSelect}
-      labelMaxWidthClass="max-w-[160px]"
+      labelMaxWidthClass={isOnly ? "max-w-none" : "max-w-[160px]"}
+      labelEnd={isOnly ? 12 : 8}
       enlargeCloseTargetOnCoarsePointer={isFilePreview}
       closeAction={
         tab.isPinned
@@ -105,6 +123,7 @@ function PanelTabPill({
 function SortableTabItem({
   tab,
   isActive,
+  isOnly,
   dragDisabled,
   noDragClass,
   activeTabRef,
@@ -112,6 +131,7 @@ function SortableTabItem({
 }: {
   tab: SecondaryPanelRenderableTab;
   isActive: boolean;
+  isOnly: boolean;
   dragDisabled: boolean;
   noDragClass: string | null;
   activeTabRef: RefObject<HTMLDivElement | null>;
@@ -144,8 +164,13 @@ function SortableTabItem({
     <div
       ref={bindRef}
       style={style}
+      // Short of room, the other tabs shrink to their icon first, then the open one, and only then does the row scroll.
       className={cn(
-        "shrink-0",
+        !isActive
+          ? "min-w-7 shrink-[100000] max-md:pointer-coarse:min-w-9"
+          : tab.label.length > 14
+            ? "min-w-28 max-md:pointer-coarse:min-w-20"
+            : "shrink-0",
         !dragDisabled && "cursor-grab active:cursor-grabbing",
         isDragging && "opacity-40",
         noDragClass,
@@ -156,7 +181,7 @@ function SortableTabItem({
       }}
       {...otherListeners}
     >
-      <PanelTabPill tab={tab} isActive={isActive} />
+      <PanelTabPill tab={tab} isActive={isActive} isOnly={isOnly} />
     </div>
   );
 }
@@ -440,7 +465,7 @@ export function SecondaryPanelTabStrip({
           <div
             ref={contentRef}
             data-secondary-panel-tab-content
-            className="flex w-max items-center gap-1"
+            className="flex items-center gap-1"
           >
             <DndContext
               sensors={sensors}
@@ -458,6 +483,7 @@ export function SecondaryPanelTabStrip({
                     key={tab.tab.id}
                     tab={tab}
                     isActive={tab.tab.id === activeTabId}
+                    isOnly={tabs.length === 1}
                     dragDisabled={dragDisabled}
                     noDragClass={noDragClass}
                     activeTabRef={activeTabRef}

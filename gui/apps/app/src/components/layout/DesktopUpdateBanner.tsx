@@ -197,7 +197,9 @@ export function DesktopUpdateBanner() {
   const { desktopInfo, version, ready, failed, offered, restarting, restart, download } =
     useDesktopUpdate();
   const dismissal = useDismissal(version);
-  if (!offered || !version || dismissal.hidden) return null;
+  // The app retries a failed download by itself. This bar would look like a finished one, then vanish on the retry.
+  const retrying = !ready && !failed && desktopInfo?.downloadState === "failed";
+  if (!offered || !version || dismissal.hidden || retrying) return null;
   const dismiss = () => dismissal.dismiss(version);
 
   return (

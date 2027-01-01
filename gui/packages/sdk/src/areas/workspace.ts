@@ -4,6 +4,7 @@ import {
   type Environment,
   type EnvironmentStatus,
   type ProjectExecutionDefaults,
+  type ProjectMcpServerEntry,
   type ProjectSource,
 } from "@cloudroom/domain";
 import {
@@ -213,6 +214,7 @@ export interface ProjectsArea {
   files(args: ProjectFilesArgs): Promise<ProjectFilesResult>;
   get(args: ProjectGetArgs): Promise<ProjectGetResult>;
   list(args?: ProjectListArgs): Promise<ProjectListResult>;
+  mcpServers(args: ProjectGetArgs): Promise<{ servers: ProjectMcpServerEntry[] }>;
   paths(args: ProjectPathsArgs): Promise<ProjectPathsResult>;
   promptHistory(args: ProjectPromptHistoryArgs): Promise<ProjectPromptHistoryResult>;
   reorder(args: ProjectReorderArgs): Promise<ProjectReorderResult>;
@@ -338,6 +340,8 @@ export function createProjectsArea({ transport }: CreateSdkAreaArgs): ProjectsAr
       };
       return transport.readJson(proj().$get({ query }, ...withSignal(signal)));
     },
+    mcpServers: async ({ projectId, signal }) =>
+      transport.readJson(proj()[":id"]["mcp-servers"].$get({ param: { id: projectId } }, ...withSignal(signal))),
     paths: async ({ projectId, signal, ...query }) =>
       transport.readJson(proj()[":id"].paths.$get({ param: { id: projectId }, query }, ...withSignal(signal))),
     promptHistory: async ({ projectId, limit, signal }) =>
@@ -353,8 +357,8 @@ export function createProjectsArea({ transport }: CreateSdkAreaArgs): ProjectsAr
       ),
     sidebarBootstrap: async ({ signal } = {}) =>
       transport.readJson(transport.api.v1["sidebar-bootstrap"].$get({}, ...withSignal(signal))),
-    update: async ({ projectId, name, hidden, gitRemoteUrl }) =>
-      transport.readJson(proj()[":id"].$patch({ param: { id: projectId }, json: { name, hidden, gitRemoteUrl } })),
+    update: async ({ projectId, name, hidden, gitRemoteUrl, mcpConfig }) =>
+      transport.readJson(proj()[":id"].$patch({ param: { id: projectId }, json: { name, hidden, gitRemoteUrl, mcpConfig } })),
   };
 }
 

@@ -143,7 +143,8 @@ function createPtyProviderInstallationProcessSpawner(): ProviderInstallationProc
         stdout,
         stderr,
         kill(signal) {
-          pty.kill(signal);
+          if (process.platform === "win32") pty.kill();
+          else pty.kill(signal);
           return true;
         },
         onError(listener) {
@@ -223,8 +224,12 @@ export function streamProviderInstallation(args: {
           provider: args.providerId,
           message: "Provider installation timed out.",
         });
-        child?.kill("SIGTERM");
         close();
+        try {
+          child?.kill("SIGTERM");
+        } catch {
+          // Best-effort kill; stream is already closed and provider lock released.
+        }
       }, timeoutMs);
       timer.unref?.();
       child.stdout.setEncoding("utf8");
@@ -267,7 +272,11 @@ export function streamProviderInstallation(args: {
     cancel() {
       closed = true;
       release();
-      child?.kill("SIGTERM");
+      try {
+        child?.kill("SIGTERM");
+      } catch {
+        // Best-effort kill on stream cancellation.
+      }
     },
   });
 }

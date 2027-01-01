@@ -6,8 +6,8 @@ import {
 } from "./interactions.js";
 
 const allowDenyOptions = [
-  { kind: "allow_once" },
-  { kind: "reject_once" },
+  { kind: "allow_once", name: "Allow once" },
+  { kind: "reject_once", name: "Deny" },
 ] as const;
 
 describe("buildAcpPermissionInteractionPayload", () => {
@@ -259,10 +259,10 @@ describe("buildAcpApprovalDecisions", () => {
   it("maps the full ACP option vocabulary onto canonical decisions", () => {
     expect(
       buildAcpApprovalDecisions([
-        { kind: "allow_once" },
-        { kind: "allow_always" },
-        { kind: "reject_once" },
-        { kind: "reject_always" },
+        { kind: "allow_once", name: "Allow once" },
+        { kind: "allow_always", name: "Allow for session" },
+        { kind: "reject_once", name: "Deny" },
+        { kind: "reject_always", name: "Deny always" },
       ]),
     ).toEqual(["allow_once", "allow_for_session", "deny"]);
   });

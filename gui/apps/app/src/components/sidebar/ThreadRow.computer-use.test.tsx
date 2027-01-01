@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { compile, optimize } from "@tailwindcss/node";
 import type { ThreadListEntry } from "@cloudroom/domain";
 import { TooltipProvider } from "@cloudroom/shared-ui/tooltip";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -105,6 +106,28 @@ function renderRow(options: {
   const row = link.parentElement as HTMLElement;
   return { ...result, link, row };
 }
+
+it("keeps Archive hidden beside the visible menu on phones inside a plugin list", async () => {
+  const { container, link } = renderRow();
+  container.dataset.roomPlugin = "demo";
+  fireEvent.focus(link);
+  const archive = screen.getByRole("button", { name: "Archive thread" });
+  const menu = screen.getByRole("button", { name: "Thread actions" });
+
+  // jsdom doesn't evaluate media queries. Compile the matching phone variants.
+  const tailwind = await compile(
+    "@custom-variant max-md (&); @custom-variant pointer-coarse (&); @tailwind utilities;",
+    { base: process.cwd(), onDependency() {} },
+  );
+  const css = tailwind.build([...archive.classList, ...menu.classList]);
+  const style = document.createElement("style");
+  style.textContent = `${optimize(css).code}
+    :where([data-room-plugin="demo"]) .inline-flex { display: inline-flex }`;
+  container.append(style);
+
+  expect(getComputedStyle(archive).display).toBe("none");
+  expect(getComputedStyle(menu).display).toBe("inline-flex");
+});
 
 describe("ThreadRow computer-use indicator", () => {
   it("renders design 1C row glow, lit laptop with app label, and sky-tinted spinner", () => {

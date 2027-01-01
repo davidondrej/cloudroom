@@ -8,12 +8,14 @@ import {
   mkdir,
   readFile,
   readdir,
+  realpath,
   rm,
   stat,
   writeFile,
 } from "node:fs/promises";
 import {
   bundledWindowsPython,
+  findCliOnPath,
   gitShell,
   normalizeWindowsEnv,
   terminateWindowsProcessTrees,
@@ -41,7 +43,7 @@ const ROOM_NOT_INJECTED_WARNING =
 
 async function commandWorks(command: string, args: string[]): Promise<boolean> {
   try {
-    await execFileAsync(command, args, { timeout: 5_000 });
+    await execFileAsync(command, args, { timeout: 5_000, windowsHide: true });
     return true;
   } catch {
     return false;
@@ -100,6 +102,31 @@ async function resolveRoomBinary(
     }
   }
   return null;
+}
+
+// The packaged Mac app puts its own Git first. Local scripts need the user's Git for Keychain logins (#331).
+async function localScriptPath(path: string | undefined): Promise<string | undefined> {
+  if (process.platform !== "darwin" || !path) return path;
+  const [bundled, ...folders] = path.split(delimiter);
+  if (!bundled?.endsWith(".app/Contents/Resources/git/bin")) return path;
+  const userPath = folders.filter((dir) => dir !== bundled).join(delimiter);
+  const git = findCliOnPath("git", { PATH: userPath });
+  if (!git) return path;
+  try {
+    // Apple's stub would open an install prompt without the developer tools.
+    if ((await realpath(git)) === "/usr/bin/git") {
+      const { stdout } = await execFileAsync("/usr/bin/xcode-select", ["-p"], {
+        timeout: 3_000,
+      });
+      const devDir = stdout.trim();
+      if (!isAbsolute(devDir) || !(await isExecutableFile(join(devDir, "usr/bin/git")))) {
+        return path;
+      }
+    }
+    return `${userPath}${delimiter}${bundled}`;
+  } catch {
+    return path;
+  }
 }
 
 export function scriptPathEnv(
@@ -603,6 +630,7 @@ function executeWithProcessGroup(args: {
       detached: process.platform !== "win32",
       env: { ...args.env, [RUN_MARKER_ENV]: marker },
       stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
     });
     const untrack = args.scriptRuns?.track(child);
     // Lets the next start stop this group if the server dies before the script ends (#4459).
@@ -716,7 +744,10 @@ export async function executeStoredScript(args: {
     `${args.runId}${extensionForScript(interpreter, args.scriptFile)}`,
   );
   await writeFile(scriptPath, args.scriptSource, { mode: 0o700 });
-  const roomPath = await resolveRoomBinary();
+  const [roomPath, inheritedPath] = await Promise.all([
+    resolveRoomBinary(),
+    localScriptPath(process.env.PATH),
+  ]);
   // The app's own NODE_ENV is not the loop's: npm would skip dev dependencies under production (#2945). Nor is its
   // CURL_SSL_BACKEND (#4556).
   const { NODE_ENV: _appNodeEnv, ...appEnv } = withoutSecureTransportCurl(
@@ -741,7 +772,12 @@ export async function executeStoredScript(args: {
     ...appEnv,
     ...(args.env ?? {}),
     // room-cli's folder stays ahead of the app's PATH; an older room-cli in the loop's folders re-execs ROOM_CLI.
-    PATH: [loopPath, scriptPathEnv(roomPath, process.env.PATH)]
+    PATH: [
+      loopPath,
+      scriptPathEnv(roomPath, inheritedPath),
+      // Finder-launched apps can lack both Homebrew locations (#5517).
+      process.platform === "darwin" ? "/opt/homebrew/bin:/usr/local/bin" : null,
+    ]
       .filter(Boolean)
       .join(delimiter),
     ROOM_SERVER_URL: args.serverUrl,
@@ -763,19 +799,34 @@ export async function executeStoredScript(args: {
   const cliDir = process.env.ROOM_CLI_DIR?.trim();
   const python =
     cliDir && isAbsolute(cliDir) ? bundledWindowsPython(cliDir) : undefined;
-  const hasPython = Object.keys(scriptEnv).some((key) =>
+  const pythonKey = Object.keys(scriptEnv).find((key) =>
     process.platform === "win32"
       ? key.toUpperCase() === "ROOM_PYTHON"
       : key === "ROOM_PYTHON",
   );
-  if (python !== undefined && !hasPython) scriptEnv.ROOM_PYTHON = python;
+  if (python !== undefined && !pythonKey) scriptEnv.ROOM_PYTHON = python;
   const cwd = scriptsRoot(args.pluginDataDir);
   await mkdir(cwd, { recursive: true });
   let shellWarning = "";
-  const loopCommand =
+  let loopCommand =
     process.platform === "win32"
       ? loopWindowsInterpreter(interpreter, loopPath)
       : null;
+  if (process.platform === "win32" && interpreter === "python3" && !loopCommand) {
+    // A Store alias can be a real Python. Probe it without running the loop's script twice (#4827).
+    try {
+      await execFileAsync(interpreter, ["--version"], {
+        cwd, env: normalizeWindowsEnv(scriptEnv), timeout: 5_000, windowsHide: true,
+      });
+    } catch (error) {
+      const code = (error as { code?: unknown }).code;
+      if (code === 9009 || code === "ENOENT") {
+        loopCommand =
+          loopWindowsInterpreter(interpreter, process.env.PATH) ??
+          absoluteLoopFolder(scriptEnv[pythonKey ?? "ROOM_PYTHON"] ?? "");
+      }
+    }
+  }
   const windowsShell =
     process.platform !== "win32"
       ? null

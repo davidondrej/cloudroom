@@ -8,13 +8,13 @@ const appDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 
 // Hot UI components and hooks where React Compiler bailouts cause visible click/typing lag.
 const LOCKED_HOT_FILES = [
-  "src/views/thread-detail/ThreadDetailView.tsx",
-  "src/views/thread-detail/ThreadDetailPromptArea.tsx",
+  "src/views/thread-detail/detail-screen.tsx",
+  "src/views/thread-detail/prompt-composer.tsx",
   "src/components/promptbox/NewThreadComposer.tsx",
   "src/components/promptbox/PromptBoxInternal.tsx",
   "src/components/ui/bottom-anchored-scroll-body.tsx",
-  "src/components/thread/timeline/ThreadTimelineRows.tsx",
-  "src/components/thread/timeline/useThreadTimelineController.ts",
+  "src/components/thread/timeline/render/timeline-rows-root.tsx",
+  "src/components/thread/timeline/scroll/timeline-pagination.ts",
   "src/components/sidebar/SidebarWindowedItems.tsx",
   "src/components/sidebar/windowing/use-sidebar-window.ts",
   "src/hooks/useThreadCreationOptions.ts",

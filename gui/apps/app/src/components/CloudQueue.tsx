@@ -205,7 +205,7 @@ export function PlanCard() {
       {/* Two equal halves, never lime (ADR 20261225-210925). In a narrow sidebar they stack. */}
       {!inNativeApp() && <div className="mt-3 grid grid-cols-[repeat(auto-fit,minmax(6.5rem,1fr))] gap-2">
         <Button type="button" size="sm" variant="secondary" className="h-7 px-2.5" onClick={() => openUpgrade("plan_card", 20_000)}>Buy credits</Button>
-        <Button type="button" size="sm" className={cn("h-7 px-2.5", WHITE_BUTTON_CLASS)} onClick={() => openUpgrade("plan_card")}>Upgrade to Pro</Button>
+        <Button type="button" size="sm" className={cn("h-7 px-2.5", WHITE_BUTTON_CLASS)} onClick={() => openUpgrade("plan_card_pro")}>Upgrade to Pro</Button>
       </div>}
     </section>
   );
@@ -226,7 +226,7 @@ function PlanMeter({ plan, used, limit, extra, extraTotal, onExpand }: { plan: s
         {onExpand
           ? <button type="button" title="Show the full card" className="flex min-w-0 items-center gap-1 truncate text-muted-foreground hover:text-foreground" onClick={onExpand}>{label}<Icon name="ChevronUp" className="size-3 shrink-0" aria-hidden /></button>
           : <span className="min-w-0 truncate text-muted-foreground">{label}</span>}
-        {!inNativeApp() && <button type="button" className="shrink-0 border border-foreground/30 px-1.5 leading-5 text-foreground hover:bg-foreground/5" onClick={() => openUpgrade("plan_card")}>{plan === "free" ? "Upgrade" : "+ buy more"}</button>}
+        {!inNativeApp() && <button type="button" className="shrink-0 border border-foreground/30 px-1.5 leading-5 text-foreground hover:bg-foreground/5" onClick={() => openUpgrade(plan === "free" ? "plan_card_pro" : "plan_card")}>{plan === "free" ? "Upgrade" : "+ buy more"}</button>}
       </p>
       {extra > 0
         ? <CreditsBar className="mt-1.5 h-1 bg-foreground/10" plan={planLeft} limit={limit} extra={extra} extraTotal={extraTotal} planClassName={calm ? "bg-primary" : "bg-warning"} edgeClassName="border-sidebar" />

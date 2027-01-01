@@ -1,5 +1,9 @@
 import { and, eq } from "drizzle-orm";
-import { markThreadDeleted, threadPluginMetadata } from "@cloudroom/db";
+import {
+  markThreadDeleted,
+  threadPluginMetadata,
+  threads,
+} from "@cloudroom/db";
 import { jsonObjectSchema, PLUGIN_METADATA_MAX_BYTES } from "@cloudroom/domain";
 import { describe, expect, it, vi } from "vitest";
 import { readJson } from "../helpers/json.js";
@@ -76,6 +80,31 @@ function namespaceShape(metadataJson: string | undefined) {
 }
 
 describe("public thread plugin metadata routes", () => {
+  it("keeps local plugin metadata when a plugin updates the thread in Cloud", async () => {
+    await withTestHarness(async (harness) => {
+      const { id } = seedMetadataThread(harness);
+      const pluginId = "linear";
+      const local = await patchMetadata(harness, id, {
+        pluginId,
+        set: { card: 1 },
+      });
+      expect(local.status).toBe(200);
+      harness.db
+        .update(threads)
+        .set({ executionTarget: "cloud" })
+        .where(eq(threads.id, id))
+        .run();
+
+      const cloud = await patchMetadata(harness, id, {
+        pluginId,
+        set: { done: true },
+      });
+      const updated = { status: 200, body: { card: 1, done: true } };
+      expect(cloud).toEqual(updated);
+      expect(await getMetadata(harness, id, pluginId)).toEqual(updated);
+    });
+  });
+
   it("returns 413 when a patch pushes the namespace over 256 KiB and keeps the stored namespace", async () => {
     await withTestHarness(async (harness) => {
       const thread = seedMetadataThread(harness);

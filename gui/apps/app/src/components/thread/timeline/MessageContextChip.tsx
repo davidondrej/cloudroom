@@ -1,5 +1,8 @@
 import { useId, useState } from "react";
-import type { MessageContextBlockSegment } from "@cloudroom/client-core";
+import {
+  parsePageNote,
+  type MessageContextBlockSegment,
+} from "@cloudroom/client-core";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 
@@ -18,6 +21,64 @@ export function MessageContextQuoteGlyph({
       <path d="M7 7h4v4H8.5c0 2 1 3 2.5 3.5V17C8 16.5 6 14.5 6 11V8a1 1 0 0 1 1-1Zm8 0h4v4h-2.5c0 2 1 3 2.5 3.5V17c-3-.5-5-2.5-5-6V8a1 1 0 0 1 1-1Z" />
     </svg>
   );
+}
+
+/** What a chip shows: a quoted message's first words, a page comment, or the name of a page element. */
+export function MessageContextLabel({
+  glyphClassName,
+  messageNumber,
+  text,
+}: MessageContextChipProps & { glyphClassName?: string }) {
+  const note = parsePageNote(text);
+  if (note?.kind === "comment") {
+    return (
+      <>
+        <span className="inline-flex h-4 min-w-4 shrink-0 items-center justify-center self-center rounded-full bg-black px-1 text-[10px] leading-none font-bold text-white tabular-nums dark:bg-white dark:text-black">
+          {note.number}
+        </span>
+        <span className="min-w-0 truncate">{note.comment}</span>
+      </>
+    );
+  }
+  if (note) {
+    return (
+      <>
+        <Icon
+          name="Cursor"
+          aria-hidden
+          className="size-3 shrink-0 self-center"
+        />
+        <span className="min-w-0 truncate">{note.name}</span>
+      </>
+    );
+  }
+  return (
+    <>
+      <MessageContextQuoteGlyph className={glyphClassName} />
+      <span className="min-w-0 truncate italic">
+        {text.replace(/\s+/gu, " ").trim()}
+      </span>
+      {messageNumber !== null ? (
+        <span className="shrink-0 text-muted-foreground">#{messageNumber}</span>
+      ) : null}
+    </>
+  );
+}
+
+/** Where a chip's text comes from. */
+export function messageContextHeading({
+  messageNumber,
+  text,
+}: MessageContextChipProps): string {
+  const note = parsePageNote(text);
+  if (!note)
+    return messageNumber !== null
+      ? `Replying to message #${messageNumber}`
+      : "Replying to quoted context";
+  const page = note.url.replace(/^https?:\/\/|\/$/gu, "");
+  return note.kind === "comment"
+    ? `Comment ${note.number} on ${page}`
+    : `Element on ${page}`;
 }
 
 function countWords(text: string): number {
@@ -39,10 +100,13 @@ export function MessageContextChip({
 }: MessageContextChipProps) {
   const [expanded, setExpanded] = useState(false);
   const bodyId = useId();
-  const excerpt = text.replace(/\s+/gu, " ").trim();
   const words = countWords(text);
-  const heading =
-    messageNumber !== null ? `Message #${messageNumber}` : "Quoted context";
+  const isPageNote = parsePageNote(text) !== null;
+  const heading = isPageNote
+    ? messageContextHeading({ messageNumber, text })
+    : messageNumber !== null
+      ? `Message #${messageNumber}`
+      : "Quoted context";
   const toggleLabel = expanded
     ? `Collapse ${heading.toLowerCase()}`
     : `Expand ${heading.toLowerCase()}`;
@@ -69,13 +133,15 @@ export function MessageContextChip({
             : "inline-flex min-w-0 max-w-full cursor-pointer select-none items-center gap-1.5 rounded-md bg-foreground/[0.06] py-1 pl-2 pr-1.5 text-xs leading-4 text-foreground transition-colors hover:bg-foreground/[0.09] focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring dark:bg-foreground/[0.08] dark:hover:bg-foreground/[0.12]"
         }
       >
-        <MessageContextQuoteGlyph />
         {expanded ? (
           <>
+            {isPageNote ? null : <MessageContextQuoteGlyph />}
             <span className="font-medium text-muted-foreground">{heading}</span>
-            <span className="text-muted-foreground/55">
-              · {words} {words === 1 ? "word" : "words"}
-            </span>
+            {isPageNote ? null : (
+              <span className="text-muted-foreground/55">
+                · {words} {words === 1 ? "word" : "words"}
+              </span>
+            )}
             <Icon
               name="ChevronUp"
               aria-hidden
@@ -84,12 +150,7 @@ export function MessageContextChip({
           </>
         ) : (
           <>
-            <span className="truncate italic">{excerpt}</span>
-            {messageNumber !== null ? (
-              <span className="shrink-0 text-muted-foreground">
-                #{messageNumber}
-              </span>
-            ) : null}
+            <MessageContextLabel messageNumber={messageNumber} text={text} />
             <span className="ml-0.5 inline-flex items-center border-l border-foreground/10 pl-1.5 text-muted-foreground">
               <Icon
                 name="ChevronDown"

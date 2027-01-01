@@ -77,6 +77,8 @@ Configuration is resolved in this order:
 than `https://cloudroom.run`, for development. Dev copies (`pnpm dev`) connect
 only when it is set, because they serve no app for phones to open.
 
+`CLOUDROOM_CODEX_POOL=1` enables the experimental host-level shared `codex app-server` pool so Local Codex threads share one server per binary/account/environment key (opt-in until Codex releases rollout writer locks immediately on `thread/unsubscribe`).
+
 After editing `config.json` or `env.json`, restart the app. Changing or removing
 `ROOM_SERVER_BIND_HOST` does not close an existing `0.0.0.0` listener until then.
 
@@ -183,8 +185,9 @@ Code sessions and Cloud Codex/Pi sessions. Use
 `room-cli settings general commandGuardEnabled <true|false>` or the existing
 `system.updateGeneralSettings` API. Start a new session after changing it.
 Personal guards and running commands are unchanged. Cloud starts require a core
-with `command_guard` support when enabled. This is accident prevention, not a
-sandbox; scripts, alternate tools, and obfuscated commands can bypass it.
+with `command_guard` support when enabled. On Windows it also knows drives,
+PowerShell and cmd. This is accident prevention, not a sandbox; scripts,
+alternate tools, and obfuscated commands can bypass it.
 
 The "Show diagnostic events" toggle in Settings → General → Privacy & diagnostics shows provider
 environment resolution and raw provider events that bb does not yet understand.
@@ -206,6 +209,12 @@ queues and Command+Enter steers. "Steer" swaps them. Ctrl+Enter is the same
 modifier shortcut on Windows and Linux. Existing saved preferences are preserved.
 Set it with `room-cli settings general steerActiveThreadOnEnter <true|false>`,
 where `true` is "Steer".
+
+Settings → General → Time zone is your time zone. Agents write times in it, and
+loops on "My time" move with it. It follows this computer until you pick one, also
+when you travel (on Windows, after an app restart).
+`room-cli settings general timeZone` shows it. Add a name like `Asia/Bangkok` to
+change it, or `null` to follow this computer again.
 
 The optional Streamer mode plugin hides private things on screen while you record
 or share your screen: API keys, passwords, emails, IP addresses, and your own list
@@ -254,16 +263,19 @@ Connect when missing), its CLI version, the Auto-update switch
 With Auto-update on, Cloudroom checks connected machines on startup, on
 reconnect, and every two minutes. A check skips an agent that answered in the
 last 30 minutes: each answer can run npm and `claude doctor` on the machine.
-Opening Settings → Updates still asks the machine right away. Cloudroom
-installs updates as soon as it finds them,
-even while threads run. Settings shows progress. A failed update retries
+Opening Settings → Updates still asks the machine right away. An update waits
+until none of that agent's Local threads on that machine is working; Cloud
+threads don't count. Until then the usual Update button stays, for updating
+right away. Settings shows progress. A failed update retries
 on the first check at least two minutes later. After two failures, the sidebar
 offers Retry and automatic checks retry that version hourly. Standalone Codex and native Claude Code use their
 own release channels. On Windows, a Cursor build such as `2026.12.10-bbb5732`
 counts as newer only on a later day: Cursor's launcher there picks builds by
 date (#4235).
-The switch is off by default and shows for agents whose newest version
-Cloudroom can read: npm CLIs and Cursor (from its install script).
+The switch shows for agents whose newest version Cloudroom can read: npm CLIs
+and Cursor (from its install script). Cloudroom turns it on once for Claude
+Code, unless Claude Code's own background updates are off
+(`DISABLE_AUTOUPDATER`). It is off by default for the others.
 Agents that can be installed but are not appear under "Not installed" with an
 Install button. Settings → Updates covers Cloudroom itself and other machines'
 CLIs; it links here for this Mac's agents.
@@ -696,7 +708,6 @@ change or when new values arrive, unless another client has saved that key since
 | `sidebar.navigationProvider`      | Plugin key, `__automatic__`, or `__builtin__`       |
 | `sidebar.threadListProvider`      | Plugin key, `__automatic__`, or `__builtin__`       |
 | `appearance.theme`                | `light`, `dark`, or `system` (default)              |
-| `appearance.showSubagentBar`     | `false` hides the subagent bar under thread titles  |
 | `defaults.startingMachine`        | `last` (default: Cloud, except a project where Local was picked in the last 24 hours), `cloud`, or `local` |
 | `defaults.showUltraEfforts`       | `true` adds Claude Ultracode and Codex Ultra to the effort menu (default `false`) |
 
@@ -867,10 +878,11 @@ foreground client and no pairing step.
 - `room-cli connect phone` prints the phone setup link, cloudroom.dev/m.
   `room-cli connect sign-out-phones` ends every phone session.
 - `room-cli connect expose <port>` run from a thread shares that thread
-  environment's enrolled host. Server-host URLs are
-  `https://<id>--<port>.cloudroom.run`; remote hosts use
-  `https://<machine-id>--<port>.cloudroom.run` and proxy directly through the
-  owning daemon. Outside a thread the command defaults to the server host;
+  environment's enrolled host. The link gets a readable name from the page's title
+  and folder, like `https://todo-list-app.cloudroom.run`, and the app keeps it.
+  `--name <words-with-dashes>` picks another one. The port's own address,
+  `https://<id>--<port>.cloudroom.run`, works too; a remote host has its own ID
+  and proxies directly through its daemon. Outside a thread the command defaults to the server host;
   `--host <name-or-id>` overrides host resolution. Only phones and browsers
   signed in to this Mac can open a share. `unexpose` and `shares` use the same
   host resolution; their JSON rows include `hostId`, `hostName`, `port`, and

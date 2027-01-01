@@ -443,9 +443,31 @@ impl Terminal {
     }
 }
 
-struct Sender<W> {
+pub(crate) struct Sender<W> {
     out: Arc<tokio::sync::Mutex<W>>,
     ws: bool,
+}
+
+type Halves<S> = (
+    Reader<tokio::io::ReadHalf<S>, tokio::io::WriteHalf<S>>,
+    Sender<tokio::io::WriteHalf<S>>,
+);
+
+/// A stream after an RFC 6455 handshake, as the server: the client's masked frames in, plain frames out. Preview
+/// tunnels use it too, behind relays that carry only WebSocket messages (#1798).
+pub(crate) fn websocket<S: AsyncRead + AsyncWrite>(stream: S) -> Halves<S> {
+    let (input, out) = tokio::io::split(stream);
+    let sender = Sender {
+        out: Arc::new(tokio::sync::Mutex::new(out)),
+        ws: true,
+    };
+    let reader = Reader {
+        input,
+        pong: Some(sender.clone()),
+        buf: Vec::new(),
+        in_message: false,
+    };
+    (reader, sender)
 }
 
 impl<W> Clone for Sender<W> {
@@ -468,7 +490,7 @@ impl<W: AsyncWrite + Unpin> Sender<W> {
         .map_err(|_| io::Error::other("the app stopped reading the terminal"))?
     }
 
-    async fn write_ws(&self, opcode: u8, payload: &[u8]) -> io::Result<()> {
+    pub(crate) async fn write_ws(&self, opcode: u8, payload: &[u8]) -> io::Result<()> {
         let mut frame = Vec::with_capacity(10 + payload.len());
         frame.push(0x80 | opcode);
         match payload.len() {
@@ -486,6 +508,21 @@ impl<W: AsyncWrite + Unpin> Sender<W> {
         self.write_bytes(&frame).await
     }
 
+    /// A close frame with `code` and up to 123 bytes of `reason`, then the end of the stream.
+    pub(crate) async fn close(&self, code: u16, reason: &str) {
+        let mut end = reason.len().min(123);
+        while !reason.is_char_boundary(end) {
+            end -= 1;
+        }
+        let mut payload = code.to_be_bytes().to_vec();
+        payload.extend_from_slice(&reason.as_bytes()[..end]);
+        let _ = self.write_ws(0x8, &payload).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            self.out.lock().await.shutdown().await
+        })
+        .await;
+    }
+
     async fn frame(&self, kind: u8, data: &[u8]) -> io::Result<()> {
         let mut bytes = Vec::with_capacity(5 + data.len());
         bytes.push(kind);
@@ -499,7 +536,7 @@ impl<W: AsyncWrite + Unpin> Sender<W> {
     }
 }
 
-struct Reader<R, W> {
+pub(crate) struct Reader<R, W> {
     input: R,
     pong: Option<Sender<W>>,
     buf: Vec<u8>,
@@ -507,12 +544,37 @@ struct Reader<R, W> {
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Reader<R, W> {
+    /// WebSocket only: up to `dest.len()` bytes of the client's binary messages, or 0 once it closes or leaves.
+    pub(crate) async fn read_some(&mut self, dest: &mut [u8]) -> io::Result<usize> {
+        if self.buf.is_empty() {
+            match self.fill(1).await {
+                Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(0),
+                other => other?,
+            }
+        }
+        let read = dest.len().min(self.buf.len());
+        dest[..read].copy_from_slice(&self.buf[..read]);
+        self.buf.drain(..read);
+        Ok(read)
+    }
+
     async fn read_exact(&mut self, dest: &mut [u8]) -> io::Result<()> {
-        let Some(pong) = &self.pong else {
+        if self.pong.is_none() {
             self.input.read_exact(dest).await?;
             return Ok(());
+        }
+        self.fill(dest.len()).await?;
+        dest.copy_from_slice(&self.buf[..dest.len()]);
+        self.buf.drain(..dest.len());
+        Ok(())
+    }
+
+    /// Reads WebSocket frames until `want` bytes of messages wait in `buf`, answering pings.
+    async fn fill(&mut self, want: usize) -> io::Result<()> {
+        let Some(pong) = &self.pong else {
+            return Err(io::Error::other("not a websocket"));
         };
-        while self.buf.len() < dest.len() {
+        while self.buf.len() < want {
             let mut head = [0u8; 2];
             self.input.read_exact(&mut head).await?;
             let (fin, opcode) = ((head[0] & 0x80) != 0, head[0] & 0x0f);
@@ -550,13 +612,11 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Reader<R, W> {
                 _ => return Err(io::Error::other("unsupported websocket frame")),
             }
         }
-        dest.copy_from_slice(&self.buf[..dest.len()]);
-        self.buf.drain(..dest.len());
         Ok(())
     }
 }
 
-fn ws_accept(key: &str) -> String {
+pub(crate) fn ws_accept(key: &str) -> String {
     let digest = ring::digest::digest(
         &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
         format!("{key}{WS_GUID}").as_bytes(),

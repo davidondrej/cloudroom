@@ -101,13 +101,19 @@ export class PermissionEscalationTracker {
 
 function buildCommandGuardHook(): HookCallback {
   return async (input) => {
-    if (input.hook_event_name !== "PreToolUse" || input.tool_name !== "Bash") {
+    if (
+      input.hook_event_name !== "PreToolUse" ||
+      (input.tool_name !== "Bash" && input.tool_name !== "PowerShell")
+    ) {
       return {};
     }
     const command = (input.tool_input as { command?: unknown }).command;
     const reason =
       typeof command === "string"
-        ? checkCommand(command)
+        ? checkCommand(
+            command,
+            input.tool_name === "PowerShell" ? "powershell" : "bash",
+          )
         : "Cloudroom Command Guard could not inspect this command. Execution blocked.";
     return reason
       ? {
@@ -263,7 +269,8 @@ export function buildTrackedSessionOptions(args: {
   if (args.params.commandGuardEnabled !== false) {
     options.hooks.PreToolUse!.unshift({
       hooks: [buildCommandGuardHook()],
-      matcher: "Bash",
+      // Claude Code's PowerShell tool is checked on Windows only.
+      matcher: process.platform === "win32" ? "Bash|PowerShell" : "Bash",
     });
   }
   options.recordThreadId = () => args.threadIdRef.current;

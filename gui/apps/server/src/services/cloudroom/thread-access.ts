@@ -1,5 +1,5 @@
 import { getPluginKvValue, type DbConnection, type DbQueryConnection } from "@cloudroom/db";
-import { DIRECTOR_PLUGIN_ID, isMentionableHiddenThread, type Thread, type ThreadQueuedMessage } from "@cloudroom/domain";
+import { DIRECTOR_PLUGIN_ID, isExperiment, isMentionableHiddenThread, type Thread, type ThreadQueuedMessage } from "@cloudroom/domain";
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
 import { sandboxThread, type SandboxReach } from "./sandboxes.js";
@@ -15,9 +15,10 @@ export const THREAD_MESSAGES = 2_000;
 export const SEARCH_LIMIT = 50;
 const id = z.string().min(1).max(80);
 const thread = z.string().regex(/^thr_[A-Za-z0-9_-]{1,60}$/);
+export const tellModeSchema = z.enum(["queue", "steer", "auto"]).default("queue");
 export const threadRequestSchema = z.discriminatedUnion("action", [
   z.object({ id, action: z.literal("read"), thread, all: z.boolean().default(false) }),
-  z.object({ id, action: z.literal("tell"), thread, text: z.string().min(1).max(262_144), key: z.string().max(64).optional() }),
+  z.object({ id, action: z.literal("tell"), thread, mode: tellModeSchema, text: z.string().min(1).max(262_144), key: z.string().max(64).optional() }),
   z.object({ id, action: z.literal("stop"), thread }),
   z.object({ id, action: z.literal("search"), search: z.string().min(1).transform((words) => words.slice(0, 200)), archived: z.boolean().default(false) }),
   z.object({ id, action: z.literal("queue_list"), thread }),
@@ -52,14 +53,18 @@ export function accessRefusal(level: ThreadAccess, action: ThreadRequest["action
   if (!keys && !mac) return null;
   const why = keys ? `This sandbox has only the API keys picked for it${mac ? " and no Mac access" : ""}` : "Mac access is turned off for this sandbox";
   const fix = [keys && "give it all secrets in its Secrets row", mac && "turn on its Mac access in its loop settings"].filter(Boolean).join(" and ");
-  return `${why}, so it can't read, search or message the user's other threads. Do not retry. Its own subagents and \`room-cli thread tell --parent\` still work. If a loop needs other threads, the user can ${fix}. That applies from its next run. A child thread keeps what it was started with.`;
+  return `${why}, so it can't read, search or message the user's other threads. Do not retry. Its own subagents still work. Only child threads can use \`room-cli thread tell --parent\`. If a loop needs other threads, the user can ${fix}. That applies from its next run. A child thread keeps what it was started with.`;
 }
+
+/** A name in a key list that takes access away, like the website's `isMark` (web/lib/loop-secrets.ts): an outside
+ *  app's, a scan's or an experiment's. A list without one gets more than the list with it. */
+const isMark = (key: string) => key === "app:outside" || key.startsWith("scan:") || isExperiment(key);
 
 /** Whether a sandbox with `holder`'s reach holds every key, Mac access and trust scope of `target`'s, like the website's
  *  `sandboxHolds` (web/lib/loop-secrets.ts, #5004): a narrower Cloud parent never steers, reads or hears from a wider
- *  thread under it. What an older website doesn't say fails closed. */
+ *  thread under it. Each mark of the holder's list is in the target's too; an experiment's own mark only takes more away. What an older website doesn't say fails closed. */
 export function reachHolds(holder: SandboxReach, target: SandboxReach): boolean {
-  if (holder.keys !== null && (target.keys === null || !target.keys.every((key) => holder.keys!.includes(key)))) return false;
+  if (holder.keys !== null && (target.keys === null || !target.keys.every((key) => isExperiment(key) || holder.keys!.includes(key)) || !holder.keys.every((key) => !isMark(key) || target.keys!.includes(key)))) return false;
   if (!target.environment && (target.macJobs ?? true) && !holder.allowMac) return false;
   return Boolean(target.environment || target.unlockable === false || holder.unlockable);
 }
@@ -84,6 +89,17 @@ export function reachLookup(rt: { host: { db: DbQueryConnection }; sandboxes: { 
   return { row, sandbox, reach };
 }
 export type ReachLookup = ReturnType<typeof reachLookup>;
+
+/** Whether a teammate may steer the sandbox `childId` runs in (#5871); a child without one (a VM's) has no mark. The
+ *  website signed in here answers only for its own account, with no row for any other: another account's child rejects,
+ *  so its mark never reads as none. */
+export async function guestMark(rt: { host: { db: DbQueryConnection }; sandboxes: { sandboxReach(thread: string, fresh?: boolean, mac?: boolean): Promise<SandboxReach | undefined> }; otherAccountThread(saved: Binding): Promise<boolean> }, childId: string): Promise<boolean> {
+  const saved = binding(rt.host.db, childId), sandbox = sandboxThread(saved?.coreUrl ?? ""), mine = async () => { if (saved && await rt.otherAccountThread(saved)) throw new Error("This subagent is another Cloudroom account's."); };
+  await mine();
+  const reach = sandbox ? await rt.sandboxes.sandboxReach(sandbox, false, false) : undefined;
+  await mine();
+  return reach?.guest === true;
+}
 
 /** Whether each thread on `path` (a thread, then each parent up to the one that would steer, read or hear from it) runs
  *  in a sandbox its parent's holds (`reachHolds`), as the website checks each link (web/lib/mobile.ts `subagent`, #5045).
@@ -130,7 +146,7 @@ export const NARROWER_PARENT = "This thread can't move under that one: it lacks 
 
 /** Why a Cloud agent may not reach a thread outside its own Cloud environment past its parent (ADR 20261201-163000).
  *  Like the website's (web/lib/mobile.ts). */
-export const OTHER_ENVIRONMENT = "That thread is in another Cloud environment, or on the user's computer, so this thread can't read or message it: each Cloud environment keeps its own GitHub login and API keys. Do not retry. Its own subagents, its parent (`room-cli thread tell --parent`) and the other threads of its own Cloud environment still work.";
+export const OTHER_ENVIRONMENT = "That thread is in another Cloud environment, or on the user's computer, so this thread can't read or message it: each Cloud environment keeps its own GitHub login and API keys. Do not retry. Its own subagents and the other threads of its own Cloud environment still work. Only child threads can use `room-cli thread tell --parent`.";
 export const UNCONFIRMED_ENVIRONMENT = "Cloudroom couldn't confirm which Cloud environment that thread is in, so it didn't reach it. Try again.";
 /** A tell to a Director chat the account replaced or archived (#5179). Like the website's (web/lib/mobile/tree.ts). */
 export const PAST_DIRECTOR = "Not delivered: that thread is a past Director chat, which no longer takes messages, and sending it again won't help. Say what it needed in your reply here instead; the user sees it.";
@@ -228,17 +244,22 @@ function queuedMessagePreview(message: ThreadQueuedMessage): string {
 export function queueListAnswer(target: Thread, messages: ThreadQueuedMessage[], paused: boolean) {
   const state = target.archivedAt ? "archived" : target.status;
   const head = { id: target.id, title: threadTitle(target), state, paused };
-  const items = messages.map((m) => ({
-    id: m.id,
-    text: clip(queuedMessagePreview(m), 4_000),
-    initiator: m.initiator,
-    ...(m.senderThreadId ? { senderThreadId: m.senderThreadId } : {}),
-    ...(m.pausedByStop ? { pausedByStop: true } : {}),
-    ...(m.waitingOn ? { waitingOn: m.waitingOn } : {}),
-    ...(m.failureReason ? { failureReason: clip(m.failureReason, 500) } : {}),
-    ...(m.sendAt !== null ? { sendAt: m.sendAt } : {}),
-    createdAt: m.createdAt,
-  }));
+  const items = messages.map((m) => {
+    const preview = queuedMessagePreview(m), text = clip(preview, 4_000);
+    return {
+      id: m.id,
+      text,
+      // Clipped to bound the answer: said per message and in the list's `truncated` (#6106).
+      ...(text !== preview ? { truncated: true } : {}),
+      initiator: m.initiator,
+      ...(m.senderThreadId ? { senderThreadId: m.senderThreadId } : {}),
+      ...(m.pausedByStop ? { pausedByStop: true } : {}),
+      ...(m.waitingOn ? { waitingOn: m.waitingOn } : {}),
+      ...(m.failureReason ? { failureReason: clip(m.failureReason, 500) } : {}),
+      ...(m.sendAt !== null ? { sendAt: m.sendAt } : {}),
+      createdAt: m.createdAt,
+    };
+  });
   let room = ANSWER_BYTES - bytes(head) - 64;
   const kept: typeof items = [];
   for (const item of items) {
@@ -247,7 +268,7 @@ export function queueListAnswer(target: Thread, messages: ThreadQueuedMessage[],
     room -= size;
     kept.push(item);
   }
-  return { ...head, queuedMessages: kept, truncated: kept.length < items.length };
+  return { ...head, queuedMessages: kept, truncated: kept.length < items.length || kept.some((m) => m.truncated) };
 }
 
 export interface CloudQueueAccess {

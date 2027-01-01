@@ -1374,16 +1374,24 @@ describe("thread command dispatch", () => {
       "chat-file-copies",
       "thread-sibling",
     );
+    const unsavedNotesDir = path.join(dataDir, "claude-unsaved-sessions");
+    const unsavedNotePath = path.join(unsavedNotesDir, "thread-delete.json");
+    const siblingUnsavedNotePath = path.join(
+      unsavedNotesDir,
+      "thread-sibling.json",
+    );
     for (const folder of [storagePath, siblingPath]) {
       await fs.mkdir(folder);
     }
-    for (const folder of [copiesPath, siblingCopiesPath]) {
+    for (const folder of [copiesPath, siblingCopiesPath, unsavedNotesDir]) {
       await fs.mkdir(folder, { recursive: true });
     }
     await fs.writeFile(path.join(storagePath, "artifact.txt"), "delete me");
     await fs.writeFile(path.join(siblingPath, "artifact.txt"), "keep me");
     await fs.writeFile(path.join(copiesPath, "copy.png"), "delete me");
     await fs.writeFile(path.join(siblingCopiesPath, "copy.png"), "keep me");
+    await fs.writeFile(unsavedNotePath, '{"sessionIds":["s1"]}');
+    await fs.writeFile(siblingUnsavedNotePath, '{"sessionIds":["s2"]}');
     const harness = createHarness();
 
     await dispatchCommand(
@@ -1426,8 +1434,8 @@ describe("thread command dispatch", () => {
         harness.dispatchOptions({ dataDir, threadStorageRootPath }),
       ),
     ).resolves.toEqual({ providerCheckpointId: null });
-    for (const folder of [storagePath, copiesPath]) {
-      await expect(fs.stat(folder)).rejects.toMatchObject({ code: "ENOENT" });
+    for (const target of [storagePath, copiesPath, unsavedNotePath]) {
+      await expect(fs.stat(target)).rejects.toMatchObject({ code: "ENOENT" });
     }
     await expect(
       fs.readFile(path.join(siblingPath, "artifact.txt"), "utf8"),
@@ -1435,6 +1443,9 @@ describe("thread command dispatch", () => {
     await expect(
       fs.readFile(path.join(siblingCopiesPath, "copy.png"), "utf8"),
     ).resolves.toBe("keep me");
+    await expect(fs.readFile(siblingUnsavedNotePath, "utf8")).resolves.toBe(
+      '{"sessionIds":["s2"]}',
+    );
     expect(harness.runtimeState.stoppedThreadId).toBe("thread-delete");
     expect(harness.runtime.hasThread("thread-delete")).toBe(false);
 
@@ -2776,6 +2787,37 @@ describe("reopening a thread before a message", () => {
     };
     return { harness, calls: () => calls };
   }
+
+  it("resumes in a renamed folder on the first idle turn but leaves a busy runtime alone", async () => {
+    const root = await makeTempDir("room-moved-project-");
+    const oldPath = path.join(root, "old");
+    const newPath = path.join(root, "new");
+    await fs.mkdir(oldPath);
+    const before = createFakeRuntime();
+    const after = createFakeRuntime();
+    const runtimeManager = new RuntimeManager({
+      createRuntime: ({ workspacePath }) =>
+        workspacePath === oldPath ? before.runtime : after.runtime,
+    });
+    const options = makeDispatchOptions({ runtimeManager });
+    const submit = (workspacePath: string) => {
+      const command = submitTo("fake", "thread-moved");
+      command.resumeContext.workspaceContext.workspacePath = workspacePath;
+      return dispatchCommand(command, options);
+    };
+    await submit(oldPath);
+    await fs.rename(oldPath, newPath);
+    await expect(submit(newPath)).rejects.toMatchObject({
+      code: "workspace_type_mismatch",
+    });
+    expect(before.state.shutdownCount).toBe(0);
+
+    before.threadControls.endActiveTurn("thread-moved");
+    await submit(newPath);
+    expect(before.state.shutdownCount).toBe(1);
+    expect(after.state.resumedThreadId).toBe("thread-moved");
+    expect(after.state.ranTurnText).toBe("hi");
+  });
 
   it("retries an offline Antigravity reopen and sends the message once", async () => {
     const { harness, calls } = harnessWithFailingResumes(1);

@@ -17,6 +17,7 @@ class FakeApi:
         self.files, self.diagnostics, self.reports, self.automations, self.calls = {}, [], [], [], []
         # The thread row's session, as the website keeps it (#237): `thread` reports apply only to it.
         self.threads, self.row_session = [], None
+        self.allow_mac = None
         # Takes a switch but loses the answer, as when Core stops before hearing it.
         self.lose_continue = False
         api = self
@@ -59,6 +60,8 @@ class FakeApi:
                     records = [r for r in api.records(query['session']) if r['sequence'] > after]
                     return self.answer(200, {'records': records[:limit], 'more': len(records) > limit})
                 payload = json.loads(self.body() or b'null')
+                if op == 'mac' and api.allow_mac is not None:
+                    return self.answer(200, {'found': True, 'secrets': [], 'allow_mac': api.allow_mac, 'environment': None})
                 if op == 'uploads':
                     host = self.headers.get('Host')
                     links = [{'url': f"http://{host}/files/{api.store}/{c['session']}/{c['first']:020}-{c['last']:020}.jsonl.gz"} for c in payload['chunks']]

@@ -4,7 +4,7 @@ import { useNavigate } from "react-router";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { AnalyticsTabs } from "@/components/settings/AnalyticsTabs";
-import { creditsWaveKey, type CreditsWave } from "@/components/settings/CreditsUsageSection";
+import { creditsMapKey, type CreditsMap } from "@/components/settings/CreditsUsageSection";
 import { projectSkillsQueryKey, systemSkillUsageQueryKey, systemUsageAnalyticsQueryKey } from "@/hooks/queries/query-keys";
 import { SettingsStoryChrome } from "../../../.ladle/story-settings-chrome";
 
@@ -20,43 +20,25 @@ const THREADS: [string, (d: number, h: number) => number][] = [
   ["Write the checkout tests", (d, h) => (d <= 2 ? 110 * work(h) : 0)],
   ["nightly-tests", (_d, h) => (h === 2 ? 146 : 0)],
 ];
-/** The last 7 days, Mon 12 AM to now, ending 7 days of whole hours ago from this hour. */
-function sampleWave(): CreditsWave {
-  const end = Math.floor(Date.now() / 3_600_000) * 3_600_000, start = end - 167 * 3_600_000;
-  const hours = Array.from({ length: 168 }, (_, i) => {
-    const top = THREADS.map(([name, at], k) => ({ name, credits: Math.round(at(Math.floor(i / 24), i % 24) * rand(i + k * 300)) }))
-      .filter((thread) => thread.credits > 0).sort((a, b) => b.credits - a.credits);
-    return { credits: top.reduce((sum, thread) => sum + thread.credits, 0), top: top.slice(0, 3), threads: top };
-  });
-  // Threads per day exist for the last 7 days only, as on a new account.
-  const day = (i: number) => 29 - Math.floor((167 - i) / 24);
-  const days = Array.from({ length: 30 }, (_, i) => i >= 23 ? 0 : Math.round(1100 * (0.4 + rand(i * 7)) * ([0, 6].includes(new Date(Date.now() - (29 - i) * 86_400_000).getUTCDay()) ? 0.3 : 1)));
-  hours.forEach((hour, i) => { days[day(i)]! += hour.credits; });
-  /** The website's split: threads ranked by credits, the top 4 with a series, plus 9 small threads not shown. */
-  const splitOf = (series: { name: string; points: number[] }[], since: string) => {
-    const ranked = series.map((thread) => ({ id: `thr_${thread.name.length}demo`, name: thread.name, credits: thread.points.reduce((a, b) => a + b, 0), points: thread.points }))
-      .filter((thread) => thread.credits > 0).sort((a, b) => b.credits - a.credits);
-    return { since, threads: ranked.length + 9, credits: ranked.reduce((total, thread) => total + thread.credits, 0) + 380, top: ranked.slice(0, 8).map((thread, k) => (k < 4 ? thread : { ...thread, points: undefined })) };
+const named = (rows: [string, number][]) => rows.map(([name, credits], i) => ({ id: `thr_demo${i}`, name, credits }));
+/** One range as the website sends it (web/lib/credit-map.ts), scaled to its length. */
+function sampleRange(scale: number, before: number | null): CreditsMap["30d"] {
+  const group = (items: CreditsMap["30d"]["loops"]["items"]) => {
+    const scaled = items.map((item) => ({ ...item, credits: item.credits * scale, parts: item.parts.map((part) => ({ ...part, credits: part.credits * scale })) }));
+    return { credits: sum(scaled.map((item) => item.credits)), count: scaled.length, items: scaled };
   };
-  const perHour = (from: number) => THREADS.map(([name]) => ({ name, points: hours.slice(from).map((hour) => hour.threads.find((thread) => thread.name === name)?.credits ?? 0) }));
-  const perDay = THREADS.map(([name]) => ({ name, points: Array.from({ length: 30 }, (_, d) => hours.reduce((total, hour, i) => total + (day(i) === d ? hour.threads.find((thread) => thread.name === name)?.credits ?? 0 : 0), 0)) }));
-  const breakdownOf = (total: number, since: string, idleShare: number) => {
-    const categories = [
-      { key: "subagents", name: "Subagents", credits: Math.round(total * 0.44) },
-      { key: "threads", name: "Threads", credits: Math.round(total * 0.28) },
-      { key: "loops", name: "Loops", credits: Math.round(total * 0.16) },
-      { key: "deepapi", name: "DeepAPI", credits: Math.round(total * 0.12) },
-    ];
-    return { since, total, categories, idleBurn: Math.round(total * idleShare) };
-  };
-  const split24 = splitOf(perHour(144), new Date(start + 144 * 3_600_000).toISOString());
-  const split7 = splitOf(perHour(0), new Date(start).toISOString());
-  const split30 = splitOf(perDay, new Date(start).toISOString());
-  return { start: new Date(start).toISOString(), hours: hours.map(({ credits, top }) => ({ credits, top })), days, daysStart: new Date(Date.now() - 29 * 86_400_000).toISOString().slice(0, 10),
-    standouts: [{ at: 24 + 15, name: "Fine-tune the ranker", credits: 2700 }, { at: 3 * 24 + 21, name: "Speed up cold starts", credits: 1560 }], standouts24h: [],
-    split: { "24h": split24, "7d": split7, "30d": split30 },
-    breakdown: { "24h": breakdownOf(split24.credits, split24.since, 0.09), "7d": breakdownOf(split7.credits, split7.since, 0.12), "30d": breakdownOf(split30.credits, split30.since, 0.11) } };
+  const loop = (name: string, cron: string, runs: number, agents: number, subagents: number, script: number) => ({ name, cron, runs, credits: agents + subagents + script,
+    parts: [{ name: "Its agents", credits: agents }, { name: "Their subagents", credits: subagents }, { name: "Checking for work", credits: script }].filter((part) => part.credits > 0) });
+  const model = (name: string, threads: number, extra: number, parts: [string, number][]) => ({ name, threads, credits: extra + sum(parts.map(([, credits]) => credits)), parts: named(parts) });
+  const loops = group([loop("PR review (every 15 min)", "*/15 * * * *", 412, 5_200, 3_100, 900), loop("nightly-tests", "0 2 * * *", 30, 4_100, 0, 0), loop("Health watch", "*/10 * * * *", 64, 700, 0, 1_900),
+    loop("Sort new issues", "0 * * * *", 88, 1_600, 0, 200), loop("Docs sweep", "0 9 * * 1,4", 9, 900, 300, 0), ...["Changelog", "Dependency check", "Stale branches", "Uptime ping", "Weekly report"].map((name, i) => loop(name, "0 8 * * *", 30, 700 - i * 90, 0, 0))]);
+  const threads = group([model("Opus 5.6", 41, 3_200, [["Fix the billing webhook", 2_900], ["Speed up cold starts", 2_100], ["Write the checkout tests", 1_400], ["Recipe site redesign", 900]]),
+    model("GPT-6.3 Astra", 22, 1_500, [["Fine-tune the ranker", 2_700], ["Upgrade dependencies", 640]]), model("Gemini 4 Neon", 35, 1_900, [["Docs cleanup", 420]]), model("Haiku 5.5", 12, 300, [["Rename the flags", 120]])]);
+  const other = group([{ name: "DeepAPI", credits: 2_400, parts: [{ name: "Web search", credits: 1_500 }, { name: "Scrape", credits: 900 }] }, { name: "GPU", credits: 1_300, parts: [] }, { name: "AI checks", credits: 210, parts: [] }, { name: "Live voice", credits: 90, parts: [] }]);
+  const credits = loops.credits + threads.credits + other.credits;
+  return { credits, before: before === null ? null : credits * before, loops, threads, other };
 }
+const sampleMap = (): CreditsMap => ({ perDay: 1_900, "24h": sampleRange(0.04, 0.7), "7d": sampleRange(0.3, 1.2), "30d": sampleRange(1, 0.4) });
 
 const SKILLS: [string, number][] = [["self-archive", 1907], ["room-cli", 1503], ["read-prod-database", 1290], ["deepapi", 942], ["rename", 913], ["triage-bug-reports", 681], ["gpt-review", 490], ["state", 389]];
 function skillUsage() {
@@ -192,8 +174,8 @@ export function Analytics() {
     if (tab) navigate(`?tab=${tab}`, { replace: true });
   }, [navigate]);
   useState(() => {
-    client.setQueryData(["cloudroom-account"], { account: { id: "demo", email: "demo@example.invalid" }, planUsage: { plan: "pro", credits: 31_240, creditsLimit: 50_000, resetsAt: null, extraCredits: 0, extraCreditsTotal: 0 } });
-    client.setQueryData(creditsWaveKey("demo"), sampleWave());
+    client.setQueryData(["cloudroom-account"], { account: { id: "demo", email: "demo@example.invalid" }, planUsage: { plan: "pro", credits: 31_240, creditsLimit: 50_000, resetsAt: new Date(Date.now() + 14 * 86_400_000).toISOString(), extraCredits: 0, extraCreditsTotal: 0 } });
+    client.setQueryData(creditsMapKey("demo"), sampleMap());
     client.setQueryData(systemSkillUsageQueryKey("90"), skillUsage());
     client.setQueryData(projectSkillsQueryKey(PERSONAL_PROJECT_ID), { skills: SKILLS.map(([name]) => ({ name })) });
     for (const [metric, usage] of Object.entries(usageAnalytics())) client.setQueryData(systemUsageAnalyticsQueryKey(metric, "30"), usage);

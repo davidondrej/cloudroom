@@ -48,6 +48,7 @@ const uiPerfBatchSchema = z
               "new_thread_open",
               "ui_freeze",
               "ui_health",
+              "ui_crash",
               "sidebar_reveal",
               "sidebar_window_churn",
               "sidebar_scroll_jank",
@@ -78,6 +79,10 @@ const uiPerfBatchSchema = z
             layoutMs: boundedInt(3_600_000).optional(),
             jumpPx: boundedInt(1_000_000).optional(),
             cause: uiFreezeCauseSchema.optional(),
+            sends: boundedInt(100_000).optional(),
+            failedSends: boundedInt(100_000).optional(),
+            keys: boundedInt(100_000).optional(),
+            slowKeys: boundedInt(100_000).optional(),
           })
           .strict(),
       )
@@ -98,7 +103,13 @@ function uiHealthSample(entry: z.infer<typeof uiPerfBatchSchema>["entries"][numb
         jank_ms: entry.jankMs ?? 0,
         heap_mb: entry.heapMb ?? 0,
         dom_nodes: entry.domNodes ?? 0,
+        sends: entry.sends ?? 0,
+        sends_failed: entry.failedSends ?? 0,
+        keys: entry.keys ?? 0,
+        slow_keys: entry.slowKeys ?? 0,
       };
+    case "ui_crash":
+      return { crashes: 1 };
     case "ui_freeze":
       if (entry.ms < 1_000) return null;
       if (entry.hidden) return { freezes_1s_hidden: 1 };

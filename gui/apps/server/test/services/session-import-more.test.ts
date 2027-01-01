@@ -14,8 +14,9 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import { importConductorExport, importNativeSessions, listConductorExport, listNativeSessions, movedClaudeFolder, stripWindowsVerbatimPrefix, type LeftOut } from "../../src/services/cloudroom/session-import.js";
 import { antigravitySessions } from "../../src/services/cloudroom/session-import-agents.js";
 import { resolveDeferredFirstTurnContext } from "../../src/services/threads/deferred-first-turn-context.js";
+import { editThreadMessage } from "../../src/services/threads/thread-edit-message.js";
 import { getLastExecutionOptions } from "../../src/services/threads/thread-events.js";
-import { pendingImportFork } from "../../src/services/threads/thread-fork-history.js";
+import { nativeForkPoint, pendingImportFork } from "../../src/services/threads/thread-fork-history.js";
 import { switchThreadHarness } from "../../src/services/threads/thread-harness-switch.js";
 import { sendThreadMessage } from "../../src/services/threads/thread-send.js";
 import { pendingHarnessSwitchSeed, threadMessages } from "../../src/services/threads/thread-transcript.js";
@@ -62,7 +63,7 @@ async function fixtures() {
   ].map((line) => JSON.stringify(line)).join("\n"));
   await writeFile(join(root, "claude", "projects", "-claude-project", "claude-1.jsonl"), [
     { type: "user", cwd: join(root, "claude-project"), timestamp: at(1), message: { role: "user", content: "Refactor the API" } },
-    { type: "assistant", timestamp: at(2), message: { model: "claude-test", content: [{ type: "text", text: "Done refactoring." }] } },
+    { type: "assistant", uuid: "5fc28689-010e-4773-8734-9bb4a8f65878", timestamp: at(2), message: { model: "claude-test", content: [{ type: "text", text: "Done refactoring." }] } },
     { type: "user", isCompactSummary: true, isVisibleInTranscriptOnly: true, timestamp: at(3), message: { role: "user", content: `This session is being continued from a previous conversation.${" Summary.".repeat(9_000)}` } },
     { type: "user", timestamp: at(4), message: { role: "user", content: "<command-name>/exit</command-name>" } },
     { type: "last-prompt", lastPrompt: "Refactor the API" },
@@ -339,6 +340,40 @@ async function sendFirstMessage(harness: TestAppHarness, threadId: string) {
 }
 
 describe("Pi, Hermes, and T3 Code chat import", () => {
+  it("rewinds an imported Claude edit to the previous reply and refuses a missing checkpoint", async () => {
+    const { root, project } = await fixtures();
+    const uuid = "e72bad25-b06e-4d94-8c11-80ae1d0c328f";
+    const reply = { type: "assistant", message: { model: "claude-test", content: [{ type: "text", text: "Done" }] } };
+    await writeFile(join(root, "claude", "projects", "-claude-project", "edit.jsonl"), [
+      { type: "user", cwd: project, message: { content: "First" } },
+      { ...reply, uuid: "8a63e2f5-ceaf-4bfc-aa54-dda82496863f" },
+      { ...reply, uuid },
+      { ...reply, isSidechain: true, uuid: "b2b73521-2032-447b-a067-6c47b3fb2461" },
+      { type: "user", message: { content: "Second" } },
+      reply,
+      { type: "user", message: { content: "Third" } },
+    ].map((line) => JSON.stringify(line)).join("\n"));
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, { id: "host-import-edit" });
+      const { imported } = await importAll(harness, host.id, [{ harness: "claude-code", id: "edit" }]);
+      const { threadId } = imported[0]!;
+      const thread = getThread(harness.db, threadId)!;
+      const requests = listEvents(harness.db, { threadId }).filter((row) => row.type === "client/turn/requested");
+      const edit = (index: number) => editThreadMessage(harness.deps, {
+        thread, environment: getEnvironment(harness.db, thread.environmentId!)!,
+        payload: { operationId: `edit-${index}`, expectedRequestSequence: requests[index]!.sequence, input: textInput("Replacement") },
+      });
+      await expect(edit(2)).rejects.toThrow("no editable history checkpoint");
+      await Promise.all([
+        expect(edit(1)).resolves.toMatchObject({ ok: true }),
+        waitForQueuedCommand(harness, ({ command }) => command.type === "thread.rewind.prepare").then(async (rewind) => {
+          expect(rewind.command).toMatchObject({ sourceProviderThreadId: "edit", retainThroughProviderCheckpoint: uuid });
+          await reportQueuedCommandSuccess(harness, rewind, { providerThreadId: "staged" });
+        }),
+      ]);
+    });
+  });
+
   it("lists every app, forks Claude Code and Pi on the first message, and hands Hermes the text", async () => {
     const { root, project } = await fixtures();
     await withTestHarness(async (harness) => {
@@ -468,6 +503,25 @@ describe("Pi, Hermes, and T3 Code chat import", () => {
       expect(threadMessages(harness.deps.db, result.imported[0]!.threadId)).toEqual([1, 2, 3, 4, 5, 6, 7, 8].map((n) => ({ role: "agent", text: `Reply ${n}` })));
     });
   }, 60_000);
+
+  it("uses the triggering Claude project mention only as a fallback title (#5858)", async () => {
+    const { root, project } = await fixtures();
+    const dir = join(root, "claude", "projects", "-claude-project");
+    const content = `<wake reason="mention" current-time="2026-10-01T10:00:00Z">
+<project>Website</project>
+<message>Earlier context</message>
+<message trigger="true">Fix the header</message>
+</wake>`;
+    const user = JSON.stringify({ type: "user", cwd: project, message: { content } });
+    await writeFile(join(dir, "mention.jsonl"), user);
+    await writeFile(join(dir, "named.jsonl"), user + "\n" + JSON.stringify({ type: "custom-title", customTitle: "Layout" }));
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, { id: "host-import-mention" });
+      const { imported } = await importAll(harness, host.id, [{ harness: "claude-code", id: "mention" }, { harness: "claude-code", id: "named" }]);
+      expect(imported.map(({ threadId }) => getThread(harness.deps.db, threadId)?.title)).toEqual(["Fix the header", "Layout"]);
+      expect(threadMessages(harness.deps.db, imported[0]!.threadId)).toEqual([{ role: "user", text: content }]);
+    });
+  });
 
   it("ignores null Claude message content parts", async () => {
     const root = await mkdtemp(join(tmpdir(), "import-claude-null-"));
@@ -1128,6 +1182,30 @@ describe("Antigravity, OpenCode, and Cursor chat import", () => {
     return { project };
   }
 
+  it("imports OpenCode v2 replies from ordered text parts only when inline text is missing", async () => {
+    await agentFixtures();
+    const db = new Database(process.env.OPENCODE_DB!);
+    db.exec(`CREATE TABLE session_part (message_id TEXT, ordinal INTEGER, data TEXT);
+      INSERT INTO session_message VALUES ('sm3', 'oc-v2', 'user', 2, 1765792200000, '{"text":"What changed?"}'),
+        ('sm4', 'oc-v2', 'assistant', 3, 1765792300000, '{"content":[]}');
+      INSERT INTO session_part VALUES ('sm2', 0, '{"type":"text","text":"Duplicate"}'),
+        ('sm4', 3, '{"type":"text","text":"Added tests."}'),
+        ('sm4', 1, '{"type":"reasoning","text":"Hidden"}'),
+        ('sm4', 2, '{"type":"tool","text":"Tool output"}'),
+        ('sm4', 0, '{"type":"text","text":"Fixed imports."}');`);
+    db.close();
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, { id: "host-import-opencode" });
+      const { imported } = await importAll(harness, host.id, [{ harness: "acp-opencode", id: "oc-v2" }]);
+      expect(threadMessages(harness.deps.db, imported[0]!.threadId)).toEqual([
+        { role: "user", text: "Build OpenCode import" },
+        { role: "agent", text: "OpenCode v2 reply." },
+        { role: "user", text: "What changed?" },
+        { role: "agent", text: "Fixed imports.\nAdded tests." },
+      ]);
+    });
+  });
+
   it("discovers, filters, and imports Antigravity CLI, OpenCode (native fork + legacy), and Cursor (IDE + CLI)", async () => {
     const { project } = await agentFixtures();
     await withTestHarness(async (harness) => {
@@ -1272,6 +1350,80 @@ describe("Antigravity, OpenCode, and Cursor chat import", () => {
     expect((await scan()).map(([id]) => id)).toEqual(["agy-app", "agy-ws"]);
   });
 
+  it("reads Antigravity chats kept only in conversations/<id>.db or under app_data_dir, and names those it can't read (#4940)", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "import-agy-db-"))), gemini = join(root, ".gemini"), outside = join(root, "outside");
+    const cli = join(gemini, "antigravity-cli"), app = join(gemini, "antigravity"), beta = join(gemini, "antigravity-beta"), disk = join(root, "disk");
+    stubHome(root);
+    vi.stubEnv("ANTIGRAVITY_CLI_DIR", cli);
+    for (const dir of [cli, beta, outside, disk]) await mkdir(join(dir, "conversations"), { recursive: true });
+    // The app's whole folder is a link to another disk; links out of ~/.gemini through app_data_dir or a database file are never read.
+    await symlink(disk, app);
+    await symlink(outside, join(gemini, "linked"));
+    await symlink(join(outside, "conversations", "agy-out.db"), join(cli, "conversations", "agy-dblink.db"));
+    // Made-up steps in the layout of Antigravity CLI 1.5.30: f1 step type, f5 metadata (f3 source: 4 = the user), f19.f2 user text, f20.f1 reply text.
+    const msg = (...parts: Buffer[]) => Buffer.concat(parts), text = (num: number, value: string) => protoField(num, Buffer.from(value));
+    const meta = (source: number) => protoField(5, msg(protoField(1, protoField(1, 1767085200)), protoField(3, source)));
+    const user = (value: string, source = 4) => msg(protoField(1, 14), meta(source), protoField(19, text(2, value)));
+    const reply = (value?: string) => msg(protoField(1, 15), meta(2), protoField(20, msg(...(value ? [text(1, value)] : []), text(3, "THINKING_HIDDEN"), protoField(7, text(1, "TOOL_CALL")))));
+    const add = (db: Database.Database, idx: number, type: number, payload: Buffer) => db.prepare("INSERT INTO steps (idx, step_type, status, step_payload, step_format) VALUES (?, ?, 3, ?, 0)").run(idx, type, payload);
+    const chat = (path: string, steps: [number, Buffer][], open = false) => {
+      const db = new Database(path);
+      db.pragma("journal_mode = WAL");
+      db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, has_subtrajectory, metadata BLOB, error_details BLOB, permissions BLOB, task_details BLOB, render_info BLOB, step_payload BLOB, step_format INTEGER)");
+      steps.forEach(([type, payload], idx) => add(db, idx, type, payload));
+      if (!open) db.close();
+      return db;
+    };
+    const steps: [string, string, [number, Buffer][]][] = [
+      [cli, "agy-db", [[14, user("Model-sourced", 2)], [14, user("Fix the build")], [15, reply()], [132, msg(protoField(1, 132), text(2, "TOOL_RESULT"))], [15, reply("Build fixed.")]]],
+      [cli, "agy-both", [[14, user("From the database")]]],
+      [beta, "agy-beta", [[14, user("Beta task")], [15, reply("Beta reply")]]],
+      [outside, "agy-out", [[14, user("OUTSIDE")]]],
+      [cli, "agy-garbled", [[14, Buffer.from([0x0a, 0xff])]]],
+      [cli, "agy-own", [[14, user("[Cloudroom system prompt] hi")]]],
+      [disk, "agy-disk", [[14, user("On another disk")]]],
+      [cli, "agy-zero-db", [[14, user("Zero steps")]]],
+    ];
+    for (const [dir, id, rows] of steps) chat(join(dir, "conversations", `${id}.db`), rows);
+    // A chat still being written: its steps sit in the -wal until Antigravity checkpoints.
+    const live = chat(join(cli, "conversations", "agy-live.db"), [], true);
+    onTestFinished(() => { live.close(); });
+    for (const id of ["agy-bad", "agy-zero-bad"]) await writeFile(join(cli, "conversations", `${id}.db`), "not a database");
+    for (const dir of [app, cli]) await writeFile(join(dir, "conversations", dir === app ? "agy-pb.pb" : "agy-zero-pb.pb"), "binary");
+    const logs = join(cli, "brain", "agy-both", ".system_generated", "logs");
+    await mkdir(logs, { recursive: true });
+    await writeFile(join(logs, "transcript.jsonl"), JSON.stringify({ type: "USER_INPUT", source: "USER_EXPLICIT", content: "From the transcript" }));
+    const summaries = new Database(join(cli, "conversation_summaries.db"));
+    summaries.exec("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, step_count INTEGER, app_data_dir TEXT NOT NULL DEFAULT '')");
+    const rows: [string, string, number][] = [["agy-db", "antigravity-cli", 2], ["agy-both", "", 2], ["agy-beta", "antigravity-beta", 2], ["agy-out", "linked", 2], ["agy-garbled", "", 2],
+      ["agy-own", "", 2], ["agy-bad", "", 2], ["agy-pb", "antigravity", 2], ["agy-disk", "antigravity", 2], ["agy-dblink", "", 2], ["agy-live", "", 2],
+      // A chat with no steps is never imported, but a .pb or an unreadable database still names the reason.
+      ["agy-zero-db", "", 0], ["agy-zero-bad", "", 0], ["agy-zero-pb", "", 0]];
+    for (const row of rows) summaries.prepare("INSERT INTO conversation_summaries VALUES (?, NULL, ?, ?)").run(row[0], row[2], row[1]);
+    summaries.close();
+    const scan = async (reasons: string[] = []) => (await antigravitySessions({ harness: "acp-antigravity", exclude: (reason) => (reasons.push(reason), null), exists: existsSync }))
+      .map((chat) => [chat.id, chat.title, chat.path.slice(root.length + 1)]).sort((a, b) => a[0]!.localeCompare(b[0]!));
+    const reasons: string[] = [], found = [
+      ["agy-beta", "Beta task", ".gemini/antigravity-beta/conversations/agy-beta.db"],
+      ["agy-both", "From the transcript", ".gemini/antigravity-cli/brain/agy-both/.system_generated/logs/transcript.jsonl"],
+      ["agy-db", "Fix the build", ".gemini/antigravity-cli/conversations/agy-db.db"],
+      ["agy-disk", "On another disk", "disk/conversations/agy-disk.db"],
+    ];
+    expect(await scan(reasons)).toEqual(found);
+    const pb = "saved only as Antigravity IDE .pb files, which Cloudroom can't read", bad = "with a chat database Cloudroom can't read", empty = "with no messages";
+    expect(reasons.sort()).toEqual(["run by a script or another app, Cloudroom included", pb, pb, bad, bad, bad, empty, empty, empty, empty]);
+    // The live chat's first message shows on the next listing, though only its -wal changed.
+    add(live, 0, 14, user("Written while listing"));
+    expect(await scan()).toEqual([...found, ["agy-live", "Written while listing", ".gemini/antigravity-cli/conversations/agy-live.db"]].sort((a, b) => a[0]!.localeCompare(b[0]!)));
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, { id: "host-import-agy-db" });
+      const result = await importAll(harness, host.id, [{ harness: "acp-antigravity", id: "agy-db" }]);
+      expect(threadMessages(harness.deps.db, result.imported[0]!.threadId)).toEqual([{ role: "user", text: "Fix the build" }, { role: "agent", text: "Build fixed." }]);
+    });
+    // Listing and importing leave no -wal or -shm beside a closed database.
+    expect([cli, beta, disk].flatMap((dir) => fs.readdirSync(join(dir, "conversations"))).filter((name) => /-(?:wal|shm)$/.test(name) && !name.startsWith("agy-live"))).toEqual([]);
+  });
+
   it("preserves imported history after a failed first start on a Claude-to-Codex switch and on a text-only import (#137)", async () => {
     await fixtures();
     await withTestHarness(async (harness) => {
@@ -1328,6 +1480,8 @@ describe("Antigravity, OpenCode, and Cursor chat import", () => {
 
       // Switched Claude -> Codex thread: first turn fails after turn/started without acceptance.
       const codexThread = getThread(harness.deps.db, claudeThreadId)!;
+      const reply = listEvents(harness.db, { threadId: claudeThreadId }).find((row) => row.type === "item/completed")!;
+      expect(await nativeForkPoint(harness.deps, { sourceThread: codexThread, sourceSeqEnd: reply.sequence })).toBeNull();
       const codexEnv = getEnvironment(
         harness.deps.db,
         codexThread.environmentId!,

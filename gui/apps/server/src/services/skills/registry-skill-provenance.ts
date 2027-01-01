@@ -5,6 +5,8 @@ import { z } from "zod";
 
 export const REGISTRY_SKILL_PROVENANCE_FILE_NAME = ".room-registry-skill.json";
 export const LEGACY_REGISTRY_SKILL_PROVENANCE_FILE_NAME = ".bb-registry-skill.json";
+/** Marks a teammate's skill (team-skills.ts) with the hash of the text that was added. */
+export const TEAM_SKILL_FILE_NAME = ".room-team-skill.json";
 
 const registrySkillProvenanceSchema = z
   .object({

@@ -1,6 +1,13 @@
 import type { RenderProcessGoneDetails, WebContentsView } from "electron";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  rm,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocket, WebSocketServer } from "ws";
@@ -750,6 +757,46 @@ const electronMock = vi.hoisted(() => {
         this.protocolHandlers.set(scheme, handler);
       },
     };
+    public readonly savedCookies: object[] = [];
+    public flushes = 0;
+    public readonly cookies = {
+      get: async () => [
+        {
+          name: "sid",
+          value: "1",
+          domain: ".shop.test",
+          path: "/",
+          secure: true,
+          session: true,
+        },
+        {
+          name: "own",
+          value: "2",
+          domain: "shop.test",
+          path: "/a",
+          hostOnly: true,
+          session: true,
+        },
+        // A login with an expiry, and its anonymous copy from a page embedded in another site.
+        { name: "login", value: "me", domain: "pay.test", path: "/" },
+        {
+          name: "login",
+          value: "anonymous",
+          domain: "pay.test",
+          path: "/",
+          session: true,
+        },
+      ],
+      set: async (cookie: object) => {
+        this.savedCookies.push(cookie);
+      },
+      flushStore: async () => {
+        this.flushes += 1;
+      },
+    };
+    flushStorageData(): void {
+      this.flushes += 1;
+    }
     public clears = 0;
     async clearCache(): Promise<void> {
       this.clears += 1;
@@ -1996,6 +2043,67 @@ describe("DesktopBrowserViewManager", () => {
       expect(await readdir(join(root, "Partitions"))).toEqual(["room-browser"]),
     );
     await rm(root, { recursive: true, force: true });
+  });
+
+  it("saves a project's logins when its last tab closes, and deletes them after 90 idle days", async () => {
+    const root = await mkdtemp(join(tmpdir(), "room-logins-"));
+    const partitions = join(root, "Partitions");
+    const idleSince = new Date(Date.now() - 91 * 86_400_000);
+    await mkdir(join(partitions, "room-agent-idle"), { recursive: true });
+    await utimes(join(partitions, "room-agent-idle"), idleSince, idleSince);
+    await mkdir(join(partitions, "room-agent-used"));
+    const manager = createDesktopBrowserViewManager({ sessionDataPath: root });
+    await vi.waitFor(async () =>
+      expect(await readdir(partitions)).toEqual(["room-agent-used"]),
+    );
+    await rm(root, { recursive: true, force: true });
+    const hostWindow = new FakeHostWindow({
+      contentBounds: { width: 700, height: 450 },
+      webContentsId: 91,
+    });
+    const open = () =>
+      manager.createTab({
+        hostWindow,
+        tabId: "agent",
+        threadId: "thread-1",
+        url: "about:blank",
+        profile: { kind: "automation", id: "project:host-1:proj-1" },
+        viewport: { width: 640, height: 400 },
+      });
+    const { generation } = open();
+    expect(requireFakeView(0).options.webPreferences.partition).toMatch(
+      /^persist:room-agent-[0-9a-f]{16}$/,
+    );
+    const [saved] = electronMock.fakeSessions;
+    manager.closeTab({
+      hostWebContentsId: 91,
+      threadId: "thread-1",
+      tabId: "agent",
+      generation,
+    });
+    open();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(saved?.savedCookies).toEqual([]); // The new page may be changing them.
+    await manager.destroyAll();
+    expect(saved?.clears).toBe(2); // The cache on each close, never the logins.
+    expect(saved?.savedCookies).toEqual([
+      expect.objectContaining({
+        name: "sid",
+        url: "https://shop.test/",
+        domain: ".shop.test",
+        expirationDate: expect.any(Number),
+      }),
+      // A host-only cookie must stay one: no domain.
+      {
+        name: "own",
+        value: "2",
+        url: "http://shop.test/a",
+        path: "/a",
+        session: true,
+        expirationDate: expect.any(Number),
+      },
+    ]);
+    expect(saved?.flushes).toBe(2);
   });
 
   it.each([

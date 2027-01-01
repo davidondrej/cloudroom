@@ -5,7 +5,10 @@ import {
   type PublicApiSchema,
 } from "@cloudroom/server-contract";
 import type { Hono } from "hono";
+import { ZodError } from "zod";
 import { ApiError } from "../errors.js";
+import { cloudroom } from "../services/cloudroom/commands.js";
+import { cloudQueueThreads } from "../services/cloudroom/store.js";
 import { toListedThreadQueuedMessages } from "../services/threads/thread-queued-messages.js";
 import type { AppDeps } from "../types.js";
 
@@ -24,6 +27,18 @@ export function registerQueueRoutes(app: Hono, deps: AppDeps): void {
     if (query.threadId !== undefined) filter.threadId = query.threadId;
     if (query.waitHolder !== undefined) filter.waitHolder = query.waitHolder;
     const queued = listQueuedThreadMessagesForApi(deps.db, filter);
-    return context.json(toListedThreadQueuedMessages(deps.db, queued));
+    const messages = toListedThreadQueuedMessages(deps.db, queued);
+    if (filter.waitHolder === undefined) {
+      for (const { id, providerId } of cloudQueueThreads(deps.db, filter.threadId)) {
+        try {
+          messages.push(...cloudroom(deps).listedQueue(id, providerId));
+        } catch (error) {
+          if (!(error instanceof ZodError)) throw error;
+          deps.logger.warn(`Skipping invalid Cloud queue for thread ${id}`);
+        }
+      }
+      messages.sort((a, b) => a.createdAt - b.createdAt);
+    }
+    return context.json(messages);
   });
 }

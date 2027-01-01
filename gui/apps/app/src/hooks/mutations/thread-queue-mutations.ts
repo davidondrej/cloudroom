@@ -93,23 +93,29 @@ export function useCreateThreadQueuedMessage() {
       showErrorToast: false,
     },
     mutationFn: (payload, queryClient) =>
-      enqueueThreadSend(queryClient, payload.id, async (updated) => {
-        const reconciled = reconcileExecutionOverrides(payload, updated);
-        return sdk.threads.queuedMessages.create({
-          executionInputSources: reconciled.executionInputSources,
-          fromComposer: true,
-          ...(payload.hardQueue === true ? { hardQueue: true } : {}),
-          input: payload.input,
-          model: reconciled.model,
-          permissionMode: payload.permissionMode,
-          reasoningLevel: reconciled.reasoningLevel,
-          ...(payload.senderThreadId !== undefined
-            ? { senderThreadId: payload.senderThreadId }
-            : {}),
-          serviceTier: payload.serviceTier,
-          threadId: payload.id,
-        });
-      }),
+      enqueueThreadSend(
+        queryClient,
+        payload.id,
+        async (updated) => {
+          const reconciled = reconcileExecutionOverrides(payload, updated);
+          return sdk.threads.queuedMessages.create({
+            executionInputSources: reconciled.executionInputSources,
+            fromComposer: true,
+            ...(payload.hardQueue === true ? { hardQueue: true } : {}),
+            input: payload.input,
+            model: reconciled.model,
+            permissionMode: payload.permissionMode,
+            reasoningLevel: reconciled.reasoningLevel,
+            ...(payload.senderThreadId !== undefined
+              ? { senderThreadId: payload.senderThreadId }
+              : {}),
+            serviceTier: payload.serviceTier,
+            threadId: payload.id,
+          });
+        },
+        // Queue writes must still register behind a Stop rather than failing as cancelled sends.
+        { cancelOnStop: false },
+      ),
     onError: (_error, request, transaction, queryClient) => {
       rollbackCreateQueuedMessageTransaction({
         queryClient,

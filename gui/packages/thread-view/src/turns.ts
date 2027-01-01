@@ -58,7 +58,11 @@ interface TurnBucket {
 // ── Row Classification Helpers ───────────────────────────────────────────────
 
 function isRetryRow(row: TimelineRow): boolean {
-  return row.kind === "system" && row.systemKind === "reconnect";
+  return row.kind === "system" && row.systemKind === "reconnect" && !isOfflineRow(row);
+}
+
+export function isOfflineRow(row: TimelineRow): boolean {
+  return row.kind === "system" && row.systemKind !== "operation" && row.offline !== undefined;
 }
 
 function isErrorRow(row: TimelineRow): boolean {
@@ -76,7 +80,8 @@ function agentSwitchOf(row: TimelineRow | undefined): AgentSwitch | undefined {
 function isTerminalRow(row: TimelineSourceRow): boolean {
   return (
     (row.kind === "conversation" && row.role === "assistant") ||
-    (row.kind === "system" && row.systemKind === "error")
+    (row.kind === "system" && row.systemKind === "error") ||
+    isOfflineRow(row)
   );
 }
 
@@ -93,6 +98,16 @@ function isUngroupableRow(
   if (row.kind === "conversation" && row.role === "assistant") {
     return legacyAssistantIds.has(row.id);
   }
+  if (
+    row.kind === "system" &&
+    row.systemKind === "operation" &&
+    row.operationKind !== "parent-change" &&
+    row.creditRefund !== undefined
+  ) {
+    return true;
+  }
+  // Stays in the chat, so it says later why the answer took so long.
+  if (isOfflineRow(row)) return true;
   return row.kind === "work" && row.workKind === "image-generation";
 }
 
@@ -125,6 +140,34 @@ function findLastTerminalRow(
     if (isTerminalRow(rows[i]!)) return rows[i];
   }
   return undefined;
+}
+
+/**
+ * The reply a finished turn keeps in view: the last one. But when that is one short line after a few more tools, like
+ * "Archived.", the much longer reply before them is the real answer.
+ */
+function findAnswerRow(
+  rows: readonly TimelineSourceRow[],
+  legacyAssistantIds: ReadonlySet<string>,
+): TimelineSourceRow | undefined {
+  const last = findLastTerminalRow(rows);
+  if (last?.kind !== "conversation") return last;
+  const minLength = Math.max(200, last.text.trim().length * 3);
+  let tools = 0;
+  for (let i = rows.indexOf(last) - 1; i >= 0 && tools <= 5; i -= 1) {
+    const row = rows[i]!;
+    // After a person's message, the last reply answers that message.
+    if (row.kind === "conversation" && row.role === "user" && row.initiator === "user") break;
+    if (row.kind === "work") tools += 1;
+    else if (
+      row.kind === "conversation" &&
+      isAssistantResponse(row, legacyAssistantIds) &&
+      row.text.trim().length >= minLength
+    ) {
+      return row;
+    }
+  }
+  return last;
 }
 
 function summaryCountOf(
@@ -343,7 +386,7 @@ function buildCompletedTurnRows(
   legacyAssistantIds: ReadonlySet<string>,
 ): TimelineRow[] {
   const rows = turn.rows;
-  const terminal = findLastTerminalRow(rows);
+  const terminal = findAnswerRow(rows, legacyAssistantIds);
   const termIdx = terminal ? rows.indexOf(terminal) : -1;
   const preTerminalRows = terminal ? rows.slice(0, termIdx) : rows;
   const trailingAfterTerminal = terminal ? rows.slice(termIdx + 1) : [];
@@ -399,12 +442,12 @@ function buildCompletedTurnRows(
     terminalRows = [];
     trailingRows = [];
   } else {
-    summaryRows = [
-      ...preTerminalRows,
-      ...trailingAfterTerminal.filter(isRetryRow),
-    ];
+    // A retry after the last reply folds into the work. One before a closing line stays in order.
+    const hasCloser = trailingAfterTerminal.some(isTerminalRow);
+    const foldsUp = (r: TimelineSourceRow) => !hasCloser && isRetryRow(r);
+    summaryRows = [...preTerminalRows, ...trailingAfterTerminal.filter(foldsUp)];
     terminalRows = [terminal];
-    trailingRows = trailingAfterTerminal.filter((r) => !isRetryRow(r));
+    trailingRows = trailingAfterTerminal.filter((r) => !foldsUp(r));
   }
 
   // Adjacent assistant responses stay visible (e.g. reply + hook reply).
@@ -808,6 +851,28 @@ function dropErrorEchoes(
   return drop(rows);
 }
 
+/** A failed first message shows only the row saying who took over, not the failed agent's own rows. */
+function hideFirstFailures(rows: TimelineRow[]): TimelineRow[] {
+  const shown: TimelineRow[] = [];
+  // Where the answer to the user's last message starts. Unset: an older page holds that message.
+  let answer: number | undefined;
+  for (const row of rows) {
+    if (
+      answer !== undefined &&
+      row.kind === "system" &&
+      row.systemKind === "operation" &&
+      row.operationKind !== "parent-change" &&
+      row.firstFailure
+    ) {
+      const failed = shown.splice(answer);
+      shown.push(...failed.filter((r) => r.kind === "system" && r.status === "completed"));
+    }
+    shown.push(row);
+    if (row.kind === "conversation" && row.role === "user") answer = shown.length;
+  }
+  return shown;
+}
+
 function markPlanLimitSwitches(
   rows: TimelineRow[],
   events: readonly ThreadEventWithMeta[],
@@ -885,7 +950,7 @@ function markPlanLimitSwitches(
     const neverStop = neverStopBridgeSchema.safeParse(
       event.metadata?.neverStop,
     ).data;
-    if (neverStop?.kind === "return") continue;
+    if (neverStop?.kind === "return" || neverStop?.firstFailure) continue;
     let before: TimelineRow | undefined;
     for (const r of flat) {
       if (r.sourceSeqEnd >= meta.seq) continue;
@@ -893,6 +958,7 @@ function markPlanLimitSwitches(
       if (isPlanLimitRow(r) && !limitProviders.has(r.id)) limitProviders.set(r.id, from);
       if (r.kind === "system" && r.systemKind === "error" && !errorProviders.has(r.id)) errorProviders.set(r.id, from);
       if (r.kind === "system" && r.systemKind === "operation" && r.operationKind === "warning") continue;
+      if (r.kind === "system" && r.systemKind === "operation" && r.operationKind !== "parent-change" && r.creditRefund) continue;
       if (agentSwitchOf(r)) continue;
       if (
         r.kind === "turn" &&
@@ -1155,7 +1221,8 @@ export function assembleTimelineRows(
     }
   }
 
-  for (const row of rootRows) {
+  for (let i = 0; i < rootRows.length; i += 1) {
+    const row = rootRows[i]!;
     if (row.turnId === null) {
       drafts.push({
         kind: "row",
@@ -1184,11 +1251,14 @@ export function assembleTimelineRows(
         }
       }
     }
-    // A late Claude echo would become the final reply and hide the billing card inside the turn.
+    // Drop Claude's echo before grouping can put the model fallback notice between it and the error.
     if (turn.status === "error" && row.kind === "conversation" && row.role === "assistant") {
-      const prev = turn.rows.at(-1);
-      if (prev?.kind === "system" && prev.systemKind === "error" &&
-          prev.usageCreditsRequired && matchesErrorEcho(row.text, prev)) continue;
+      const echoes = (error: TimelineSourceRow | undefined) =>
+        error?.kind === "system" && error.systemKind === "error" &&
+        (error.refusal || error.usageCreditsRequired) &&
+        (error.turnId === null || error.turnId === row.turnId) &&
+        matchesErrorEcho(row.text, error);
+      if (echoes(rootRows[i + 1]) || echoes(turn.rows.at(-1))) continue;
     }
     turn.rows.push(row);
   }
@@ -1322,5 +1392,7 @@ export function assembleTimelineRows(
   }
 
   const converted = convertPlanLimitReplies(ordered);
-  return markPlanLimitSwitches(converted, args.events, args.preserveTurns);
+  return hideFirstFailures(
+    markPlanLimitSwitches(converted, args.events, args.preserveTurns),
+  );
 }

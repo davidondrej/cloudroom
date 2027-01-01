@@ -1,12 +1,21 @@
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useContext, useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import { Button } from "@cloudroom/shared-ui/button";
-import { COARSE_POINTER_TEXT_SM_CLASS } from "@cloudroom/shared-ui/coarse-pointer-sizing";
+import { COARSE_POINTER_HEADER_ICON_BUTTON_CLASS } from "@cloudroom/shared-ui/coarse-pointer-sizing";
+import {
+  DropdownMenu,
+  DropdownMenuCheckboxItem,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuShortcut,
+  DropdownMenuTrigger,
+} from "@cloudroom/shared-ui/dropdown-menu";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   Tooltip,
   TooltipContent,
-  TooltipProvider,
   TooltipTrigger,
 } from "@cloudroom/shared-ui/tooltip";
 import {
@@ -18,16 +27,15 @@ import {
   type FilePreview as ClientFilePreview,
   type FilePreviewLineRange,
   type TextFilePreview,
-  type WorkspaceFilePreviewStatusLabel,
 } from "@cloudroom/client-core";
 import { SourceLoadingSkeleton } from "@/components/code/code-loading-skeletons";
 import { hashSourceContents } from "@/components/code/source-code-budget";
 import { useAppCommandShortcut } from "@/components/commands/AppCommandProvider";
-import { AppCommandShortcutHint } from "@/components/commands/AppCommandShortcutHint";
-import { CopyButton } from "@/components/ui/copy-button.js";
+import {
+  PluginFileMenuContext,
+  useFileBar,
+} from "@/components/right-panel/shell/file-bar";
 import type { MarkdownLinkRouting } from "@/components/ui/markdown-link-routing.js";
-import { OpenInEditorButton } from "@/components/ui/open-in-editor-button.js";
-import { TruncateStart } from "@/components/ui/truncate-start.js";
 import { useFileManagerName } from "@/hooks/useHostDaemon";
 import { HttpError } from "@/lib/net/http";
 import { copyToClipboardWithToast } from "@/lib/composer/clipboard";
@@ -66,10 +74,8 @@ import { useDocumentFilePreview } from "./useDocumentFilePreview";
 export { buildCsvPreviewData, getCsvTruncationNote };
 export type { FilePreviewFile, FilePreviewState, TextFilePreviewKind };
 
-const HEADER_ICON_BTN_CLASS =
-  "h-5 w-5 rounded-sm p-0 [&_[data-icon-root]]:size-3 max-md:pointer-coarse:h-9 max-md:pointer-coarse:w-9 max-md:pointer-coarse:[&_[data-icon-root]]:size-5";
-const VIEW_MODE_BTN_CLASS =
-  "h-5 rounded-sm px-2 text-muted-foreground max-md:pointer-coarse:h-[30px]";
+/** A check item with an icon, in line with the other items. */
+const CHECK_ITEM_CLASS = "gap-2 [&>[data-icon-root]]:size-4";
 
 const HTML_IFRAME_SANDBOX = "allow-scripts" as const;
 // Server HTML preview routes reject bodies above 5 MiB (HTTP 413); reserve 3 bytes for a stripped UTF-8 BOM.
@@ -128,44 +134,29 @@ function getCopyLabel(kind: FilePreviewToggleKind | null): string {
   return "Copy file contents";
 }
 
-function getToggleAriaLabel(kind: FilePreviewToggleKind): string {
-  if (kind === "csv") return "CSV view mode";
-  if (kind === "html") return "HTML view mode";
-  return "Markdown view mode";
-}
-
 function toAbsoluteUrl(url: string): string {
   return typeof window === "undefined"
     ? url
     : new URL(url, window.location.href).toString();
 }
 
-// Only a preview that can reveal asks this computer's platform, to name its file manager.
-function RevealButton({ onClick }: { onClick: () => void }) {
-  const label = `Open in ${useFileManagerName()}`;
+// Only an open menu of a file that can be revealed asks this computer's platform, to name its file manager.
+function RevealItem({ onSelect }: { onSelect: () => void }) {
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon"
-          className={cn(
-            HEADER_ICON_BTN_CLASS,
-            "shrink-0 text-muted-foreground hover:bg-state-hover hover:text-foreground",
-          )}
-          onClick={onClick}
-          aria-label={label}
-        >
-          <Icon name="FolderOpen" aria-hidden />
-        </Button>
-      </TooltipTrigger>
-      <TooltipContent side="bottom">{label}</TooltipContent>
-    </Tooltip>
+    <DropdownMenuItem onSelect={onSelect}>
+      <Icon name="FolderOpen" />
+      Show in {useFileManagerName()}
+    </DropdownMenuItem>
   );
 }
 
-function FilePreviewHeader({
+const FILE_BUTTON_CLASS = cn(
+  COARSE_POINTER_HEADER_ICON_BUTTON_CLASS,
+  "shrink-0 text-muted-foreground hover:bg-state-hover hover:text-foreground",
+);
+
+/** The open file's buttons, in the panel's top bar: Save, and a menu with the rest. */
+function FileActions({
   path,
   copyPath,
   rawContents,
@@ -176,7 +167,6 @@ function FilePreviewHeader({
   saveTarget,
   onRefresh,
   isRefreshing,
-  statusLabel,
   toggleKind,
   showWrapToggle,
   lineOverflowMode,
@@ -194,7 +184,6 @@ function FilePreviewHeader({
   saveTarget?: SaveTarget;
   onRefresh?: () => void;
   isRefreshing: boolean;
-  statusLabel: WorkspaceFilePreviewStatusLabel | null;
   toggleKind: FilePreviewToggleKind | null;
   showWrapToggle: boolean;
   lineOverflowMode: CodeOverflowMode;
@@ -202,245 +191,163 @@ function FilePreviewHeader({
   viewMode: FilePreviewViewMode;
   onViewModeChange: (mode: FilePreviewViewMode) => void;
 }) {
+  const bar = useFileBar();
+  const plugin = useContext(PluginFileMenuContext);
+  const download =
+    plugin?.onDownload ?? (onDownload && (() => onDownload(path)));
   const openShortcut = useAppCommandShortcut("workspace.openPreferred");
-  const copyContentsLabel = getCopyLabel(toggleKind);
-  const wrapLabel =
-    lineOverflowMode === "wrap" ? "Disable line wrap" : "Wrap lines";
-  const editorLabel = openShortcut
-    ? `Open in editor (${openShortcut.label})`
-    : "Open in editor";
+  const status = plugin?.status ?? null;
+  const setStatus = bar?.setStatus;
+  useEffect(() => {
+    setStatus?.(status);
+    return () => setStatus?.(null);
+  }, [setStatus, status]);
+  if (!bar?.slot) return null;
 
-  return (
-    <div className="sticky top-0 z-10 bg-sidebar">
-      <div className="flex h-9 items-center gap-2 bg-surface-raised px-4">
-        <TooltipProvider delayDuration={300}>
-          <div className="flex min-w-0 flex-1 items-center gap-1.5">
-            <Icon
-              name="File"
-              className="size-3.5 shrink-0 text-subtle-foreground"
-            />
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <button
-                  type="button"
-                  className={cn(
-                    "min-w-0 cursor-pointer rounded-sm text-left font-mono font-medium leading-5 text-file-accent underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring",
-                    COARSE_POINTER_TEXT_SM_CLASS,
-                  )}
-                  aria-label="Copy file path"
-                  onClick={() => {
-                    void copyToClipboardWithToast(copyPath ?? path, {
-                      successMessage: "File path copied",
-                      errorMessage: "Failed to copy file path",
-                    });
-                  }}
-                >
-                  <TruncateStart>{path}</TruncateStart>
-                </button>
-              </TooltipTrigger>
-              <TooltipContent side="bottom">Copy file path</TooltipContent>
-            </Tooltip>
+  const copy = (text: string, label: string) =>
+    void copyToClipboardWithToast(text, {
+      successMessage: `${label} copied`,
+      errorMessage: "Failed to copy",
+    });
+  const isRaw = viewMode === "source";
+  const isWrapped = lineOverflowMode === "wrap";
+  const hasViewItems =
+    toggleKind !== null || showWrapToggle || Boolean(plugin?.items?.length);
 
-            {statusLabel ? (
-              <span
-                className={cn(
-                  "shrink-0 leading-5 text-muted-foreground",
-                  COARSE_POINTER_TEXT_SM_CLASS,
-                )}
+  return createPortal(
+    // In React these buttons sit inside the file's viewer, so a viewer's own keys must not hear what is typed in the menu.
+    <div className="contents" onKeyDown={(event) => event.stopPropagation()}>
+      {download && saveTarget && !plugin ? (
+        <SaveFile key={saveTarget.path} {...saveTarget} onDownload={download} />
+      ) : download ? (
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              className={FILE_BUTTON_CLASS}
+              onClick={download}
+              aria-label="Save to Downloads"
+            >
+              <Icon name="Download" aria-hidden />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">Save to Downloads</TooltipContent>
+        </Tooltip>
+      ) : null}
+      <DropdownMenu>
+        <DropdownMenuTrigger asChild>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            className={cn(
+              FILE_BUTTON_CLASS,
+              "data-[state=open]:bg-state-active data-[state=open]:text-foreground",
+            )}
+            aria-label="File actions"
+          >
+            <Icon name="MoreHorizontal" aria-hidden />
+          </Button>
+        </DropdownMenuTrigger>
+        <DropdownMenuContent
+          align="end"
+          className="w-56"
+          mobileTitle="File actions"
+        >
+          {plugin?.items?.map((item) =>
+            item.checked === undefined ? (
+              <DropdownMenuItem
+                key={item.id}
+                disabled={item.disabled}
+                onSelect={item.onSelect}
               >
-                ({statusLabel})
-              </span>
-            ) : null}
-
-            {onRefresh ? (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className={cn(
-                      HEADER_ICON_BTN_CLASS,
-                      "shrink-0 text-muted-foreground hover:bg-state-hover hover:text-foreground",
-                    )}
-                    onClick={onRefresh}
-                    disabled={isRefreshing}
-                    aria-label={
-                      isRefreshing ? "Refreshing file" : "Refresh file"
-                    }
-                  >
-                    <Icon
-                      name={isRefreshing ? "Spinner" : "RotateCcw"}
-                      className={cn(isRefreshing && "animate-spin")}
-                      aria-hidden
-                    />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="bottom">
-                  {isRefreshing ? "Refreshing file" : "Refresh file"}
-                </TooltipContent>
-              </Tooltip>
-            ) : null}
-
-            {rawContents !== null ? (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <CopyButton
-                    text={rawContents}
-                    label={copyContentsLabel}
-                    className={cn(
-                      HEADER_ICON_BTN_CLASS,
-                      "shrink-0 rounded-md hover:bg-state-hover hover:text-foreground",
-                    )}
-                  />
-                </TooltipTrigger>
-                <TooltipContent side="bottom">
-                  {copyContentsLabel}
-                </TooltipContent>
-              </Tooltip>
-            ) : null}
-
-            {onOpenExternally !== null ? (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className={cn(
-                      HEADER_ICON_BTN_CLASS,
-                      "shrink-0 text-muted-foreground hover:bg-state-hover hover:text-foreground",
-                    )}
-                    onClick={onOpenExternally}
-                    aria-label="Open in external browser"
-                  >
-                    <Icon name="Globe" aria-hidden />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="bottom">
-                  Open in external browser
-                </TooltipContent>
-              </Tooltip>
-            ) : null}
-
-            {onOpenInEditor ? (
-              <>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <OpenInEditorButton
-                      onClick={() => onOpenInEditor(path)}
-                      className={HEADER_ICON_BTN_CLASS}
-                      label={editorLabel}
-                      aria-keyshortcuts={openShortcut?.ariaKeyshortcuts}
-                    />
-                  </TooltipTrigger>
-                  <TooltipContent side="bottom">{editorLabel}</TooltipContent>
-                </Tooltip>
-                <AppCommandShortcutHint shortcut={openShortcut} />
-              </>
-            ) : null}
-
-            {onDownload && !saveTarget ? (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="icon"
-                    className={cn(
-                      HEADER_ICON_BTN_CLASS,
-                      "shrink-0 text-muted-foreground hover:bg-state-hover hover:text-foreground",
-                    )}
-                    onClick={() => onDownload(path)}
-                    aria-label="Save to Downloads"
-                  >
-                    <Icon name="Download" aria-hidden />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="bottom">Save to Downloads</TooltipContent>
-              </Tooltip>
-            ) : null}
-
-            {onRevealInFinder && copyPath ? (
-              <RevealButton onClick={() => onRevealInFinder(copyPath)} />
-            ) : null}
-          </div>
-
-          {onDownload && saveTarget ? (
-            <SaveFile
-              key={saveTarget.path}
-              {...saveTarget}
-              onDownload={() => onDownload(path)}
-            />
+                {item.icon ? <Icon name={item.icon} /> : null}
+                {item.label}
+              </DropdownMenuItem>
+            ) : (
+              <DropdownMenuCheckboxItem
+                key={item.id}
+                checked={item.checked}
+                className={CHECK_ITEM_CLASS}
+                disabled={item.disabled}
+                onSelect={item.onSelect}
+              >
+                {item.icon ? <Icon name={item.icon} /> : null}
+                {item.label}
+              </DropdownMenuCheckboxItem>
+            ),
+          )}
+          {toggleKind !== null ? (
+            <DropdownMenuItem
+              onSelect={() => onViewModeChange(isRaw ? "preview" : "source")}
+            >
+              <Icon name={isRaw ? "Eye" : "Code"} />
+              {isRaw ? "Show preview" : "Show raw text"}
+            </DropdownMenuItem>
           ) : null}
-
-          {showWrapToggle || toggleKind !== null ? (
-            <div className="ml-auto flex shrink-0 items-center gap-1">
-              {showWrapToggle ? (
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="icon"
-                      className={cn(
-                        HEADER_ICON_BTN_CLASS,
-                        "text-muted-foreground",
-                      )}
-                      aria-label={wrapLabel}
-                      aria-pressed={lineOverflowMode === "wrap"}
-                      onClick={() =>
-                        onLineOverflowModeChange(
-                          lineOverflowMode === "wrap" ? "scroll" : "wrap",
-                        )
-                      }
-                    >
-                      <Icon name="TextWrap" />
-                    </Button>
-                  </TooltipTrigger>
-                  <TooltipContent side="bottom">{wrapLabel}</TooltipContent>
-                </Tooltip>
-              ) : null}
-
-              {toggleKind !== null ? (
-                <div
-                  className="inline-flex shrink-0 items-center gap-0.5 rounded-md border border-border p-0.5"
-                  role="tablist"
-                  aria-label={getToggleAriaLabel(toggleKind)}
-                >
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className={cn(
-                      VIEW_MODE_BTN_CLASS,
-                      COARSE_POINTER_TEXT_SM_CLASS,
-                    )}
-                    onClick={() => onViewModeChange("preview")}
-                    aria-pressed={viewMode === "preview"}
-                  >
-                    Preview
-                  </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className={cn(
-                      VIEW_MODE_BTN_CLASS,
-                      COARSE_POINTER_TEXT_SM_CLASS,
-                    )}
-                    onClick={() => onViewModeChange("source")}
-                    aria-pressed={viewMode === "source"}
-                  >
-                    Raw
-                  </Button>
-                </div>
-              ) : null}
-            </div>
+          {showWrapToggle ? (
+            <DropdownMenuCheckboxItem
+              checked={isWrapped}
+              className={CHECK_ITEM_CLASS}
+              onSelect={() =>
+                onLineOverflowModeChange(isWrapped ? "scroll" : "wrap")
+              }
+            >
+              <Icon name="TextWrap" />
+              Wrap lines
+            </DropdownMenuCheckboxItem>
           ) : null}
-        </TooltipProvider>
-      </div>
-    </div>
+          {hasViewItems ? <DropdownMenuSeparator /> : null}
+          {onOpenInEditor ? (
+            <DropdownMenuItem onSelect={() => onOpenInEditor(path)}>
+              <Icon name="ExternalLink" />
+              Open in editor
+              {openShortcut ? (
+                <DropdownMenuShortcut className="max-md:hidden">
+                  {openShortcut.label}
+                </DropdownMenuShortcut>
+              ) : null}
+            </DropdownMenuItem>
+          ) : null}
+          {onRevealInFinder && copyPath ? (
+            <RevealItem onSelect={() => onRevealInFinder(copyPath)} />
+          ) : null}
+          {onOpenExternally !== null ? (
+            <DropdownMenuItem onSelect={onOpenExternally}>
+              <Icon name="Globe" />
+              Open in external browser
+            </DropdownMenuItem>
+          ) : null}
+          <DropdownMenuItem
+            onSelect={() => copy(copyPath ?? path, "File path")}
+          >
+            <Icon name="Copy" />
+            Copy path
+          </DropdownMenuItem>
+          {rawContents !== null ? (
+            <DropdownMenuItem onSelect={() => copy(rawContents, "File")}>
+              <Icon name="Copy" />
+              {getCopyLabel(toggleKind)}
+            </DropdownMenuItem>
+          ) : null}
+          {onRefresh && !plugin ? (
+            <DropdownMenuItem disabled={isRefreshing} onSelect={onRefresh}>
+              <Icon name="RotateCcw" />
+              {isRefreshing ? "Refreshing…" : "Refresh"}
+            </DropdownMenuItem>
+          ) : null}
+          {bar.paneItems ? (
+            <>
+              <DropdownMenuSeparator />
+              {bar.paneItems}
+            </>
+          ) : null}
+        </DropdownMenuContent>
+      </DropdownMenu>
+    </div>,
+    bar.slot,
   );
 }
 
@@ -460,8 +367,9 @@ export interface FilePreviewProps {
   onRefresh?: () => void;
   isRefreshing?: boolean;
   markdownLinkRouting?: MarkdownLinkRouting;
-  statusLabel?: WorkspaceFilePreviewStatusLabel | null;
 }
+
+let mediaRefreshSeq = 0;
 
 export function FilePreview({
   state,
@@ -478,8 +386,8 @@ export function FilePreview({
   onRefresh,
   isRefreshing = false,
   markdownLinkRouting,
-  statusLabel = null,
 }: FilePreviewProps) {
+  const isPluginView = useContext(PluginFileMenuContext) !== null;
   const [mediaRefresh, setMediaRefresh] = useState({ count: 0, path });
   const mediaRefreshCount = mediaRefresh.path === path ? mediaRefresh.count : 0;
 
@@ -545,44 +453,49 @@ export function FilePreview({
         ? "@container/page flex min-h-full flex-col"
         : "@container/page min-h-full";
 
-  const handleRefresh = onRefresh
-    ? () => {
-        setMediaRefresh((cur) => ({
-          count: cur.path === path ? cur.count + 1 : 1,
-          path,
-        }));
-        onRefresh();
+  // Refetches the file and loads media from a URL this page never used: the media cache keeps old bytes per URL.
+  const refreshMedia = () => {
+    setMediaRefresh({ count: ++mediaRefreshSeq, path });
+    onRefresh?.();
+  };
+  const handleRefresh = onRefresh ? refreshMedia : undefined;
+  // Only Retry remounts the player: Refresh keeps a playing clip whose URL stays the same.
+  const [mediaRetryKey, setMediaRetryKey] = useState(0);
+  const retryMedia = () => {
+    setMediaRetryKey((key) => key + 1);
+    refreshMedia();
+  };
+
+  const actions = headerMode === "file" && (
+    <FileActions
+      path={path}
+      copyPath={copyPath}
+      rawContents={rawContents}
+      onOpenExternally={onOpenExternally}
+      onOpenInEditor={onOpenInEditor}
+      onRevealInFinder={onRevealInFinder}
+      onDownload={onDownload}
+      saveTarget={
+        state.kind === "not-found" || isSourceCode(state, path)
+          ? undefined
+          : saveTarget
       }
-    : undefined;
+      onRefresh={handleRefresh}
+      isRefreshing={isRefreshing}
+      toggleKind={toggleKind}
+      showWrapToggle={codeLayout}
+      lineOverflowMode={lineOverflowMode}
+      onLineOverflowModeChange={setLineOverflowMode}
+      viewMode={viewMode}
+      onViewModeChange={setViewMode}
+    />
+  );
+  if (isPluginView) return actions;
 
   return (
     <div className={rootClass}>
       {notice}
-      {headerMode === "file" ? (
-        <FilePreviewHeader
-          path={path}
-          copyPath={copyPath}
-          rawContents={rawContents}
-          onOpenExternally={onOpenExternally}
-          onOpenInEditor={onOpenInEditor}
-          onRevealInFinder={onRevealInFinder}
-          onDownload={onDownload}
-          saveTarget={
-            state.kind === "not-found" || isSourceCode(state, path)
-              ? undefined
-              : saveTarget
-          }
-          onRefresh={handleRefresh}
-          isRefreshing={isRefreshing}
-          statusLabel={statusLabel}
-          toggleKind={toggleKind}
-          showWrapToggle={codeLayout}
-          lineOverflowMode={lineOverflowMode}
-          onLineOverflowModeChange={setLineOverflowMode}
-          viewMode={viewMode}
-          onViewModeChange={setViewMode}
-        />
-      ) : null}
+      {actions}
       <FilePreviewBody
         state={state}
         path={path}
@@ -590,6 +503,8 @@ export function FilePreview({
         viewMode={bodyViewMode}
         markdownLinkRouting={markdownLinkRouting}
         mediaRefreshCount={mediaRefreshCount}
+        mediaRetryKey={mediaRetryKey}
+        onMediaRetry={retryMedia}
         onSelectionAddToChat={onSelectionAddToChat}
         onDownload={onDownload}
       />
@@ -604,6 +519,8 @@ function FilePreviewBody({
   viewMode,
   markdownLinkRouting,
   mediaRefreshCount,
+  mediaRetryKey,
+  onMediaRetry,
   onSelectionAddToChat,
   onDownload,
 }: {
@@ -613,6 +530,8 @@ function FilePreviewBody({
   viewMode: FilePreviewViewMode;
   markdownLinkRouting?: MarkdownLinkRouting;
   mediaRefreshCount: number;
+  mediaRetryKey: number;
+  onMediaRetry: () => void;
   onSelectionAddToChat?: (text: string) => void;
   onDownload?: (path: string) => void;
 }) {
@@ -644,19 +563,23 @@ function FilePreviewBody({
     case "video":
       return (
         <FilePreviewVideo
+          key={mediaRetryKey}
           url={appendMediaRefreshParam(state.url, mediaRefreshCount)}
           title={path}
           path={path}
           onDownload={onDownload}
+          onRetry={onMediaRetry}
         />
       );
     case "audio":
       return (
         <FilePreviewAudio
+          key={mediaRetryKey}
           url={appendMediaRefreshParam(state.url, mediaRefreshCount)}
           path={path}
           sizeBytes={state.sizeBytes}
           onDownload={onDownload}
+          onRetry={onMediaRetry}
         />
       );
     case "iframe":
@@ -825,7 +748,6 @@ export function SecondaryPanelFilePreview({
   onDownload,
   saveTarget,
   onRefresh,
-  statusLabel = null,
 }: {
   activePath: string;
   copyPath?: string | null;
@@ -843,7 +765,6 @@ export function SecondaryPanelFilePreview({
   onDownload?: (path: string) => void;
   saveTarget?: SaveTarget;
   onRefresh?: () => void;
-  statusLabel?: WorkspaceFilePreviewStatusLabel | null;
 }) {
   const activeDocument =
     !error &&
@@ -881,7 +802,6 @@ export function SecondaryPanelFilePreview({
       markdownLinkRouting={
         state.kind === "ready" ? markdownLinkRouting : undefined
       }
-      statusLabel={statusLabel}
       state={state}
     />
   );

@@ -86,6 +86,8 @@ def codex():
                     continue
                 with path.open("a") as file:
                     file.write(json.dumps({"fixture": "launch", "reasoning": params.get("config", {}).get("model_reasoning_effort")}) + "\n")
+                if params["model"] == "late-rollout":
+                    path.unlink()  # Codex can report the path before writing the first turn.
                 slow_exit = params["model"] == "slow-exit"
                 result = {"thread": {"id": native, "path": str(path)}, "model": params["model"]}
             elif method == "thread/resume":
@@ -169,6 +171,12 @@ def codex():
                     send(reply)
                 if text == "hold-turn":
                     continue
+                if text == "local-tool":
+                    call = {"threadId": native, "turnId": turn, "callId": "call", "tool": "video_review_submit", "arguments": {}}
+                    send({"id": 0, "method": "item/tool/call", "params": call})
+                    tool = json.loads(next(sys.stdin))
+                    send({"id": 1, "method": "item/tool/requestUserInput", "params": {"threadId": native, "turnId": turn}})
+                    Path("tool-replies").write_text(json.dumps([tool, json.loads(next(sys.stdin))]))
                 if text == "hold":
                     job = f"from pathlib import Path; import time\nfor n in range(300):\n Path('{native}.ticks').write_text(str(n)); time.sleep(.1)\n"
                     child = subprocess.Popen([sys.executable, "-c", job], start_new_session=True,
@@ -516,6 +524,24 @@ class ReplayTests(unittest.TestCase):
         finally:
             self.service.stop()
             private.chmod(0o700)
+
+    @unittest.skipUnless(sys.platform == "linux", "checks child processes via /proc")
+    def test_idle_codex_waits_for_the_rollout_without_spawning_file_helpers(self):
+        from core_e2e import descendants
+        self.start()
+        self.service.request("POST", "/v1/sessions", {"request_id": "new", "harness": "codex", "model": "late-rollout"}, 202)
+        session = lambda: self.service.session("cr_new")
+        until(lambda: session()["state"] == "idle", "idle Codex", 10)
+        pid = self.service.process.pid
+        time.sleep(.5)  # Allow the first open attempt.
+        initial = descendants(pid)
+        end = time.monotonic() + 0.8  # Three 250 ms capture ticks.
+        while time.monotonic() < end:
+            self.assertFalse(descendants(pid).keys() - initial.keys(), "idle poll spawned a helper")
+            time.sleep(.01)
+        line = '{"fixture":"late"}\n'
+        Path(session()["native_path"]).write_text(line)
+        until(lambda: session()["native_offset"] == len(line), "late rollout captured", 5)
 
     def test_failed_model_discovery_does_not_block_an_explicit_model(self):
         (self.repo / 'models-fail').write_text('reject')
@@ -908,13 +934,18 @@ class RecoveryTests(unittest.TestCase):
             self.env.pop("CLOUDROOM_LOCAL_HISTORY", None); self.env.update(api.env())
             api.row_session, api.lose_continue = "cr_seed", True
             self.seed(); self.start(); self.ready()
+            self.service.request("POST", "/v1/sessions/cr_seed/stop", {"request_id": "stop"}, 202)
             threading.Thread(target=lambda: self.service.request("POST", "/v1/sessions", {"request_id": "next", "continue_from": "cr_seed", "harness": "codex"}, None), daemon=True).start()
             self.wait(lambda: api.row_session == "cr_next", "website took the switch")
+            # #4118: stopped from its start, before the website heard of it; the user's Resume there beats the late answer.
+            self.assertTrue(self.service.session("cr_next")["queue_paused"])
+            self.service.request("POST", "/v1/sessions/cr_next/resume", {"request_id": "resume"}, 202)
             self.service.stop(crash=True)
             api.lose_continue = False
             self.start()
             self.wait(lambda: self.status()["state"] == "closed", "old session closed after the restart")
             self.assertNotIn(self.service.session("cr_next")["state"], ("closed", "closing"))
+            self.assertFalse(self.service.session("cr_next")["queue_paused"])
             self.assertIsNone(self.status().get("continuing"))
             # A user's restore of a session is its own record kind: apps before #237 archive on any `archive` record.
             self.service.request("POST", "/v1/sessions/cr_next/archive", {"request_id": "ua", "archived": False})
@@ -1249,7 +1280,8 @@ class RecoveryTests(unittest.TestCase):
         why = "Cloudroom restarted while messages from other threads had waited over an hour, so they were not sent."
         self.assertEqual(expired, [("failed", why, True), ("failed", why, None)])
         sent = (self.repo / (self.native + ".requests")).read_text().splitlines()
-        self.assertEqual(sent, ["active", "relay_silent-k_queue", "relay_edit_queue", "own", "relay_new_queue"])
+        # The user's own message goes before what agents sent.
+        self.assertEqual(sent, ["active", "own", "relay_silent-k_queue", "relay_edit_queue", "relay_new_queue"])
 
     def test_a_restart_keeps_old_tells_for_a_manual_resume(self):
         # #3832: a thread whose start timed out waits for the user's resume; its queue, old tells too, stays as it was.
@@ -1368,6 +1400,19 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(self.status()["queue"], [])
         self.assertNotIn("/compact", (self.repo / (self.native + ".requests")).read_text().splitlines())
 
+    def test_queue_list_marks_only_clipped_relay_previews(self):
+        self.seed(); self.start(); self.ready()
+        self.prompt("running", "hold")
+        self.wait(lambda: self.status()["state"] == "running", "running turn")
+        path = "/v1/sessions/cr_seed/relay"
+        prefix = "é" * 3999
+        for key, text in [("long", prefix + "xy"), ("exact", prefix + "x")]:
+            self.service.request("POST", path, {"request_id": f"relay_{key}_queue", "action": "tell", "text": text})
+        listed = self.service.request("POST", path, {"request_id": "list", "action": "queue_list"})
+        self.assertEqual([m["text"] for m in listed["queuedMessages"]], [prefix + "…", prefix + "x"])
+        self.assertEqual([m.get("truncated") for m in listed["queuedMessages"]], [True, None])
+        self.assertTrue(listed["truncated"])
+
     def test_a_tell_during_a_stop_waits_paused_once(self):
         # #982: a child's tell while its parent's Stop was landing was refused, so the report was lost.
         self.seed(); self.start(); self.ready()
@@ -1481,8 +1526,9 @@ class RecoveryTests(unittest.TestCase):
         report("n_kid", "thr_kid"); report("n_one_2", "thr_one"); report("n_other", "thr_other")
         relay({"request_id": "fwd_2", "action": "tell", "text": "more"}, "thr_two"); report("n_three", "thr_three")
         # Each thread's newer message queues behind its own older one; another's, or one behind a `--mode queue` tell,
-        # still joins the running turn.
-        self.assertEqual(self.status()["queue"], ["help", "n_one", "fwd", "later_queue", "n_kid", "n_one_2", "fwd_2"])
+        # still joins the running turn. A report right behind another report joins that one.
+        self.assertEqual(self.status()["queue"], ["help", "n_one", "fwd", "later_queue", "n_kid", "fwd_2"])
+        self.assertEqual(self.status()["receipts"]["n_one_2"]["input"]["target_request_id"], "n_kid")
         for key in ["n_other", "n_three"]:
             self.assertEqual(self.status()["receipts"][key + "_steer"]["state"], "completed", key)
 
@@ -1686,6 +1732,15 @@ for line in sys.stdin:
         self.service.stop(); self.start(); self.ready()
         time.sleep(.5)
         self.assertEqual([r for r in receipts() if r.startswith("notice_cr_child_kid_task_kid")], ["notice_cr_child_kid_task_kid"])
+
+    def test_resumed_codex_gets_a_tool_failure_for_a_local_plugin(self):
+        self.seed(); self.start(); self.ready()
+        self.prompt("first", "local-tool")
+        self.wait(lambda: self.status()["receipts"]["first"]["state"] == "completed", "tool turn")
+        tool, question = json.loads((self.repo / "tool-replies").read_text())
+        self.assertEqual(question["error"]["code"], -32601)
+        self.assertEqual(tool, {"id": 0, "result": {"success": False, "contentItems": [
+            {"type": "inputText", "text": "Local plugin tools are unavailable in Cloud threads."}]}})
 
     def test_codex_goal_turns_are_tracked_paused_by_stop_and_resumed_by_the_user(self):
         self.seed(); self.start(); self.ready()
@@ -2011,6 +2066,26 @@ for line in sys.stdin:
         self.prompt("after", "hello again")
         self.wait(lambda: self.status()["receipts"]["after"]["state"] == "completed", "next turn")
 
+    def test_a_rewind_a_crash_cut_off_ends_at_the_restart(self):
+        # #5304: no rewind runs after a restart; one left open refused every command and held every drain for good.
+        self.seed(); self.start(); self.ready()
+        self.prompt("original", "hello")
+        self.wait(lambda: self.status()["receipts"]["original"]["state"] == "completed", "original")
+        (self.repo / "hold-fork").touch()
+        body = {"request_id": "rewind", "before": "original-turn", "replacement": {"request_id": "corrected", "text": "corrected"}}
+        self.service.request("POST", "/v1/sessions/cr_seed/rewind", body, 202)
+        self.wait(lambda: (self.repo / "fork-ready").exists(), "fork waiting")
+        self.assertFalse(self.service.request("POST", "/v1/drain", {"hold": True})["drained"], "a live rewind holds")
+        self.service.stop(crash=True); (self.repo / "hold-fork").unlink(); self.start()
+        self.assertEqual((self.status()["state"], self.status()["receipts"]["rewind"]["state"]), ("process_lost", "unknown_after_restart"))
+        self.assertTrue(self.service.request("POST", "/v1/drain", {"hold": True})["drained"])
+        self.service.request("POST", "/v1/drain", {"hold": False})
+        self.service.request("POST", "/v1/sessions/cr_seed/resume", {"request_id": "resume"}, 202)
+        self.ready()
+        self.prompt("after", "hello again")
+        self.wait(lambda: self.status()["receipts"]["after"]["state"] == "completed", "next turn")
+        self.assertNotIn("corrected", self.status()["receipts"])  # The edit never ran, so nothing runs twice.
+
     def test_antigravity_lists_models_its_saved_list_lacks(self):
         # #3350: the sign-in sandbox saved only Hydrogen; this login's CLI also offers Neon.
         agy_home = self.root / "home" / ".gemini" / "antigravity-cli"
@@ -2025,7 +2100,7 @@ for line in sys.stdin:
         self.assertEqual([(m["model"], m["reasoning_levels"]) for m in harness["models"]],
                          [("gemini-4-hydrogen", ["low", "high"]), ("gemini-4-neon", ["low", "high"])])
 
-    def fake_agy(self):
+    def fake_agy(self, usage=()):
         """`agy acp`. The `offline` file counts the next chats opened without a model list, as when Google is unreachable."""
         home = self.root / "home"
         log = self.root / "agy-prompts.jsonl"
@@ -2043,6 +2118,7 @@ if fail.exists():
     sys.exit(1)
 fail.with_suffix(".pid").write_text(str(os.getpid()))
 sid = str(uuid.uuid4())
+usage = {usage!r}
 n = 0
 for line in sys.stdin:
     ask = json.loads(line)
@@ -2058,6 +2134,9 @@ for line in sys.stdin:
         n += 1
         text = "".join(p.get("text", "") for p in ask["params"]["prompt"] if p.get("type") == "text")
         open({str(log)!r}, "a").write(json.dumps({{"sid": sid, "text": text}}) + "\\n")
+        if n <= len(usage):
+            update = {{"sessionUpdate": "usage_update", "used": usage[n - 1], "size": 1_048_576}}
+            print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": update}}}}), flush=True)
         print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": f"reply-{{n}}"}}}}}}}}), flush=True)
         result = {{"stopReason": "end_turn"}}
     else:
@@ -2066,6 +2145,19 @@ for line in sys.stdin:
 """)
         agy.chmod(0o755)
         return log, fail_next
+
+    def test_antigravity_sends_instructions_once_until_compaction(self):
+        log, _ = self.fake_agy(usage=(520_000, 519_000, 32_000))
+        self.start()
+        self.service.request("POST", "/v1/sessions", {"request_id": "agy", "harness": "antigravity", "system_prompt": "Be terse."}, 202)
+        for key in ("first", "second", "third", "restored", "next", "compact", "after"):
+            path, body = ("compact", {}) if key == "compact" else ("prompts", {"text": key})
+            self.service.request("POST", f"/v1/sessions/cr_agy/{path}", {"request_id": key, **body}, 202)
+            self.wait(lambda: self.service.session("cr_agy")["receipts"][key]["state"] == "completed", key)
+        first, second, third, restored, following, compact, after = [json.loads(line)["text"] for line in log.read_text().splitlines()]
+        for prompt in (first, restored, after):
+            self.assertIn("[Cloudroom system prompt]\nBe terse.", prompt)
+        self.assertEqual([second, third, following, compact], ["second", "third", "next", "/compact"])
 
     def test_antigravity_waits_for_google_and_keeps_queued_messages(self):
         self.fake_agy()
@@ -2080,6 +2172,9 @@ for line in sys.stdin:
         (self.root / "home/.gemini/antigravity-cli/conversations" / f"{state()['native_id']}.db").touch()
         self.service.stop(); offline.write_text("99"); self.start(); send("kept")
         until(lambda: state().get("startup_error") == "startup_timeout", "Google stays unreachable", 20)
+        # Core reports the timeout before the old process exits. Resume needs it gone.
+        pids = lambda: [r["data"]["pid"] for r in self.service.records("cr_agy") if r["kind"] == "harness"]
+        until(lambda: pids()[-1] is None, "timed-out Antigravity process exited", 20)
         self.assertEqual(state()["queue"], ["kept"])
         offline.unlink()
         self.service.request("POST", "/v1/sessions/cr_agy/resume", {"request_id": "again"}, 202)
@@ -2141,6 +2236,16 @@ for line in sys.stdin:
         self.assertEqual(state()["state"], "process_lost")
         refused = self.service.request("POST", f"/v1/sessions/{sid}/resume", {"request_id": "after_lost"}, 409)
         self.assertIn("saved conversation", refused["error"])  # This fake agent can't resume; no longer the rewind.
+
+    def test_a_failed_agent_left_mid_close_never_holds_the_drain_after_a_restart(self):
+        # #5304: a close (Teleport to Local's) whose agent exit was never confirmed, and that process is gone now.
+        dead = subprocess.Popen(["true"]); dead.wait()
+        close = {"request_id": "close_1", "command": "close", "input": {}, "state": "accepted"}
+        self.seed([("harness", {"pid": dead.pid}), ("receipt", close), ("state", {"state": "failed", "reason": "x"})])
+        self.start()
+        self.assertEqual((self.status()["state"], self.status()["native_id"]), ("failed", self.native))
+        self.assertTrue(self.service.request("POST", "/v1/drain", {"hold": True})["drained"], "its old PID is cleared")
+        self.service.request("POST", "/v1/drain", {"hold": False})
 
     def test_reused_pid_never_kills_unrelated_process(self):
         sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", self.env["CLOUDROOM_CODEX_BINARY"]],

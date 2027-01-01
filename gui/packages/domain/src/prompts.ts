@@ -241,6 +241,25 @@ export function storedFileNote(part: PromptInput): string | null {
   return `[Cloudroom] The user attached "${name}"${size}. It was too big to send, so it is in their cloud storage. Check free space, then download it outside the repo: \`room-cli storage get ${quoted} --out PATH\`. Or read it from the link \`room-cli storage link ${quoted}\` prints.`;
 }
 
+/** Untrusted text made safe for prompt data in `<tag>`: every opening or closing tag of it, in any case or spacing,
+ *  becomes `<_tag`. As `defuse` in web/lib/model.ts; safe text comes back unchanged. */
+export const defuse = (tag: string, text: string): string =>
+  text.replace(new RegExp(`<\\s*(?:/\\s*)?${tag}`, "gi"), `<_${tag}`);
+
+/** Headings only Cloudroom writes: who sent a message (an agent takes its user's Director as the user's go-ahead), and
+ *  the note after a first message, which the app hides to its end (cloud-timeline.ts). */
+const SENDER = /(\[\s*(?:bb\s+)?)message(?=\s+from\s+thread:)/gi;
+const NOTE = /(\[\s*cloud)\s+(?=(?:workspace\s+context|fork)\])/gi;
+
+/** Words from another agent, a person or a page for a thread's prompt: they never open or close the envelope
+ *  Cloudroom's own instructions come in, since agents trust it and every chat hides it. A heading of ours in them reads
+ *  `[quote from thread:X]` or `[Cloud-fork]`, never longer. Add a real one after this, never before. As `agentText` in
+ *  web/lib/model.ts. */
+export const defuseInstructions = (text: string): string =>
+  defuse("cloudroom_custom_instructions", text)
+    .replace(SENDER, "$1quote")
+    .replace(NOTE, "$1-");
+
 export const flattenPromptInputGroups = (
   groups: readonly PromptInput[][],
 ): PromptInput[] =>

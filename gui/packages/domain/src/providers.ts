@@ -47,6 +47,7 @@ export const availableModelSchema = z.object({
         .object({ input: price, output: price, cachedInput: price.optional() })
         .optional(),
       newUntil: nonEmpty.optional(),
+      selfhosted: flag.optional(),
     })
     .optional(),
 });
@@ -102,6 +103,8 @@ export const providerInfoSchema = z.object({
     supportsManualCompaction: flag.optional(),
     permissionModes: z.array(permissionModeSchema).min(1),
     modelCatalogScope: z.enum(["host", "workspace"]),
+    /** A workspace list's agent asks before it loads a folder's own code (Pi), so any folder may list it. */
+    modelCatalogAsksFolderTrust: flag.optional(),
   }),
   composerActions: z.array(
     z.discriminatedUnion("kind", [

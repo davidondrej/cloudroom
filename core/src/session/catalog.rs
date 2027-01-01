@@ -254,7 +254,8 @@ impl Manager {
             .map(|s| {
                 json!({"session_id":s.session_id,"harness":s.harness,"model":s.model,"provider":s.provider,
                 "state":s.state,"workspace":s.workspace,"parent_session":s.parent_session,
-                "title":s.title,"archived":s.archived,"parent_thread":s.parent_thread(),"last_app_prompt":s.last_app_prompt,
+                "title":s.title,"archived":s.archived,"archived_since":s.archived_since,
+                "parent_thread":s.parent_thread(),"last_app_prompt":s.last_app_prompt,
                 "current_request":s.current_request,"queued":s.queue.len(),
                 "last_sequence":s.last_sequence,"last_activity_ms":s.last_activity})
             })
@@ -687,6 +688,7 @@ impl Manager {
                 | runtime::Kind::OpenClaw
                 | runtime::Kind::AgentZero
                 | runtime::Kind::Omp
+                | runtime::Kind::Grok
                 | runtime::Kind::Dsh
                 | runtime::Kind::A0Lite => {
                     let capabilities = runtime::cursor::capabilities(*kind);
@@ -697,7 +699,8 @@ impl Manager {
                         runtime::Kind::OpenCode => runtime::OPENCODE_REASONING_LEVELS,
                         runtime::Kind::Hermes => runtime::HERMES_REASONING_LEVELS,
                         runtime::Kind::Devin => runtime::DEVIN_REASONING_LEVELS,
-                        runtime::Kind::Droid => runtime::DROID_REASONING_LEVELS,
+                        runtime::Kind::Droid | runtime::Kind::Grok =>
+                            runtime::DROID_REASONING_LEVELS,
                         runtime::Kind::Kimi => runtime::KIMI_REASONING_LEVELS,
                         runtime::Kind::Antigravity => runtime::antigravity::LEVELS,
                         runtime::Kind::OpenClaw => runtime::OPENCLAW_REASONING_LEVELS,
@@ -844,6 +847,7 @@ impl Manager {
                     | runtime::Kind::OpenClaw
                     | runtime::Kind::AgentZero
                     | runtime::Kind::Omp
+                    | runtime::Kind::Grok
             ) && session.reasoning.as_deref() != Some(reasoning)
             {
                 return Err(Error::Conflict("invalid reasoning effort"));

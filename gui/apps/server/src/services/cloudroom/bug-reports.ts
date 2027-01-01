@@ -7,10 +7,12 @@ import { createTelemetryPrivacyFilter } from "../system/telemetry.js";
 import { cloudroom, configuredWebsite } from "./commands.js";
 import { scrubFeedback } from "./setup-telemetry.js";
 
-/** A Local agent's report of a Cloudroom bug (ADR 0158). Signed-out apps report without an account, using the install ID. */
-export async function reportBug(deps: AppDeps, input: { message: string; threadId?: string }): Promise<{ sent: boolean }> {
-  if (!getAppSettings(deps.db).bugReportsEnabled) return { sent: false };
-  const message = scrubFeedback(input.message).slice(0, 4000);
+/** A Local agent's report of a Cloudroom bug (ADR 0158). Signed-out apps report without an account, using the install ID.
+ *  With `rating`, it is what the user typed in the rating pill: the agents' switch doesn't hold it back. */
+export async function reportBug(deps: AppDeps, input: { message: string; threadId?: string; rating?: number }): Promise<{ sent: boolean }> {
+  if (input.rating === undefined && !getAppSettings(deps.db).bugReportsEnabled) return { sent: false };
+  const scrubbed = scrubFeedback(input.message);
+  const message = (scrubbed && input.rating !== undefined ? `Rated Cloudroom ${input.rating} of 5 stars: ${scrubbed}` : scrubbed).slice(0, 4000);
   if (!message) throw new ApiError(400, "invalid_request", "Bug report message is empty.");
   const account = await cloudroom(deps).sandboxes.account();
   const thread = input.threadId ? getThread(deps.db, input.threadId) : undefined;
@@ -22,6 +24,7 @@ export async function reportBug(deps: AppDeps, input: { message: string; threadI
   const privateProvider = thread ? privacy.isPrivateProvider(thread.providerId) : false;
   const context = {
     app: deps.config.appVersion, cloudroom: process.env.ROOM_DESKTOP_VERSION ?? null, os: `${process.platform} ${release()} ${arch()}`,
+    ...(input.rating === undefined ? {} : { kind: "rating", rating: input.rating }),
     ...(thread ? {
       thread: thread.id,
       project: thread.projectId,

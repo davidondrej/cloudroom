@@ -301,7 +301,6 @@ export interface UseThreadFileTabsParams {
   preserveWorkspaceTabsAcrossContexts?: boolean;
   projectHostId?: string | null;
   projectId?: string | null;
-  retainedTerminalId?: string | null;
   storageFileExists?: (path: string) => Promise<boolean>;
   storageFiles:
     | Pick<ThreadStorageFileListResponse, "files" | "truncated">
@@ -319,7 +318,6 @@ export function useThreadFileTabs({
   preserveWorkspaceTabsAcrossContexts = false,
   projectHostId = null,
   projectId = null,
-  retainedTerminalId = null,
   storageFileExists,
   storageFiles,
   terminalSessions,
@@ -475,13 +473,9 @@ export function useThreadFileTabs({
   useEffect(() => {
     if (resolvedPanelId === null || terminalSessions === undefined) return;
     updateState((cur) =>
-      pruneTerminalTabsInFixedPanelState({
-        state: cur,
-        retainedTerminalId,
-        terminalSessions,
-      }),
+      pruneTerminalTabsInFixedPanelState({ state: cur, terminalSessions }),
     );
-  }, [resolvedPanelId, retainedTerminalId, terminalSessions, updateState]);
+  }, [resolvedPanelId, terminalSessions, updateState]);
 
   const { fileOpeners } = usePluginSlots();
   const fileOpenerPreference = useFileOpenerPreferenceValue();

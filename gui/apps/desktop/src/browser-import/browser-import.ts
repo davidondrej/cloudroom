@@ -41,6 +41,8 @@ export interface BrowserImportService {
 
 export interface CreateBrowserImportServiceArgs {
   context: BrowserImportPathContext;
+  /** The app's own data folder, which agent sandboxes can't write or read. */
+  dataDir: string;
   runSecretCommand?: SecretCommandRunner;
   resolveIcon?: (appPath: string) => Promise<string | undefined>;
   log?: (message: string, details?: Record<string, unknown>) => void;
@@ -202,7 +204,7 @@ export function createBrowserImportService(
     }
     if (definition.engine === "firefox") {
       return {
-        cookies: await readFirefoxCookies(databasePath),
+        cookies: await readFirefoxCookies(databasePath, args.dataDir),
         undecryptable: 0,
         undecryptableHosts: [],
       };
@@ -214,6 +216,7 @@ export function createBrowserImportService(
         keychainAccount: definition.keychainAccount,
         linuxSecretApplication: definition.linuxSecretApplication,
         platform: context.platform,
+        dataDir: args.dataDir,
       },
       run,
     );

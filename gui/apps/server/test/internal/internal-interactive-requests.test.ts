@@ -38,6 +38,20 @@ import {
 } from "../helpers/pending-interactions.js";
 import { createTestAppHarness, withTestHarness } from "../helpers/test-app.js";
 
+// A parent hears of a child's request once it stayed open for 30 s; these tests skip the wait.
+vi.mock("../../src/services/lib/response-deferral.js", async (original) => {
+  const { deferAfterResponse } =
+    await original<
+      typeof import("../../src/services/lib/response-deferral.js")
+    >();
+  return {
+    deferAfterResponse: ({
+      delayMs: _delayMs,
+      ...args
+    }: Parameters<typeof deferAfterResponse>[0]) => deferAfterResponse(args),
+  };
+});
+
 type TestAppHarness = Awaited<ReturnType<typeof createTestAppHarness>>;
 
 interface WaitForPendingInteractionIdArgs {
@@ -610,6 +624,7 @@ describe("internal interactive request lifecycle", () => {
         }
         seedQueuedMessage(harness.deps, {
           content: textInput("Later message"),
+          senderThreadId: child.id,
           threadId: parent.id,
         });
 

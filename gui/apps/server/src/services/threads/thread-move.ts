@@ -176,8 +176,14 @@ export function installThreadMoves(deps: AppDeps): void {
   });
   cloudroom(deps).moveRequest = (threadId, project) =>
     void moveThreadToProject(deps, threadId, project, "cloud-agent").catch(
-      (error: unknown) =>
-        deps.logger.warn({ error, threadId }, "Cloud self-move failed"),
+      (error: unknown) => {
+        deps.logger.warn({ error, threadId }, "Cloud self-move failed");
+        if (error instanceof ApiError && error.body.code === "thread_busy") {
+          const thread = getThread(deps.db, threadId);
+          if (thread && thread.deletedAt === null && thread.archivedAt === null)
+            appendMoveFailure(deps, thread, error.body.message);
+        }
+      },
     );
 }
 

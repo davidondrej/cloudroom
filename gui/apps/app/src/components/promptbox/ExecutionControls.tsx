@@ -1,9 +1,7 @@
 import { memo } from "react";
 import type { PermissionMode, ReasoningLevel, ServiceTier } from "@cloudroom/domain";
-import type {
-  SystemExecutionOptionsModelLoadError,
-  SystemExecutionOptionsQuery,
-} from "@cloudroom/server-contract";
+import type { SystemExecutionOptionsModelLoadError } from "@cloudroom/server-contract";
+import type { ExecutionOptionsRouting } from "@/hooks/queries/system-queries";
 import { formatModelLabel } from "@/hooks/useThreadCreationOptions";
 import {
   ModelReasoningPicker,
@@ -57,7 +55,7 @@ export interface ExecutionPermissionConfig {
 }
 
 export interface ExecutionControlsProps {
-  providerRouting?: SystemExecutionOptionsQuery;
+  providerRouting?: ExecutionOptionsRouting;
   provider: ExecutionProviderConfig;
   model: ExecutionModelConfig;
   serviceTier?: ExecutionServiceTierConfig;

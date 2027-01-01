@@ -98,11 +98,7 @@ import {
   validateDaemonWebSocket,
 } from "./ws/daemon-protocol.js";
 import { roundDurationMs } from "@cloudroom/process-utils";
-import {
-  onTerminalSocketClose,
-  onTerminalSocketMessage,
-  onTerminalSocketOpen,
-} from "./ws/terminal-protocol.js";
+import { terminalSocket } from "./ws/terminal-socket.js";
 import {
   createRoomAppArtifactService,
   type RoomAppArtifactService,
@@ -895,25 +891,7 @@ export function createApp(
           "Terminal websocket sinceSeq must be a non-negative integer",
         );
       }
-      return {
-        onOpen: (_event, socket) =>
-          onTerminalSocketOpen(deps, {
-            socket,
-            sinceSeq: query.data.sinceSeq,
-            terminalId,
-          }),
-        onMessage: (event, socket) =>
-          onTerminalSocketMessage(deps, {
-            raw: event.data,
-            socket,
-            terminalId,
-          }),
-        onClose: (_event, socket) =>
-          onTerminalSocketClose(deps, {
-            socket,
-            terminalId,
-          }),
-      };
+      return terminalSocket(deps, terminalId, query.data.sinceSeq);
     }),
   );
 

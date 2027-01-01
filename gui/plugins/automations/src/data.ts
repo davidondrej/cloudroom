@@ -388,6 +388,11 @@ export const migrations = [
    CREATE INDEX IF NOT EXISTS automations_pause_reason_idx
      ON automations(pause_reason)
      WHERE pause_reason IS NOT NULL;`,
+  // Loops on My time, Local and Cloud, and the zone each last moved to (my-time.ts).
+  `CREATE TABLE my_time_loops (
+     loop_id TEXT PRIMARY KEY,
+     timezone TEXT NOT NULL
+   );`,
 ];
 
 function automationRetryDelayMs(consecutiveFailures: number): number {
@@ -930,7 +935,7 @@ export function setAutomationEnabled(
     pauseReason?: AutomationPauseReason | null;
     pauseMeta?: string | null;
     retryAt?: number | null;
-    resetConsecutiveFailures?: boolean;
+    consecutiveFailures?: number;
   },
 ): AutomationRow | null {
   stmt(
@@ -942,10 +947,7 @@ export function setAutomationEnabled(
        pause_meta = @pauseMeta,
        retry_at = @retryAt,
        last_error = CASE WHEN @hasLastError THEN @lastError ELSE last_error END,
-       consecutive_failures = CASE
-         WHEN @resetConsecutiveFailures = 1 THEN 0
-         ELSE consecutive_failures
-       END,
+       consecutive_failures = COALESCE(@consecutiveFailures, consecutive_failures),
        updated_at = @now
      WHERE id = @automationId AND project_id = @projectId`,
   ).run({
@@ -958,7 +960,7 @@ export function setAutomationEnabled(
     retryAt: args.retryAt ?? null,
     hasLastError: args.lastError === undefined ? 0 : 1,
     lastError: args.lastError ?? null,
-    resetConsecutiveFailures: boolToInt(args.resetConsecutiveFailures ?? false),
+    consecutiveFailures: args.consecutiveFailures ?? null,
     now: Date.now(),
   });
   return getAutomationForProject(db, args);
@@ -2056,6 +2058,18 @@ export function hasTargetAutomation(db: Db, threadId: string): boolean {
       `SELECT 1 FROM automations WHERE target_thread_id = ? LIMIT 1`,
     ).get(threadId) !== undefined
   );
+}
+
+/** Points every loop and wake event of thread `from` at `to`, and returns their projects. */
+export function retargetAutomations(db: Db, from: string, to: string): string[] {
+  return stmt(
+    db,
+    `UPDATE automations SET target_thread_id = @to, updated_at = @now,
+       execution = json_set(execution, '$.targetThreadId', @to)
+      WHERE target_thread_id = @from RETURNING project_id`,
+  )
+    .pluck()
+    .all({ from, to, now: Date.now() }) as string[];
 }
 
 /** How many wake events a thread set for itself have not fired yet. */

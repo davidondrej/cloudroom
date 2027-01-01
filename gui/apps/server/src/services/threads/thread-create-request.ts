@@ -17,6 +17,8 @@ export interface ThreadCreateServiceRequestInput {
   executionTarget?: "local" | "cloud";
   requestId?: string;
   baseBranch?: string;
+  cloudSecrets?: CreateThreadRequest["cloudSecrets"];
+  cloudAllowMac?: CreateThreadRequest["cloudAllowMac"];
   environment: CreateThreadEnvironmentArgs;
   executionInputSources?: CreateThreadRequest["executionInputSources"];
   /**
@@ -26,6 +28,7 @@ export interface ThreadCreateServiceRequestInput {
    */
   sendAt?: CreateThreadRequest["sendAt"];
   input: PromptInput[];
+  mcpConfig?: CreateThreadRequest["mcpConfig"];
   pluginMetadata?: CreateThreadRequest["pluginMetadata"];
   pluginSubmission?: CreateThreadRequest["pluginSubmission"];
   pinned?: CreateThreadRequest["pinned"];

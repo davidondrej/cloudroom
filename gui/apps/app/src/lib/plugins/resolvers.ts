@@ -1,5 +1,6 @@
 import { useAtom, useAtomValue } from "jotai";
 import { atomWithStorage } from "jotai/utils";
+import type { PendingInteraction } from "@cloudroom/domain";
 import type { PluginComposerScope } from "@cloudroom/plugin-sdk";
 import {
   createJsonLocalStorage,
@@ -289,14 +290,13 @@ export function resolveFileOpenerReplacement({
 const CHAT_CARD_PLUGINS = new Set(["gpu"]);
 const CHAT_CARD_RENDERERS = new Set([
   "accounts:deepapi-consent",
+  "computer-use:computer-use-approval",
   "computer-use:computer-use-browser-setup",
   "connect:computer-pick",
   "connect:mac-access",
   "connect:access-unlock",
   "secrets:secret-request",
 ]);
-/** These draw their whole own card (docs/scopes/computer-use.md). */
-const OWN_CARD_RENDERERS = new Set(["computer-use:computer-use-approval"]);
 
 export function isChatCardPluginInteraction(
   pluginId: string | undefined,
@@ -309,9 +309,14 @@ export function isChatCardPluginInteraction(
   );
 }
 
-export function drawsOwnPluginInteractionCard(
-  pluginId: string,
-  rendererId: string,
+/** Computer use asks the user first. The step that waits for the answer stays hidden behind the request. */
+export function isComputerUseRequest(
+  interaction: Pick<PendingInteraction, "origin"> | null,
 ): boolean {
-  return OWN_CARD_RENDERERS.has(`${pluginId}:${rendererId}`);
+  const origin = interaction?.origin;
+  return (
+    origin?.kind === "plugin" &&
+    origin.pluginId === "computer-use" &&
+    origin.rendererId === "computer-use-approval"
+  );
 }

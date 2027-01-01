@@ -8,6 +8,7 @@ type PerfMetric =
   | "new_thread_open"
   | "ui_freeze"
   | "ui_health"
+  | "ui_crash"
   | "sidebar_reveal"
   | "sidebar_window_churn"
   | "sidebar_scroll_jank"
@@ -59,6 +60,10 @@ interface PerfEntry {
   layoutMs?: number;
   jumpPx?: number;
   cause?: UiFreezeCause;
+  sends?: number;
+  failedSends?: number;
+  keys?: number;
+  slowKeys?: number;
 }
 
 interface PendingThreadOpen {
@@ -111,6 +116,7 @@ let healthFreezeCount = 0;
 let healthFreezeMsSum = 0;
 let healthMaxFreezeMs = 0;
 let healthJankMs = 0;
+let chatHealth = { sends: 0, failedSends: 0, keys: 0, slowKeys: 0 };
 
 export function setPerfUiState(next: Partial<typeof uiState>): void {
   if (next.panes !== undefined) uiState.panes = next.panes;
@@ -158,6 +164,7 @@ export function recordEditorCreate(startedAt: number): void {
 const nowMs = () => performance.now();
 
 export function useSlowRenderSpan(name: string): void {
+  "use no memo"; // The compiler would keep the first draw's start time forever.
   const startedAt = nowMs();
   useLayoutEffect(() => {
     recordSlowWork(name, startedAt);
@@ -241,8 +248,38 @@ function recordHealth(): void {
     maxFreezeMs,
     jankMs,
     ...(pluginCss !== undefined ? { pluginCss } : {}),
+    ...chatHealth,
     ...readPerfSnapshot({ includeDom: true, wsMsgs }),
   });
+  chatHealth = { sends: 0, failedSends: 0, keys: 0, slowKeys: 0 };
+}
+
+/** The SDK's fetch. It also counts the messages sent, and those the server didn't take. */
+export const countedFetch: typeof fetch = async (input, init) => {
+  const request = fetchWithAppSurface(input, init);
+  if (init?.method === "POST" && /\/threads\/[^/]+\/(send|queued-messages)$/.test(String(input))) {
+    chatHealth.sends += 1;
+    if (!(await request.catch(() => null))?.ok) chatHealth.failedSends += 1;
+  }
+  return request;
+};
+
+/** The whole screen crashed. The text stays in this computer's log: only the count is shared. */
+export function recordCrash(error: unknown): void {
+  const text = error instanceof Error ? error.stack : String(error);
+  recordPerf({ metric: "ui_crash", ms: 0, detail: text?.slice(0, DETAIL_MAX_LEN) });
+}
+
+const isTextBox = (target: unknown) => target instanceof Element && target.closest("[role='textbox']") !== null;
+
+// Keys that take 100 ms or more to show, as the browser measures it. Older Safari doesn't.
+function watchSlowKeys(): void {
+  if (!PerformanceObserver.supportedEntryTypes.includes("event")) return;
+  new PerformanceObserver((list) => {
+    for (const { name, target } of list.getEntries() as PerformanceEventTiming[]) {
+      if (name === "keydown" && isTextBox(target)) chatHealth.slowKeys += 1;
+    }
+  }).observe({ type: "event", durationThreshold: 100 } as PerformanceObserverInit);
 }
 
 /** The URL moved to `threadId` (null: elsewhere). Its open time starts at that input, however slow the mount or later clicks. */
@@ -572,6 +609,7 @@ export function installPerfMonitor(options?: {
   getQueryCount = options?.getQueryCount ?? null;
   const rememberInput = (event: Event) => {
     lastInputAt = event.timeStamp;
+    if (event.type === "keydown" && isTextBox(event.target)) chatHealth.keys += 1;
   };
   window.addEventListener("click", rememberInput, {
     capture: true,
@@ -582,6 +620,7 @@ export function installPerfMonitor(options?: {
     passive: true,
   });
   watchFreezes();
+  watchSlowKeys();
   getRoomDesktopInfo()?.onTopRightWindowDrag?.((position) => {
     recordPerf({ metric: "top_right_window_drag", ms: 0, detail: position });
   });

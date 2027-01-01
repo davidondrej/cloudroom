@@ -2,6 +2,117 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 232
+
+Every agent has its own animation (2027-01-01)
+
+### Changes
+
+- The Working animation matches the logo and colors of the agent you use.
+- Fresh thread works on Cloud threads too, and brings your subagents and loops along.
+- Grok Build runs Grok 5 on your computer and in the Cloud, and /grok switches to it.
+- Switch a Cloud thread's agent or model from your phone, even with your computer off.
+- An open file in the right panel takes one row at the top instead of two.
+- Replies on slow Windows PCs fail less often, and Hermes gets more time to start.
+- Shared links work with Vite and Next.js apps, and localhost links in a chat open on your phone.
+- Security fixes.
+
+## 231
+
+See your subagents work in chat (2026-12-31)
+
+### Changes
+
+- One line under the last message shows which subagents are still working, and a click opens each one.
+- New threads, loops, and model pickers move to the newest version of your model by themselves.
+- If a new agent can't answer your first message, Cloudroom Agent on DeepSeek takes over in the same chat.
+- App updates download only what changed, and show the percentage, the speed, and what's left.
+- Every slide of your 2026 Wrapped has a new look, and you can copy or share each one.
+- Turn off a paused loop right from its card, and Resume tells you if it worked.
+- Your localhost site shows the agent's changes by itself in the app's browser, and your tabs open again after a restart.
+- Security fixes.
+
+## 230
+
+Draw and comment on your site (2026-12-31)
+
+### Changes
+
+- Comment, draw, and tag on your localhost site in the right panel, and your agent knows exactly what you mean.
+- Type /experiment to start a Cloud thread that reads your code but can't ship any changes.
+- Play videos in slow motion or in reverse, and jump to any moment in Cloud videos.
+- On Windows, Computer Use starts on more PCs, and browser setup repairs itself after an interrupted install.
+- The app window opens reliably at startup instead of sometimes staying blank.
+- Security fixes.
+
+## 229
+
+Loops follow your time zone (2026-12-30)
+
+### Changes
+
+- Set your time zone once in Settings. Your agents know it, and loops on My time move with you when you travel.
+- Opus 5.6 and Sonnet 5.6 are in the model picker, and Claude Code keeps itself up to date by default.
+- Streamer mode covers pictures and file previews until you click them, and keeps chat text out of notifications.
+- Windows installs updates while you're away, restarts for them much faster, and signs in behind a company VPN.
+- The app quits faster, and clicks respond right after it opens.
+- Copy big files and folders between your computer and your Cloud VM.
+- Teleport to Local works with git worktree folders, and the chat tells you why if a move fails.
+- Security fixes.
+
+## 228
+
+Two-factor sign-in for your account (2026-12-30)
+
+### Changes
+
+- On Windows, closing the window keeps Cloudroom in the tray, so your agents, loops, and notifications carry on.
+- Protect your account with two-factor sign-in, using Google Authenticator or any app like it.
+- Arlen 1 joins the Uncensored models.
+- The app starts faster when you have thousands of Cloud threads.
+- Approve a bigger Cloud sandbox while your agent is busy, and it resizes once the agent is free.
+- Teleport and import work with long OpenCode chats, including the agent's replies.
+- A new status page at status.cloudroom.run shows if anything is down.
+- Security fixes.
+
+## 227
+
+Tag a teammate into your thread (2026-12-29)
+
+### Changes
+
+- Type @ and a teammate's name in your Cloud thread, and they can join and write to your agent.
+- Share skills and API keys with your team, and pick who gets each key.
+- Terminals keep running when your connection drops, and show the output you missed.
+- When your internet goes out, Claude chats say so, and show when you're back online.
+- Choose which MCPs each project loads, so agents use less memory.
+- Security fixes.
+
+## 226
+
+Saved logins in the agent browser (2026-12-28)
+
+### Changes
+
+- Sign in to a website once in the built-in browser, and agents in that project stay signed in, even after you restart the app.
+- Your queued messages go ahead of subagent reports, and agents that finish close together report back in one go.
+- The Cloudroom harness offers Claude Opus 5.6 and Kimi K3.2 Flash, with a clear note that their providers store chats.
+- On Windows, installing Claude Code shows real progress and picks up where it stopped.
+- Security fixes.
+
+## 225
+
+Bigger disks for Cloud sandboxes (2026-12-27)
+
+### Changes
+
+- Give a Cloud thread a disk of up to 128 GB: on paid plans, one click on the low-disk warning adds 32 GB.
+- When a slow command maxes out its CPUs, paid plans can double them in one click.
+- New versions of the top AI models show up in Cloudroom's model list on their own.
+- Subagents in Cloud start with the code your agent is working on, and their edits come back with one command.
+- Scrolling through long chats is smoother.
+- Security fixes.
+
 ## 224
 
 Another AI model reviews your code (2026-12-26)

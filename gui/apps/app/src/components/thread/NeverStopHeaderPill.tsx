@@ -23,6 +23,7 @@ import {
 } from "@/components/thread/timeline/PlanLimitRow";
 import { useUpdateGeneralSettings } from "@/hooks/mutations/settings-mutations";
 import { useUpdateThread } from "@/hooks/mutations/thread-state-mutations";
+import { useLockedModels } from "@/hooks/queries/cloudroom-queries";
 import {
   useSystemConfig,
   useSystemExecutionOptions,
@@ -58,6 +59,7 @@ export function NeverStopHeaderPill({
     errorMessage: "Couldn't update Never Stop model.",
   });
   const agentOf = useAgentOf();
+  const lockedModels = useLockedModels();
 
   const bridge = thread.neverStopBridge ?? null;
   const enabled = generalSettings?.neverStopEnabled === true;
@@ -77,7 +79,7 @@ export function NeverStopHeaderPill({
 
   const isCloud = thread.executionTarget === "cloud";
   const allModels = (catalog.data?.models ?? []).filter(
-    (entry) => !isCloud || !entry.localOnly,
+    (entry) => (!isCloud || !entry.localOnly) && !lockedModels.includes(entry.model),
   );
   const { fast: fastModels, frontier: frontierModels } =
     splitCloudroomModels(allModels);

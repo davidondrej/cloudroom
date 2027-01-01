@@ -53,6 +53,26 @@ export interface CreditBurnSummary {
   subagents: number;
 }
 
+/** What each finished family's credits were at the last check, by top thread. */
+const finishedBurnCredits = new Map<string, number>();
+
+/**
+ * The burn to show: only while the thread, a subagent, or a background job works. After that it returns only once the
+ * credits climb again, so a quick follow-up never brings it back (David, 2026-12-28, docs/scopes/credit-burn.md).
+ */
+export function visibleCreditBurn(
+  threadId: string,
+  burn: CreditBurnSummary | null,
+  isWorking: boolean,
+): CreditBurnSummary | null {
+  if (!burn) return null;
+  if (isWorking && burn.credits > (finishedBurnCredits.get(threadId) ?? 0)) {
+    return burn;
+  }
+  finishedBurnCredits.set(threadId, burn.credits);
+  return null;
+}
+
 export function formatCreditBurnSubtitle(
   burn: CreditBurnSummary | null,
   waiting: HardwareWaitingDescriptor | null,

@@ -762,6 +762,7 @@ async function handlePrompt(message) {
         options: [
           { optionId: "yes", name: "Allow", kind: "allow_once" },
           { optionId: "always", name: "Always allow", kind: "allow_always" },
+          { optionId: "session", name: "Allow for this session", kind: "allow_always" },
           { optionId: "no", name: "Deny", kind: "reject_once" },
         ],
       });
@@ -919,6 +920,9 @@ async function handlePrompt(message) {
 }
 
 async function handleMessage(message) {
+  // Model SSH taking a moment to forward a wake's cancellation to the agent.
+  if (sendingWakeFileUpdates && message.method === "session/cancel")
+    await sleep(20);
   if (requestLog) {
     appendFileSync(requestLog, `${JSON.stringify(message)}\n`);
   }

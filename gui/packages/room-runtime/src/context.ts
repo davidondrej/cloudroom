@@ -10,6 +10,7 @@ import {
   APP_SURFACE_WEB,
   parseAppSurface,
 } from "@cloudroom/config/app-surface";
+import { takeServerSharesDataDir } from "@cloudroom/config/host-daemon";
 import { HUMAN_CLICK_PUBLIC_KEY_ENV } from "@cloudroom/config/human-click";
 import {
   roomAppManagedEnvFileSchema,
@@ -366,6 +367,8 @@ export function createDaemonEnv(context: AppContext, env: NodeJS.ProcessEnv, ser
   delete next[HUMAN_CLICK_PUBLIC_KEY_ENV];
   delete next.ROOM_SERVER_HEADERS;
   delete next.ROOM_CONNECT_MACHINE_CREDENTIAL;
+  // Only startDaemonProcess sets it: a joined machine's server never shares this data folder (#4456).
+  takeServerSharesDataDir(next);
   return next;
 }
 

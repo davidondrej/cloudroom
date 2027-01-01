@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { useLocation, useNavigate } from "react-router";
 import { DndContext, type DragEndEvent } from "@dnd-kit/core";
 import { useAtom } from "jotai";
@@ -501,12 +508,14 @@ function SidebarNavListController({
 export function ResourceNavSidebarItem({
   icon,
   title,
+  badge,
   routePath,
   isRouteActive,
   onNavigate,
 }: {
   icon: IconName;
   title: string;
+  badge?: ReactNode;
   routePath: string;
   isRouteActive: (pathname: string) => boolean;
   onNavigate?: () => void;
@@ -533,6 +542,7 @@ export function ResourceNavSidebarItem({
     >
       <Icon name={icon} aria-hidden="true" />
       <span className="min-w-0 truncate text-left">{title}</span>
+      {badge}
     </Button>
   );
 }

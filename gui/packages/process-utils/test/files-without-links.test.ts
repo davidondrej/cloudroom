@@ -22,6 +22,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   copyWithoutLinks,
   existsWithoutLinks,
+  measureBytesWithoutLinks,
+  openFileOrLinkWithoutLinks,
+  openFileWithoutLinks,
   readWithoutLinks,
   removeWithoutLinks,
 } from "../src/files-without-links.js";
@@ -376,5 +379,111 @@ describe.skipIf(!posix)("readWithoutLinks and existsWithoutLinks", () => {
       expect(await existsWithoutLinks(source, path)).toBe(true);
     for (const path of ["leak/auth.json", "missing", "../secrets/auth.json"])
       expect(await existsWithoutLinks(source, path)).toBe(false);
+  });
+
+  it("measureBytesWithoutLinks sums sizes without following symlinks and stops above maxBytes", async () => {
+    const { source, secrets } = await setup();
+    await mkdir(join(source, "dir", "sub"), { recursive: true });
+    await writeFile(join(source, "dir", "a.txt"), "12345");
+    await writeFile(join(source, "dir", "sub", "b.txt"), "67890");
+    await symlink(secrets, join(source, "dir", "link"));
+    await symlink(secrets, join(source, "escape"));
+
+    const measured = await measureBytesWithoutLinks(source, "dir", 1024);
+    expect(measured.kind).toBe("size");
+    if (measured.kind === "size") {
+      expect(measured.bytes).toBeGreaterThanOrEqual(10);
+      expect(measured.bytes).toBeLessThan(1024);
+    }
+    expect(await measureBytesWithoutLinks(source, "dir", 9)).toEqual({
+      kind: "too_big",
+    });
+    expect(
+      await measureBytesWithoutLinks(source, "escape/auth.json", 1024),
+    ).toEqual({ kind: "link_in_path" });
+    expect(
+      await measureBytesWithoutLinks(source, "../secrets/auth.json", 1024),
+    ).toEqual({ kind: "outside" });
+  });
+});
+
+describe.skipIf(!posix)("openFileWithoutLinks", () => {
+  /** What a read of `relative` gets: the file's text, or why it was not opened. */
+  async function opened(root: string, relative: string) {
+    const result = await openFileWithoutLinks(root, relative);
+    if (!("handle" in result)) return result.skipped;
+    try {
+      return (await result.handle.readFile()).toString();
+    } finally {
+      await result.handle.close();
+    }
+  }
+
+  it("opens only a regular file with one name and no link on the way, and never waits on a FIFO", async () => {
+    const { source, secrets } = await setup();
+    await mkdir(join(source, "sub"));
+    await writeFile(join(source, "sub", "page.html"), "page");
+    await symlink(join(secrets, "auth.json"), join(source, "linked"));
+    await symlink(secrets, join(source, "leak"));
+    await link(join(secrets, "auth.json"), join(source, "hard"));
+    execFileSync("mkfifo", [join(source, "fifo")]);
+
+    expect(await opened(source, "sub/page.html")).toBe("page");
+    expect(await opened(source, "linked")).toBe("link");
+    expect(await opened(source, "leak/auth.json")).toBe("link_in_path");
+    expect(await opened(source, "hard")).toBe("many_names");
+    expect(await opened(source, "fifo")).toBe("not_a_file");
+    expect(await opened(source, "sub")).toBe("folder");
+    expect(await opened(source, "missing")).toBe("missing");
+    expect(await opened(source, "../secrets/auth.json")).toBe("outside");
+    // The root itself must be a real path: a link anywhere in it is refused too.
+    await symlink(source, join(source, "..", "alias"));
+    expect(await opened(join(source, "..", "alias"), "sub/page.html")).toBe(
+      "link_in_path",
+    );
+  });
+
+  it("never opens through a folder swapped for a link right before the open", async () => {
+    const { source, secrets } = await setup();
+    await mkdir(join(source, "leak"));
+    await writeFile(join(source, "leak", "auth.json"), "decoy");
+    // The swap lands after every check a caller made by path, right when the file is opened.
+    vi.mocked(open).mockImplementationOnce(async (...args) => {
+      await swapForLink(join(source, "leak"), secrets);
+      return actual.open(...args);
+    });
+
+    expect(await opened(source, "leak/auth.json")).toBe("link_in_path");
+  });
+
+  it("gives a link's own text for an archive only when no folder on its way is a link", async () => {
+    const { source, secrets } = await setup();
+    await mkdir(join(source, "docs"));
+    await writeFile(join(source, "docs", "guide.md"), "guide");
+    await symlink("docs/guide.md", join(source, "latest.md"));
+    await symlink(join(secrets, "auth.json"), join(source, "docs", "out"));
+    await symlink(secrets, join(source, "leak"));
+    await symlink("auth.json", join(secrets, "alias"));
+    const entry = async (relative: string) => {
+      const result = await openFileOrLinkWithoutLinks(source, relative);
+      if (!("handle" in result)) return result;
+      try {
+        return (await result.handle.readFile()).toString();
+      } finally {
+        await result.handle.close();
+      }
+    };
+
+    expect(await entry("docs/guide.md")).toBe("guide");
+    expect(await entry("latest.md")).toEqual({ link: "docs/guide.md" });
+    expect(await entry("docs/out")).toEqual({
+      link: join(secrets, "auth.json"),
+    });
+    // A link through a linked folder is never read, nor is a file there.
+    expect(await entry("leak/alias")).toEqual({ skipped: "link_in_path" });
+    expect(await entry("leak/auth.json")).toEqual({ skipped: "link_in_path" });
+    expect(await entry("docs")).toEqual({ skipped: "folder" });
+    // openFileWithoutLinks still only opens files.
+    expect(await opened(source, "latest.md")).toBe("link");
   });
 });

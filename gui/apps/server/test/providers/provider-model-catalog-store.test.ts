@@ -968,10 +968,9 @@ describe("provider model catalog store", () => {
       await refuse();
       await refuse();
       expect(host.listRequests()).toHaveLength(1);
-      expect(modelIds(await host.read("codex"))).toEqual([
-        "gpt-sol",
-        "gpt-luna",
-      ]);
+      const listed = await host.read("codex");
+      expect(modelIds(listed)).toEqual(["gpt-luna"]);
+      expect(listed.selectedOnlyModels[0]?.model).toBe("gpt-sol");
       expect(await defaults()).toEqual(["gpt-luna"]);
       await vi.waitFor(() => expect(pushes).toEqual([host.hostId]));
 

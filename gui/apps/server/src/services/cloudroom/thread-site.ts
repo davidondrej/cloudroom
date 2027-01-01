@@ -156,7 +156,7 @@ export async function publishThreadSite(deps: AppDeps, threadId: string, { name,
   const thread = requirePublicThread(deps.db, threadId);
   if (isCloudThread(thread)) await cloudroom(deps).threadClient(threadId); // Wakes a sandbox that fell asleep with the menu open.
   const folder = folderOf(deps, thread), site = await findSite(folder);
-  const notBuilt = () => new ApiError(409, "site_not_built", "This site needs a build first. Ask the agent to publish it.");
+  const notBuilt = () => new ApiError(409, "site_not_built", "This site needs a build first. Ask the agent to deploy it.");
   if (!folder || !site?.ready) throw notBuilt();
   const files = await folder.files(site.folder);
   // The list that goes online is checked again: a file can arrive after the check above.

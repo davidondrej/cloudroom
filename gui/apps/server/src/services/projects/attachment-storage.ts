@@ -67,10 +67,10 @@ class ProjectAttachmentStore {
         if (err instanceof ApiError) {
           throw err;
         }
-        if (err instanceof Error && isFsErrorWithCode(err, "ENOENT")) {
+        if (isFsErrorWithCode(err, "ENOENT")) {
           return targetPath;
         }
-        if (err instanceof Error && isFsErrorWithCode(err, "ENOTDIR")) {
+        if (isFsErrorWithCode(err, "ENOTDIR")) {
           throw this.missing();
         }
         throw err;

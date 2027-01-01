@@ -1,20 +1,24 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import type { CustomProviderModel } from "@cloudroom/config/app-managed-config";
 import { DEFAULTS } from "@cloudroom/config/defaults";
 import { getInstalledPlugin, type DbConnection } from "@cloudroom/db";
 import { isPublicModel } from "@cloudroom/domain";
 import type { DownloadableLocalEngineId } from "@cloudroom/process-utils/local-models";
-import type { PiSetupEvent } from "@cloudroom/server-contract";
+import type { PiSetupEvent, SystemProviderState } from "@cloudroom/server-contract";
 import { readOrCreateSecretFile } from "@cloudroom/secret-storage";
 import type { AppSurface, RequestAppSurface } from "@cloudroom/config/app-surface";
 import type { ServerLogger } from "../../types.js";
 import { isPublicPlugin } from "../plugins/plugin-registration.js";
 import type { ProviderRegistryService } from "../providers/provider-registry.js";
+import { createConnectedAgents, PRIVATE_AGENT, type AgentsSnapshot } from "./connected-agents.js";
 import turnOrigins from "./turn-origins.json" with { type: "json" };
 import { modelName } from "./usage-analytics.js";
 
 export const TELEMETRY_ID_FILE_NAME = "telemetry-id";
+const UNSENT_FILE_NAME = "telemetry-unsent.json";
 /** Events wait in memory and reach our own server through the website in batches (ADR 20261102-201050). */
 const BATCH_SIZE = 100, MAX_QUEUED = 1_000, FIRST_FLUSH_MS = 10_000, FLUSH_MS = 60_000, FEATURE_FLUSH_MS = 60 * 60_000;
 
@@ -174,6 +178,10 @@ export type TelemetryEvent =
   | { name: "skill_usage"; properties: { day: string; skill_runs: number; threads: number } }
   /** Local and Cloud agent turn duration (seconds) per UTC `day`; built in agent-hours-telemetry.ts. */
   | { name: "agent_hours"; properties: { day: string; local_s: number; cloud_s: number } }
+  /** The UTC `day`'s active minutes in the app so far; sent from services/cloudroom/time-in-app.ts. */
+  | { name: "app_time"; properties: { day: string; minutes: number } }
+  /** Agents connected on this computer and in Cloud; built in connected-agents.ts. */
+  | { name: "agents_snapshot"; properties: AgentsSnapshot }
   | {
       /** A sent message that got no reply and no error (first-response-telemetry.ts). */
       name: "turn_silent";
@@ -233,7 +241,8 @@ export type TelemetryEvent =
   | { name: "corner"; properties: { card: CornerCard; key: string; action: "viewed" | CornerAnswer; variant?: string } }
   /** Monthly Wrapped (docs/scopes/wrapped.md): the top-right card and the Story it opens. `month` is `2026-10`. */
   | { name: "wrapped"; properties: { month: string; action: (typeof WRAPPED_ACTIONS)[number] } }
-  | { name: "prompt_suggestion"; properties: { action: "shown" | "accepted"; provider: string } }
+  /** `none`: the app asked and got nothing. `reason` says why (docs/scopes/prompt-suggestions.md#telemetry). */
+  | { name: "prompt_suggestion"; properties: { action: "shown" | "accepted" | "none"; provider: string; model?: string; reason?: string } }
   /** The "save as skill" card on a thread that repeats a job (docs/scopes/skill-suggestions.md). */
   | { name: "skill_suggestion"; properties: { action: "shown" | "accepted" | "dismissed" } }
   /** "Do this every day at 9:00?" under a finished Cloud thread (docs/scopes/loops.md). */
@@ -256,7 +265,7 @@ export type ShareAction = (typeof SHARE_CLICKS)[number] | "created" | "updated" 
 export const WRAPPED_ACTIONS = ["viewed", "opened", "closed", "saved", "copied", "shared"] as const;
 export const CLOUD_CHOICE_ACTIONS = ["picked_local", "cloud_blocked", "forced_local", "switched_agent"] as const;
 export const CLOUD_CHOICE_REASONS = ["signed_out", "agent_unsupported", "agent_not_in_cloud", "claude_not_connected", "codex_not_connected", "queue", "region"] as const;
-export const UPGRADE_PROMPTS = ["limit_notice", "queue", "queue_badge", "capacity_card", "capacity_badge", "limit_link", "plan_card", "free_tip", "auto_delete", "try_cloud", "new_thread_cloud", "limit_notice_pack", "mac_battery", "mac_cpu", "mac_memory", "mac_heat", "mac_disk", "mac_network", "moment_slept", "moment_quit", "moment_crowded", "one_click_scan", "account_menu", "account_menu_buy", "settings_account", "analytics_credits", "renewal_banner", "uncensored_gate", "publish_site", "cloud_disk", "credits_empty", "free_cap"] as const;
+export const UPGRADE_PROMPTS = ["limit_notice", "queue", "queue_badge", "capacity_card", "capacity_badge", "limit_link", "plan_card", "plan_card_pro", "free_tip", "auto_delete", "try_cloud", "new_thread_cloud", "limit_notice_pack", "mac_battery", "mac_cpu", "mac_memory", "mac_heat", "mac_disk", "mac_network", "moment_slept", "moment_quit", "moment_crowded", "one_click_scan", "account_menu", "account_menu_buy", "settings_account", "analytics_credits", "renewal_banner", "uncensored_gate", "locked_model", "publish_site", "cloud_disk", "credits_empty", "free_cap"] as const;
 export const UPGRADE_PROMPT_DETAILS = ["ineligible", "confirm", "signed_out", "credits", "plan", "confirmed", "dismissed"] as const;
 export type UpgradePromptDetail = (typeof UPGRADE_PROMPT_DETAILS)[number];
 export const ACTIVATION_STEPS = ["cloud", "skill", "loop", "subagents", "phone"] as const;
@@ -270,8 +279,9 @@ export type PopupDetail = (typeof POPUP_DETAILS)[number];
  *  `build` is the "build next" note on the chat input (docs/scopes/build-next.md): it never shows at the top right,
  *  and only keeps its showings and answers in the same record. Its `variant` is the bet the user ticked. `friend` is the
  *  invite ticket above the sidebar's credits (docs/scopes/invites.md), saved the same way. `page` is the bubble at the
- *  first page the agent makes (docs/scopes/hosting-offering.md#a-page-the-agent-made). */
-export const CORNER_CARDS = ["invite", "call", "checklist", "wrapped", "loop", "scan", "partner", "build", "sites", "friend", "page", "gift"] as const;
+ *  first page the agent makes (docs/scopes/hosting-offering.md#a-page-the-agent-made). `rating` is the pill that asks for
+ *  stars (docs/scopes/marketing.md#rating-pill-david-2026-12-26): its `variant` is the stars, then the review site opened. */
+export const CORNER_CARDS = ["invite", "checkout", "call", "checklist", "wrapped", "loop", "scan", "partner", "build", "sites", "friend", "page", "gift", "rating"] as const;
 export type CornerCard = (typeof CORNER_CARDS)[number];
 export const CORNER_ANSWERS = ["opened", "closed"] as const;
 export type CornerAnswer = (typeof CORNER_ANSWERS)[number];
@@ -296,6 +306,7 @@ export type UiHealthKey =
   | "freeze_cause_react" | "freeze_cause_timer" | "freeze_cause_input"
   | "freeze_cause_layout" | "freeze_cause_other"
   | "page_loads" | "thread_opens" | "thread_open_ms" | "scroll_jumps"
+  | "sends" | "sends_failed" | "keys" | "slow_keys" | "crashes"
   | "max_freeze_ms" | "heap_mb" | "dom_nodes" | "thread_open_max_ms" | "max_freeze_ws_msgs";
 export type UiHealthSample = Partial<Record<UiHealthKey, number>>;
 export type UiHealthEnv = {
@@ -403,9 +414,13 @@ export interface TelemetryService {
   recordFeatureUsage(execution: FeatureUsageExecution, counts: Partial<Record<FeatureUsageKey, number>>): void;
   recordUiHealth(sample: UiHealthSample): void;
   recordDesktopCpu(percent: number, elapsedMs: number, env?: UiHealthEnv): void;
+  /** What an agent status check, made for the user, found on this computer. */
+  recordAgentStates(states: readonly Pick<SystemProviderState, "providerId" | "status">[]): void;
   /** Sends the hour's usage and performance summaries now. */
   flushHourly(): void;
   flush(): Promise<void>;
+  /** Quit: keeps what isn't sent yet for the next start, so quitting never waits on a slow network. */
+  saveUnsent(): void;
   isEnabled(): boolean;
   pendingCount(): number;
   setEnabled(enabled: boolean): void;
@@ -425,14 +440,31 @@ interface CreateTelemetryServiceArgs {
   logger: ServerLogger;
 }
 
+interface QueuedEvent { id: string; name: string; at: string; properties: object }
+
+/** What the last quit kept (saveUnsent). Reading deletes it, so with telemetry off it is only deleted. */
+function takeUnsent(dataDir: string): QueuedEvent[] {
+  const path = join(dataDir, UNSENT_FILE_NAME);
+  try {
+    const saved: unknown = JSON.parse(readFileSync(path, "utf8"));
+    return Array.isArray(saved) ? saved as QueuedEvent[] : [];
+  } catch {
+    return []; // No file, or a write that was cut off.
+  } finally {
+    rmSync(path, { force: true });
+  }
+}
+
 const noopTelemetryService: TelemetryService = {
   capture: () => {},
   capturePlugin: () => {},
   recordFeatureUsage: () => {},
   recordUiHealth: () => {},
   recordDesktopCpu: () => {},
+  recordAgentStates: () => {},
   flushHourly: () => {},
   flush: () => Promise.resolve(),
+  saveUnsent: () => {},
   isEnabled: () => false,
   pendingCount: () => 0,
   setEnabled: () => {},
@@ -460,6 +492,7 @@ export function runWithTelemetryAppSurface<T>(
 export async function createTelemetryService(
   args: CreateTelemetryServiceArgs,
 ): Promise<TelemetryService> {
+  const unsent = takeUnsent(args.dataDir);
   if (!args.enabled || args.appVersion === DEFAULTS.appVersion) {
     return noopTelemetryService;
   }
@@ -477,7 +510,8 @@ export async function createTelemetryService(
   let planSource: () => string | null = () => null;
   let privacyFilter: TelemetryPrivacyFilter | null = null;
   let targetSource: (() => Promise<TelemetryTarget>) | null = null;
-  const queue: { id: string; name: string; at: string; properties: object }[] = [];
+  const connectedAgents = createConnectedAgents(args.dataDir, (id) => privacyFilter?.isPrivateProvider(id) === false ? id : PRIVATE_AGENT);
+  const queue = telemetryEnabled ? unsent : [];
   const featureCounts = new Map<FeatureUsageExecution, Partial<Record<FeatureUsageKey, number>>>();
   const uiHealth = new Map<RequestAppSurface, UiHealthSample>();
   const emptyCpu = () => ({ percentMs: 0, peak: 0, highMs: 0, sampledMs: 0 });
@@ -506,6 +540,8 @@ export async function createTelemetryService(
     }
   };
   const flush = (): Promise<void> => {
+    const agents = connectedAgents.take();
+    if (agents) send("agents_snapshot", agents);
     flushing ??= sendBatches()
       .catch((error: unknown) => { args.logger.debug({ err: error }, "Telemetry batch send failed"); })
       .finally(() => { flushing = null; });
@@ -559,6 +595,14 @@ export async function createTelemetryService(
   return {
     flush,
     flushHourly,
+    saveUnsent(): void {
+      if (queue.length === 0) return;
+      try {
+        writeFileSync(join(args.dataDir, UNSENT_FILE_NAME), JSON.stringify(queue), { mode: 0o600 });
+      } catch (error) {
+        args.logger.debug({ err: error }, "Unsent telemetry could not be saved");
+      }
+    },
     recordDesktopCpu(percent, elapsedMs, env): void {
       if (!telemetryEnabled) return;
       cpu.percentMs += percent * elapsedMs;
@@ -566,6 +610,9 @@ export async function createTelemetryService(
       if (percent >= 10) cpu.highMs += elapsedMs;
       cpu.sampledMs += elapsedMs;
       desktopEnv = { ...desktopEnv, ...env };
+    },
+    recordAgentStates(states): void {
+      if (telemetryEnabled) connectedAgents.noteStates(states);
     },
     recordUiHealth(sample): void {
       if (!telemetryEnabled) return;
@@ -599,6 +646,7 @@ export async function createTelemetryService(
         uiHealth.clear();
         cpu = emptyCpu();
         desktopEnv = {};
+        connectedAgents.clear();
       }
     },
     setPlanSource(source): void {
@@ -614,6 +662,7 @@ export async function createTelemetryService(
       send(name, { ...properties, plugin_id: pluginId });
     },
     capture(event: TelemetryEvent): void {
+      if (telemetryEnabled) connectedAgents.noteEvent(event);
       if (event.name === "turn_silent" || (event.name === "turn_failed" && event.properties.error_category !== "stopped")) {
         return send(event.name, { ...event.properties, failure_origin: turnOrigin(event.properties) });
       }

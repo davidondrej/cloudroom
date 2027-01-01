@@ -105,15 +105,17 @@ export function registerBrowserCommands(program: Command, getUrl: () => string):
     }),
   );
 
-  addThreadWindowFlags(browser.command("create").description("Create a tab with a separate automation profile"))
+  addThreadWindowFlags(browser.command("create").description("Create an agent tab with the project's saved logins"))
     .option("--url <url>", "Initial HTTP(S) URL; defaults to about:blank")
     .option("--reveal", "Show the new native tab")
+    .option("--fresh", "Use a clean, temporary profile instead of the saved logins")
     .action(
-      action(async (opts: ThreadWindowOpts & { url?: string; reveal?: boolean }) => {
+      action(async (opts: ThreadWindowOpts & { url?: string; reveal?: boolean; fresh?: boolean }) => {
         const res = await api().createTab({
           ...toScope(opts),
           ...(opts.url === undefined ? {} : { url: opts.url }),
           ...(opts.reveal ? { presentation: "reveal" } : {}),
+          ...(opts.fresh ? { fresh: true } : {}),
         });
         emit(res, opts, `Created tab ${res.tab.tabId}`);
       }),

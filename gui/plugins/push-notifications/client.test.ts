@@ -57,6 +57,56 @@ describe("client system notifications", () => {
     },
   );
 
+  it("uses the service worker only when the browser rejects page notifications", async () => {
+    const showNotification = vi.fn(async () => {});
+    const pushManager = { getSubscription: vi.fn().mockResolvedValue({}) };
+    vi.stubGlobal("navigator", {
+      locks: { request: (_: string, run: () => Promise<void>) => run() },
+      serviceWorker: {
+        getRegistration: async () => ({ showNotification, pushManager }),
+      },
+    });
+    const delivery = createClientDelivery(vi.fn());
+    await delivery.deliver({ ...message, id: "test", threadId: null }, true);
+    expect(TestNotification.instances).toHaveLength(1);
+    expect(showNotification).not.toHaveBeenCalled();
+
+    vi.stubGlobal(
+      "Notification",
+      class {
+        static permission = "granted";
+        constructor() {
+          throw new TypeError("Illegal constructor");
+        }
+      },
+    );
+    await delivery.deliver(message, true);
+    await delivery.deliver(message, true);
+    expect(showNotification).toHaveBeenCalledTimes(1);
+    expect(showNotification).toHaveBeenCalledWith("Finished", {
+      body: "Ready",
+      icon: "http://localhost:3000/icon-192.png?v=room",
+      tag: "room-thread-1",
+      data: { thread: "thread-1" },
+    });
+    vi.spyOn(document, "hidden", "get").mockReturnValue(true);
+    const background = { ...message, id: "background" };
+    await delivery.deliver(background, true);
+    expect(showNotification).toHaveBeenCalledTimes(1);
+    pushManager.getSubscription.mockResolvedValueOnce(null);
+    await delivery.deliver(background, true);
+    expect(showNotification).toHaveBeenCalledTimes(2);
+
+    const test = { ...message, id: "retry", threadId: null };
+    showNotification.mockRejectedValueOnce(new Error("Worker stopped"));
+    await expect(delivery.deliver(test, true)).rejects.toThrow(
+      "Worker stopped",
+    );
+    await delivery.deliver(test, true);
+    expect(showNotification).toHaveBeenCalledTimes(4);
+    delivery.dispose();
+  });
+
   it("deduplicates windows, navigates on click, and cleans up on disposal", async () => {
     const navigate = vi.fn();
     const first = createClientDelivery(navigate);

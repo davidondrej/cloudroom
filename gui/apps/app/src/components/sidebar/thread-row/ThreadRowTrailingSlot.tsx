@@ -55,7 +55,8 @@ export interface ThreadRowTrailingSlotProps {
 
 const ARCHIVE_BUTTON_CLASS = cn(
   SIDEBAR_CONTROL_BUTTON_CLASS,
-  "max-md:pointer-coarse:hidden",
+  // A plugin wrapping Original can load its own inline-flex after our phone rules.
+  "max-md:pointer-coarse:hidden!",
 );
 const MENU_TRIGGER_CLASS = cn(
   SIDEBAR_CONTROL_BUTTON_CLASS,

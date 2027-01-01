@@ -424,6 +424,15 @@ const ALLOWED = new Map([
     "gui/packages/plugin-sdk/src/testing/app.tsx",
     new Set(["__bbPluginRuntime", "useBbNavigate"]),
   ],
+  // Hide Cloudroom's old bridge in saved MCP configs.
+  [
+    "gui/packages/process-utils/src/local-mcp-servers.ts",
+    new Set(["bb-bridge"]),
+  ],
+  [
+    "gui/packages/process-utils/src/local-mcp-servers.ts",
+    new Set(["bb-bridge"]),
+  ],
   [
     "gui/packages/room-runtime/src/context.ts",
     new Set(["BB_HOST_DAEMON_PORT", "BB_SERVER_PORT"]),

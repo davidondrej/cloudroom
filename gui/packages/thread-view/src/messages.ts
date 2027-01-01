@@ -8,6 +8,7 @@ import {
   THREAD_PLAN_EXIT_OPERATION,
   THREAD_TELEPORT_LOCAL_OPERATION,
   agentSwitchSchema,
+  creditRefundSchema,
   diagnosticShellEnvValue,
   formatGb,
   isApprovalInteractionLifecycle,
@@ -32,7 +33,6 @@ import {
 } from "@cloudroom/domain";
 import type {
   TimelineApprovalWorkRow,
-  TimelineConversationAttachments,
   TimelineConversationRow,
   TimelineConversationTurnRequest,
   TimelineNonOperationSystemRow,
@@ -49,10 +49,8 @@ type TimelineAssistantConversationRow = Extract<
 >;
 import {
   getEventTurnId,
-  parsePromptInput,
   type AcceptedClientRequest,
   type EventMeta,
-  type ParsedPromptInput,
 } from "./events.js";
 import { getProviderModelFallbackData } from "./extractors.js";
 import {
@@ -62,6 +60,8 @@ import {
   messageId,
   OWNERSHIP_CHANGE_VERBS,
   parseAgentMessageEnvelope,
+  parsePromptInput,
+  toAttachments,
 } from "./utils.js";
 
 export const PROVIDER_AUTH_FAILED_TITLE = "Provider authorization failed";
@@ -119,6 +119,9 @@ export const CORE_LOGIN_REJECTED = "login was rejected (not Cloudroom's).";
 /** Claude/Codex plan-limit text when an older Core or saved history missed the wrapper ("You've hit your Fable limit · resets …"). */
 const PROVIDER_PLAN_LIMIT_RE =
   /\bYou['’]ve (?:hit|reached) your (?:\S+\s+){0,4}limit\b/iu;
+// Claude can report a safeguard refusal as a plain Cloud error or a Local HTTP 400.
+const CLAUDE_REFUSAL_RE =
+  /\bsafeguards?\s+(?:flagged|blocked|rejected)\s+(?:this|your|the)\s+(?:message|request|prompt)\b|\b(?:API Error:\s*(?:400\s+)?|Details:\s*)`?\[cyber\]/iu;
 const CODEX_POLICY_CODES = new Set([
   "cyberPolicy",
   "misalignmentPolicyViolation",
@@ -204,17 +207,6 @@ export function resolveTurnRequestKind(
   if (expected === null) return "message";
   if (accepted !== undefined && accepted.turnId !== expected) return "message";
   return "steer";
-}
-
-function toAttachments(parsed: ParsedPromptInput): TimelineConversationAttachments {
-  return {
-    webImages: parsed.webImages,
-    localImages: parsed.localImages,
-    localFiles: parsed.localFiles,
-    imageUrls: parsed.imageUrls,
-    localImagePaths: parsed.localImagePaths,
-    localFilePaths: parsed.localFilePaths,
-  };
 }
 
 function buildClientUserRow(
@@ -358,11 +350,29 @@ function detailBeyondTitle(detail: string | null, title: string): string | null 
   return detail === null || detail.trim() === title.trim() ? null : detail;
 }
 
+/**
+ * Claude Code got no answer at all: a try without an HTTP status, or its last words on a dead connection. A refused
+ * connection is a local proxy or model server that is off, not the internet.
+ */
+export function gotNoAnswer(
+  event: ThreadEvent,
+): event is Extract<ThreadEvent, { type: "provider/error" }> {
+  if (event.type !== "provider/error") return false;
+  const detail = event.detail ?? "";
+  return event.willRetry === true
+    ? /^Claude Code API retry .+ms: (?!HTTP )/u.test(detail)
+    : event.errorInfo?.category === "connection-failed" && /^API Error: (?!.*refused)/iu.test(detail);
+}
+
 export function buildErrorRow(
   event: ThreadEvent,
   meta: EventMeta,
 ): TimelineNonOperationSystemRow | null {
   if (event.type !== "provider/error" && event.type !== "system/error") {
+    return null;
+  }
+  // Claude signs in again between its tries. If that fails, its final error has the Sign in button.
+  if (event.type === "provider/error" && event.willRetry === true && event.errorInfo?.category === "unauthorized") {
     return null;
   }
 
@@ -453,7 +463,16 @@ export function buildErrorRow(
       // The wording fallback is only for unclassified errors: an overload saying "requests per minute limit" is no plan limit.
       ((!providerErrorInfo || providerErrorInfo.category === "unknown") &&
         PROVIDER_PLAN_LIMIT_RE.test(combinedText)));
-  const refusal = !isReconnect && providerErrorInfo?.category === "policy";
+  const category = providerErrorInfo?.category ?? "unknown";
+  const claudeRefusal =
+    !isReconnect && !planLimit && !creditsTitle &&
+    (category === "unknown" || category === "bad-request") &&
+    CLAUDE_REFUSAL_RE.test(combinedText);
+  const refusal = claudeRefusal || (!isReconnect && category === "policy");
+  if (claudeRefusal) {
+    title = ERROR_CATEGORY_TITLES.policy;
+    detail = rawDetail ?? rawMessage;
+  }
   const code = event.type === "provider/error" ? providerErrorInfo?.providerCode : event.code;
   if (!isReconnect && !planLimit && !refusal && !creditsTitle &&
       (code === "model_not_found" || code === "modelNotFound" || code === "model_rejected" || code === "invalid_model")) {
@@ -1002,9 +1021,47 @@ export function parseOperationEvent(
           },
         };
       }
+      if (neverStop?.firstFailure) {
+        const { firstFailure, fromProvider, toModel } = neverStop;
+        return {
+          kind: "operation",
+          mode: "plain",
+          row: {
+            ...makeBase("first-failure"),
+            operationKind: "generic",
+            title: `${fromProvider} couldn't answer, so ${toModel} took over`,
+            detail: firstFailure.detail,
+            status: "completed",
+            completedAt: meta.createdAt,
+            firstFailure: {
+              provider: fromProvider,
+              model: toModel,
+              kind: firstFailure.kind,
+            },
+          },
+        };
+      }
+      const creditRefund = creditRefundSchema.safeParse(
+        event.metadata?.creditRefund,
+      ).data;
+      if (creditRefund) {
+        return {
+          kind: "operation",
+          mode: "plain",
+          row: {
+            ...makeBase("credit-refund"),
+            operationKind: "generic",
+            title: `${creditRefund.reason} · ${creditRefund.credits.toLocaleString("en-US")} ${creditRefund.credits === 1 ? "credit" : "credits"} refunded`,
+            detail: null,
+            status: "completed",
+            completedAt: meta.createdAt,
+            creditRefund,
+          },
+        };
+      }
       // A failed Teleport to Local is the user's only sign the move didn't happen (#3565); its handoff seed stays hidden.
-      // A crash notice appends the raw error (paths, stderr), so it shows fixed text; declined, expired, and other
-      // notices are fixed server text and show as written. Raw details stay in the server log.
+      // Older versions' crash notice appended the raw error (paths, stderr), so it shows fixed text. The rest
+      // shows as written. Raw details stay in the server log.
       const failedTeleportLocal =
         event.operation === THREAD_TELEPORT_LOCAL_OPERATION &&
         event.status === "failed";

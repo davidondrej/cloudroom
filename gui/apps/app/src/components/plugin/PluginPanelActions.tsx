@@ -1,6 +1,10 @@
 import { useMemo, type ReactNode } from "react";
-import type { PluginPanelActionOpenOptions } from "@cloudroom/plugin-sdk";
+import type {
+  ExperimentalPluginFileMenuProps,
+  PluginPanelActionOpenOptions,
+} from "@cloudroom/plugin-sdk";
 import { EmptyStatePanel } from "@cloudroom/shared-ui/empty-state";
+import { PluginFileMenuContext } from "@/components/right-panel/shell/file-bar";
 import type { PluginPanelFixedPanelTab } from "@/components/right-panel/store/tab-model";
 import {
   parsePersistedPluginPanelParams,
@@ -17,7 +21,10 @@ import {
   fileOpenerIdFromActionId,
   parseFileOpenerParams,
 } from "./file-opener-tabs";
-import { PluginReplacementSlot } from "./PluginReplacementSlot";
+import {
+  PluginReplacementSlot,
+  RenderOriginalSlot,
+} from "./PluginReplacementSlot";
 import { PluginSlotMount } from "./PluginSlotMount";
 import {
   createPluginRemountKey,
@@ -252,6 +259,17 @@ function PluginActionTabContent({
   );
 }
 
+/** Our preview knows what this file's buttons do. Here it only fills the top bar, and the plugin shows the file. */
+function PluginFileMenu(props: ExperimentalPluginFileMenuProps) {
+  return (
+    <PluginFileMenuContext.Provider value={props}>
+      <div hidden>
+        <RenderOriginalSlot />
+      </div>
+    </PluginFileMenuContext.Provider>
+  );
+}
+
 function FileOpenerTabBody({
   openerId,
   original,
@@ -302,6 +320,7 @@ function FileOpenerTabBody({
               experimental_lineRange={lineRange}
               Original={NativePreview}
               experimental_Original={deprecatedOriginalAlias(NativePreview)}
+              experimental_FileMenu={PluginFileMenu}
             />
           </div>
         );

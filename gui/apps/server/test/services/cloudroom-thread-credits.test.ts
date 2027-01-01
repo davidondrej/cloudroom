@@ -52,6 +52,36 @@ it("labels a command by its program and what it runs, never its other arguments"
   expect(commandLabel("API_KEY=secret timeout 60 node scripts/run.js --token abc")).toBe("node run.js");
   expect(commandLabel("corepack pnpm install --frozen-lockfile")).toBe("pnpm install");
   expect(commandLabel("curl -H 'Authorization: Bearer xyz' https://example.com")).toBe("curl");
+  expect(commandLabel(`PGPASSWORD="my secret" psql -h db`)).toBe("psql");
+  expect(commandLabel("make TOKEN=abc deploy")).toBe("make");
+  expect(commandLabel(`TOKEN="unclosed secret`)).toBe("shell");
+  expect(commandLabel("source .env && PGPASSWORD=my\\ fakepass psql")).toBe("psql");
+  expect(commandLabel(`bash -c "export PGPASSWORD=\\"one;fakepass here\\" && psql"`)).toBe("psql");
+  expect(commandLabel("npm exec --//registry.npmjs.org/:_authToken=DEMO -- tsc")).toBe("npm"); // the exec shortcut is gated too
+  expect(commandLabel("npm exec --/secret/token -- tsc")).toBe("npm"); // options with slashes never leak their tail
+  expect(commandLabel("make -C./backend test")).toBe("make");
+  expect(commandLabel("git -C/home/user/secret-repo status")).toBe("git");
+  expect(commandLabel('python3 "scripts/train.py" --lr 1e-4')).toBe("python3 train.py");
+  expect(commandLabel('python3 "$SECRET_DIR/train.py"')).toBe("python3");
+  expect(commandLabel('python3 "my secret"')).toBe("python3");
+  expect(commandLabel("sudo -u postgres psql")).toBe("psql");
+  expect(commandLabel("timeout -k 5s 30s pytest")).toBe("pytest");
+});
+
+it("labels a chain by the command after its setup steps, and python -m or uv run by what they run (#5791)", () => {
+  expect(commandLabel("git fetch origin && python -m pytest -q")).toBe("pytest");
+  expect(commandLabel("git fetch -q; git checkout x && pytest")).toBe("pytest");
+  expect(commandLabel("cd x || exit 1; export K=v\nuv run --with httpx python -u -m http.server")).toBe("http.server");
+  expect(commandLabel("git fetch && bash -lc 'pnpm test'")).toBe("pnpm test");
+  expect(commandLabel("mkdir -p out && git fetch https://user:token@host/r.git")).toBe("git fetch"); // only setup: the last step
+  expect(commandLabel("git fetch 'a && b' && pytest")).toBe("pytest");
+  expect(commandLabel("export X=$(cat a; b) && pytest")).toBe("pytest");
+  expect(commandLabel("export X=$(unclosed && pytest")).toBe("export"); // unsure where the step ends: the first step
+  expect(commandLabel(`cd "$(pwd)/x" && pytest`)).toBe("pytest");
+  expect(commandLabel("set -euo pipefail; git fetch && \\\npython -m pytest>/tmp/results.log; echo done")).toBe("pytest");
+  expect(commandLabel("uv run pytest; echo done")).toBe("pytest");
+  expect(commandLabel("python -c 'import x; x.run()'")).toBe("python");
+  expect(commandLabel("uv run --env-file .env pytest")).toBe("uv run");
 });
 
 it("extracts shell commands across harness argument shapes (Antigravity CommandLine, command, cmd) and ignores non-shell tools", () => {

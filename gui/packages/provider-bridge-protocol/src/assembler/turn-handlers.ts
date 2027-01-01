@@ -57,9 +57,11 @@ export function closeOpenTurnItems(
   turnId: string,
   status: ThreadEventItemStatus,
   events: EventSink,
+  onlyType?: ThreadEventItem["type"],
 ): void {
   for (const open of state.openItemsByKey.values()) {
     if (open.threadAttached) continue;
+    if (onlyType !== undefined && open.item.type !== onlyType) continue;
     if (
       SKIP_AUTO_CLOSE_TYPES.has(open.item.type) ||
       (status === "failed" && open.item.type === "reasoning")
@@ -175,6 +177,8 @@ export function handleTurnBoundary(
       : undefined);
   if (turnId === undefined) return;
 
+  // A delegation without its tool_result would look like background work forever and block idle reaping.
+  closeOpenTurnItems(state, turnId, delta.status, events, "delegation");
   events.push(buildTurnEvent(turnId, completionFields));
   finishTurn(state);
 }

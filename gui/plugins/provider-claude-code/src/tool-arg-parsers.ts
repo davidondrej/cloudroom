@@ -157,14 +157,24 @@ export function getClaudeFileEditPath(args: ClaudeFileEditArgs): string | null {
   return args.file_path ?? args.path ?? null;
 }
 
-const MCP_TOOL_NAME_RE = /^mcp__(.+?)__(.+)$/;
+const MCP_TOOL_NAME_PREFIX = "mcp__";
+const LINE_TERMINATOR_RE = /[\n\r\u2028\u2029]/;
 
 export function parseClaudeMcpToolName(
   toolName: string,
 ): { server: string; tool: string } | null {
-  const match = MCP_TOOL_NAME_RE.exec(toolName);
-  if (!match || !match[1] || !match[2]) return null;
-  return { server: match[1], tool: match[2] };
+  if (
+    !toolName.startsWith(MCP_TOOL_NAME_PREFIX) ||
+    LINE_TERMINATOR_RE.test(toolName)
+  ) {
+    return null;
+  }
+  const separator = toolName.indexOf("__", MCP_TOOL_NAME_PREFIX.length + 1);
+  if (separator < 0 || separator + 2 >= toolName.length) return null;
+  return {
+    server: toolName.slice(MCP_TOOL_NAME_PREFIX.length, separator),
+    tool: toolName.slice(separator + 2),
+  };
 }
 
 const TODO_STATUS_BY_RAW = new Map<

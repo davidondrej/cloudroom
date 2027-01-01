@@ -11,8 +11,10 @@ import {
 import {
   THREAD_PLAN_EXIT_OPERATION,
   availableModelSchema,
+  currentModel,
   permissionModeRank,
   providerModelCatalogDependsOnWorkspace,
+  resolvedThreadExecutionOptionsSchema,
   type AvailableModel,
   type CallerExecutionInputSource,
   permissionModeValues,
@@ -91,7 +93,7 @@ export function resolveExistingThreadPermissionMode(
   deps: Pick<AppDeps, "db" | "providerRegistry"> &
     Partial<Pick<AppDeps, "historyStore">>,
   threadId: string,
-  options?: { providerId?: string },
+  options?: { providerId?: string; requested?: PermissionMode | undefined },
 ): PermissionMode {
   const thread = getThread(deps.db, threadId);
   if (!thread) {
@@ -142,6 +144,7 @@ export function resolveExistingThreadPermissionMode(
       {
         ...policy,
         lastExecutionPermissionMode,
+        requestedPermissionMode: options?.requested,
         thread: effectiveThread,
       },
     ),
@@ -256,13 +259,18 @@ function validateProviderPermissionMode(
   providerId: string,
   permissionMode: PermissionMode,
   saved?: { threadId: string; passes: (mode: PermissionMode) => boolean },
+  requestedOnCreate?: PermissionMode,
 ): void {
   const supported = registry.getSupportedPermissionModes(providerId);
   if (!supported || supported.includes(permissionMode)) {
     return;
   }
 
-  const message = `Provider ${providerId} only supports ${supported.join(", ")} permission mode.`;
+  let message = `Provider ${providerId} only supports ${supported.join(", ")} permission mode.`;
+  // Only a parent can lower a supported request to an unsupported mode. A machine limit throws its own error.
+  if (requestedOnCreate !== undefined && supported.includes(requestedOnCreate)) {
+    message += ` The parent thread limits this child to ${permissionMode}.`;
+  }
   const narrowest = permissionModeValues.find((mode) =>
     supported.includes(mode),
   );
@@ -413,6 +421,10 @@ export function findKnownProviderModel(
   );
 }
 
+const pendingSelectionSchema = resolvedThreadExecutionOptionsSchema
+  .pick({ model: true, reasoningLevel: true })
+  .partial();
+
 export async function resolveExistingThreadExecutionPlan(
   deps: ExistingThreadExecutionPlanDeps,
   args: ResolveExistingThreadExecutionPlanArgs,
@@ -488,18 +500,26 @@ export async function resolveExistingThreadExecutionPlan(
   })
     ? kept
     : args.input;
-  const model = resolveRequiredField<string>([
+  // A tell can queue before the first turn records the spawn's model and effort (#5885).
+  const fromThreadCreate = args.projectDefaults !== undefined;
+  const pending =
+    !fromThreadCreate && thread.status === "pending" && thread.startupContext !== null
+      ? pendingSelectionSchema.safeParse(JSON.parse(thread.startupContext)).data
+      : undefined;
+  const pickedModel = resolveRequiredField<string>([
     input.model?.value,
     thread.modelOverride ?? undefined,
     cloudModel,
     lastExecution?.model,
+    pending?.model,
     projectExecution?.model,
   ]);
-  if (!model) {
+  if (!pickedModel) {
     throw createMissingThreadExecutionModelError(args.threadId);
   }
+  // A Cloud session keeps the ID it started with: the website runs a retired one.
+  const model = thread.executionTarget === "cloud" ? pickedModel : currentModel(pickedModel);
 
-  const fromThreadCreate = args.projectDefaults !== undefined;
   const lastExecutionPermissionMode =
     lastExecution?.permissionMode ??
     (fromThreadCreate || input.permissionMode
@@ -543,6 +563,7 @@ export async function resolveExistingThreadExecutionPlan(
           },
         }
       : undefined,
+    fromThreadCreate ? input.permissionMode?.value : undefined,
   );
 
   const explicitReasoningLevel = input.reasoningLevel?.value;
@@ -551,6 +572,7 @@ export async function resolveExistingThreadExecutionPlan(
       explicitReasoningLevel,
       thread.reasoningLevelOverride ?? undefined,
       lastExecution?.reasoningLevel,
+      pending?.reasoningLevel,
       projectExecution?.reasoningLevel,
     ],
     DEFAULT_REASONING_LEVEL,

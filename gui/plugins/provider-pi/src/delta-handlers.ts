@@ -72,8 +72,12 @@ export interface DeltaThreadStore {
 }
 
 export function sanitizeRawEvent(rawEvent: JsonRpcMessage): ProviderRawEvent {
-  const checked = providerRawEventSchema.safeParse(rawEvent);
-  if (checked.success) return checked.data;
+  try {
+    const checked = providerRawEventSchema.safeParse(rawEvent);
+    if (checked.success) return checked.data;
+  } catch {
+    // Deep JSON can exceed the validator's call stack; use the safe fallback.
+  }
   return {
     jsonrpc: "2.0",
     ...(rawEvent.id !== undefined ? { id: rawEvent.id } : {}),

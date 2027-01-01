@@ -1,9 +1,9 @@
-import { COMPUTER, ENV_GUARD, gitlabRepository, isCloudGithubLoginError, PERSONAL_PROJECT_ID, stripGitUrlCredentials } from "@cloudroom/domain";
+import { COMPUTER, ENV_GUARD, gitlabRepository, isCloudGithubLoginError, isExperiment, PERSONAL_PROJECT_ID, START_REPO, stripGitUrlCredentials } from "@cloudroom/domain";
 import { parseGithubRemote } from "@cloudroom/domain/github-remote";
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { constants, createWriteStream, existsSync, realpathSync, type Stats } from "node:fs";
-import { lstat, mkdtemp, open, readdir, readFile, readlink, realpath, rm, stat } from "node:fs/promises";
+import { createWriteStream, existsSync, realpathSync, type Stats } from "node:fs";
+import { lstat, mkdtemp, open, readdir, readFile, readlink, realpath, rm, stat, type FileHandle } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, parse, posix, relative, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
@@ -13,16 +13,19 @@ import { createGzip } from "node:zlib";
 import { z } from "zod";
 import { getProject, getThread, listProjectSourcesByProjectIds, replaceProjectGitRemoteUrl, setProjectGitRemoteUrlIfMissing } from "@cloudroom/db";
 import { GIT_NO_FETCH_ENV, gitSafetyArgs, repoConfigSafety } from "@cloudroom/host-workspace";
-import { ensureDataTempDir, tarCommand } from "@cloudroom/process-utils";
+import { ensureDataTempDir, openFileOrLinkWithoutLinks, readHandleBytes } from "@cloudroom/process-utils";
 import type { ProjectCopyProgress } from "@cloudroom/domain";
 import type { AppDeps } from "../../types.js";
 import { resolvePrimaryHostId } from "../hosts/primary-host.js";
 import { CloudroomError, UPLOAD_PART, type CloudroomClient } from "./client.js";
+import { syncProjectToCloud } from "./project-sync.js";
 import { sandboxThread, waitWithAbort } from "./sandboxes.js";
 import { redactSecrets } from "./shares.js";
-import { binding, command, projectCopyProgress, saveProjectCopyProgress } from "./store.js";
+import { binding, command, projectCopyProgress, saveProjectCopyProgress, type SavedCopyProgress } from "./store.js";
 
 type Deps = Pick<AppDeps, "db" | "hub" | "config">;
+/** The only keys the thread's sandbox may hold (`CloudRuntime.keyList`): null for every key, undefined when unconfirmed. */
+type KeyList = () => Promise<string[] | null | undefined>;
 // `key` is the copy target: one folder on a shared VM, or one per thread sandbox.
 // New threads get a clone of the chosen branch (default branch if none) and `.env` files, or all files of a small project not on GitHub.
 // A GitHub project with no folder on the Mac (`localPath` null) is cloned only.
@@ -30,8 +33,9 @@ type Deps = Pick<AppDeps, "db" | "hub" | "config">;
 /** `noEnv`: the thread's sandbox may not have the project's `.env` files (ADR 0342), so none are sent. `resumed`: a copy
  *  that goes on after a pause or an app restart, while the agent may already be working, so a move's edits go aside (#1970).
  *  `forkCode`: a fork's or child's code replaces folder files after this copy, so its agent must wait for it (no heartbeat).
- *  `prefix`: the Mac folder's path inside its repo (`gems/pkg/`), whose files land there in the Cloud clone (#626). */
-export type ProjectCopyJob = { threadId: string; workspace: string; key: string; localPath: string | null; repository: string | null; clone: boolean; copyAll: boolean; teleport: boolean; branch?: string; noEnv?: boolean; resumed?: boolean; forkCode?: boolean; explicitRetry?: boolean; prefix?: string };
+ *  `prefix`: the Mac folder's path inside its repo (`gems/pkg/`), whose files land there in the Cloud clone (#626).
+ *  `experiment`: its code comes as files, from `codeLink`, never with a GitHub login (docs/scopes/experiments.md). */
+export type ProjectCopyJob = { threadId: string; workspace: string; key: string; localPath: string | null; repository: string | null; clone: boolean; copyAll: boolean; teleport: boolean; branch?: string; noEnv?: boolean; resumed?: boolean; forkCode?: boolean; explicitRetry?: boolean; prefix?: string; experiment?: boolean; codeLink?: () => Promise<string> };
 
 const exec = promisify(execFile);
 // A stalled piece counts as dropped, so the retry sends it again.
@@ -42,10 +46,12 @@ const MAX_FILE = 50 * 1024 * 1024;
 const MAX_TOTAL = 1024 * 1024 * 1024;
 // About 10-20 seconds on a home connection.
 const SMALL_PROJECT = 50 * 1024 * 1024;
-export const SKIPPED = new Set(["node_modules", ".git", ".venv", "venv", ".next", ".turbo", ".cache", "__pycache__", "target", "dist", "build", ".DS_Store"]);
+export const SKIPPED = new Set(["node_modules", ".git", ".venv", "venv", ".next", ".turbo", ".pnpm-store", ".cache", "__pycache__", "target", "dist", "build", ".DS_Store"]);
 // Running copies, by copy key, with their thread.
 const copying = new Map<string, string>();
 export const FAILURE_NOTE = ".cloudroom/project-copy-failed.txt";
+/** What Cloudroom itself puts in a project's `.cloudroom` folder. The rest, like its `AGENTS.md`, is the user's. */
+export const OWN_FILES = [".cloudroom/attachments", ".cloudroom/local-edits", ".cloudroom/teleport", FAILURE_NOTE];
 // Next to the folder: `room-cli files wait` let the agent go ahead, so it may be working in it. The app never removes it (#1970).
 const GAVE_UP = ".cloudroom-files-gave-up";
 // Next to the folder: touched with `copying`, then each minute while this app copies into it, so `room-cli files wait` stops
@@ -86,13 +92,17 @@ export function remoteKey(remote: unknown): string | null {
  *  or a folder added inside another repo that became its own checkout, #1850), the new one is saved, so the copy,
  *  template, loops and sync follow it. A folder without an origin keeps the saved remote; a project without one picks
  *  the folder's up here. */
-export async function projectRemote(deps: Deps, project: { id: string; gitRemoteUrl: string | null }, path: string | null | undefined): Promise<string | null> {
+export async function projectRemote(deps: Deps, project: { id: string; gitRemoteUrl: string | null }, path: string | null | undefined, requestedRepo?: string): Promise<string | null> {
   if (!path) return project.gitRemoteUrl;
   const saved = project.gitRemoteUrl;
   if (saved !== null && !ownFolders(deps, project.id).includes(path)) return saved;
   const remote = stripGitUrlCredentials((await git(path, ["remote", "get-url", "origin"], 5_000))?.trim() ?? "") || null;
+  // A rejected project update must not save an unrelated origin.
+  if (requestedRepo !== undefined && remoteKey(cloudRepository(remote)) !== remoteKey(requestedRepo)) return saved;
   if (saved === null) {
-    if (remote) setProjectGitRemoteUrlIfMissing(deps.db, deps.hub, project.id, remote);
+    if (remote && setProjectGitRemoteUrlIfMissing(deps.db, deps.hub, project.id, remote)) {
+      if (cloudRepository(remote) && ownFolders(deps, project.id).includes(path)) syncProjectToCloud(deps, project.id);
+    }
     return remote;
   }
   if (!remote || remoteKey(remote) === remoteKey(saved)) return saved;
@@ -114,7 +124,7 @@ export function ownFolders(deps: Deps, projectId: string): string[] {
 /** Saves the folder's repo before a project's sandbox is warmed, so its template and loops clone it. */
 export async function refreshProjectRemote(deps: Deps, projectId: string): Promise<void> {
   const project = getProject(deps.db, projectId);
-  const path = project?.gitRemoteUrl ? localProjectPath(deps, project.id) : undefined;
+  const path = project && project.id !== PERSONAL_PROJECT_ID ? ownFolders(deps, project.id).find(existsSync) : undefined;
   if (project && path) await projectRemote(deps, project, path);
 }
 
@@ -123,13 +133,16 @@ async function smallProject(root: string): Promise<boolean> {
   return localFiles(root, "all", SMALL_PROJECT).then(() => true, () => false);
 }
 
-/** Tells a Cloud thread where to find a large project it could not clone or upload. */
+/** Tells a Cloud thread where to find a large project it could not clone or upload. The thread is created only after
+ *  this, so a busy disk never holds it: then the saved remote decides, and the note says the folder was not checked. */
 export async function localProjectNote(deps: Deps, projectId: string): Promise<string | undefined> {
   const project = getProject(deps.db, projectId);
   const path = project ? localProjectPath(deps, project.id) : undefined;
   if (!project || !path) return undefined;
-  const remote = await projectRemote(deps, project, path);
-  if (cloudRepository(remote) || (await smallProject(path))) return undefined;
+  const whole = await inTime(projectRemote(deps, project, path).then((remote) => Boolean(cloudRepository(remote)) || smallProject(path)));
+  if (whole === true || (whole === "late" && cloudRepository(project.gitRemoteUrl))) return undefined;
+  // Same first words as below: Core and the website end the Director's role there (custom-instructions.ts).
+  if (whole === "late") return `This project has no supported Git remote saved, and its folder was too slow to check, so some of its files may not be copied here. ${localFilesNote(path)}`;
   const rest = `The rest is on the user's ${COMPUTER} at \`${bashPath(path)}\`. Pull only what the task needs with \`room-cli mac pull\`.`;
   // A new thread's `.env`-only copy writes no status (#337, #3505), so `files wait` can't wait for it. It only adds missing files.
   return `This project has no supported Git remote and is too large to copy whole, so its project copy brings at most its \`.env\` files and small skill folders. They can arrive after \`room-cli files wait\` says no project copy is running, even in new folders. They never replace a file already here. ${rest}`;
@@ -160,6 +173,19 @@ export async function cloudFolder(client: CloudroomClient, workspace: string, si
   return { path: existing.path, holds: code === 4 ? "git" : code === 1 ? "files" : "nothing" };
 }
 
+/** Whether a cloud folder's status still reads `copying`. */
+async function stillCopying(client: CloudroomClient, path: string, signal?: AbortSignal): Promise<boolean> {
+  const { code } = await client.runOnVm({ command: `[ "$(cat -- ${quote(`${path}.cloudroom-files`)} 2>/dev/null)" = copying ]`, stdin: "" }, signal);
+  if (code !== 0 && code !== 1) throw new CloudroomError(`Could not check the cloud project copy (exit code ${code}).`);
+  return code === 0;
+}
+
+/** Whether a new thread's folder is a Git checkout (a project template) that still waits for its branch. */
+export async function checkoutWaits(client: CloudroomClient, workspace: string): Promise<boolean> {
+  const folder = await cloudFolder(client, workspace);
+  return folder?.holds === "git" && stillCopying(client, folder.path);
+}
+
 /** A plan that fails reads as nothing to copy, except a move's: Teleport then retries or shows the error instead of
  *  arriving without its code (#2120). A copy already filling the same folder brings the code. */
 export function planProjectCopy(...args: Parameters<typeof planProjectCopyOrThrow>): Promise<ProjectCopyJob | null> {
@@ -171,16 +197,19 @@ export function planProjectCopy(...args: Parameters<typeof planProjectCopyOrThro
 
 /** A new thread's copy (#337): a request its just-claimed sandbox drops is tried once more a second later, and an error
  *  that remains throws, so the thread is told instead of starting with an empty folder. Its sandbox gets 10 seconds in
- *  all, so the first message never waits long (ADR 0160); the caller plans again later (#1040). Each try gets its own
- *  deadline, so the second never starts already timed out. A folder another copy fills needs nothing more. */
-export function planNewProjectCopy(deps: Deps, client: CloudroomClient, threadId: string, workspace: string, options: { key: string; branch?: string }): Promise<ProjectCopyJob | null> {
-  const end = Date.now() + 10_000;
-  const plan = (ms: number) => planProjectCopyOrThrow(deps, client, threadId, workspace, { ...options, signal: AbortSignal.timeout(ms) });
-  return plan(6_000)
+ *  all from its first request, so slow Git here never uses them up; the caller plans again later (#1040). Each try gets
+ *  its own deadline, so the second never starts already timed out. A folder another copy fills needs nothing more. A key list
+ *  not confirmed in those 10 seconds counts as unconfirmed. */
+export function planNewProjectCopy(deps: Deps, client: CloudroomClient, threadId: string, workspace: string, options: { key: string; branch?: string; keyList: KeyList }): Promise<ProjectCopyJob | null> {
+  let end = 0;
+  const left = () => (end ||= Date.now() + 10_000) - Date.now(), rest = () => Math.max(left(), 3_000);
+  const keyList: KeyList = () => Promise.race([options.keyList(), new Promise<undefined>(done => setTimeout(done, rest(), undefined).unref())]);
+  const plan = (ms: () => number) => planProjectCopyOrThrow(deps, client, threadId, workspace, { ...options, keyList, timeout: ms });
+  return plan(() => Math.min(left(), 6_000))
     .catch(async (error: unknown) => {
       await new Promise(resolve => setTimeout(resolve, 1_000));
-      if (end - Date.now() < 3_000) throw error;
-      return plan(end - Date.now());
+      if (left() < 3_000) throw error;
+      return plan(rest);
     })
     .catch((error: unknown) => {
       if (copying.has(options.key)) return null;
@@ -188,35 +217,46 @@ export function planNewProjectCopy(deps: Deps, client: CloudroomClient, threadId
     });
 }
 
+/** Work on this computer that a new thread waits for, or `late` when it needs over 2 seconds: a busy disk held Windows
+ *  users' first messages for over a minute (2026-12-26). The work goes on. */
+export async function inTime<T>(work: Promise<T>): Promise<T | "late"> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<"late">((resolve) => { timer = setTimeout(resolve, 2_000, "late"); });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
 /** Like planProjectCopy, but a sandbox that can't be reached, or a folder another copy is filling, throws instead of
  *  reading as nothing left to copy. `resumed`: a move's copy an app restart cut off, which goes on in a folder that already
  *  has files too, but only while its status still reads `copying`: older apps wrote none for a move. Its clone isn't
  *  repeated once it landed (#1970). The key defaults to the thread's own sandbox, so moves into separate sandboxes of
- *  one project never skip each other (#2120). */
-export async function planProjectCopyOrThrow(deps: Deps, client: CloudroomClient, threadId: string, workspace: string, { localPath, key = copyKey(sandboxThread(binding(deps.db, threadId)?.coreUrl ?? ""), workspace), teleport = false, resumed = false, branch, signal }: { localPath?: string; key?: string; teleport?: boolean; resumed?: boolean; branch?: string; signal?: AbortSignal } = {}): Promise<ProjectCopyJob | null> {
-  const project = getProject(deps.db, getThread(deps.db, threadId)?.projectId ?? "");
+ *  one project never skip each other (#2120). `timeout` is the sandbox's, read once this computer's Git is done. */
+export async function planProjectCopyOrThrow(deps: Deps, client: CloudroomClient, threadId: string, workspace: string, { projectId, localPath, key = copyKey(sandboxThread(binding(deps.db, threadId)?.coreUrl ?? ""), workspace), teleport = false, resumed = false, branch, keyList, timeout }: { projectId?: string; localPath?: string; key?: string; teleport?: boolean; resumed?: boolean; branch?: string; keyList?: KeyList; timeout?: () => number } = {}): Promise<ProjectCopyJob | null> {
+  // During a move, sync can already list the new session with the old project (#6110).
+  const thread = getThread(deps.db, threadId);
+  const project = thread && getProject(deps.db, projectId ?? thread.projectId);
   if (!project) return null;
   if (copying.has(key)) throw new Error(BUSY);
   const own = localProjectPath(deps, project.id), path = localPath ?? own ?? null;
   // The repo comes from the project's folder, not a worktree Teleport passes (#2548).
   const repository = cloudRepository(await projectRemote(deps, project, own ?? path));
   if (!path && !repository) return null;
+  const signal = timeout && AbortSignal.timeout(timeout());
   const existing = await cloudFolder(client, workspace, signal);
   const empty = !existing || existing.holds === "nothing";
   if (!empty && teleport && !resumed) return null;
-  if (resumed) {
-    const status = existing ? (await client.runOnVm({ command: `[ "$(cat -- ${quote(`${existing.path}.cloudroom-files`)} 2>/dev/null)" = copying ]`, stdin: "" }, signal)).code : 1;
-    if (status !== 0 && status !== 1) throw new CloudroomError(`Could not check the cloud project copy (exit code ${status}).`);
-    if (status === 1) return null;
-  }
+  if (resumed && !(existing && await stillCopying(client, existing.path, signal))) return null;
   const clone = (empty || resumed) && Boolean(repository);
   // A home folder is never uploaded whole, since it holds other projects and logins (#1120).
   const copyAll = empty && !repository && !teleport && path !== null && !envRefusal(path, repository) && await smallProject(path);
   // A Cloud loop's run that didn't pick `.env` files passes none to its children and forks (keyFields in session-controls.ts).
-  const noEnv = z.object({ no_env: z.boolean().optional() }).safeParse(JSON.parse(command(deps.db, `first_${threadId}`)?.input ?? "{}")).data?.no_env === true;
+  // A thread the website or another computer started has no such choice saved here, so `keyList` decides: unconfirmed, none go.
+  // Without a folder here there are none to send, so it isn't asked.
+  const first = command(deps.db, `first_${threadId}`), keys = first || teleport || path === null ? null : await keyList?.().catch(() => undefined);
+  const start = first && z.object({ no_env: z.boolean().optional(), secrets: z.string().optional() }).safeParse(JSON.parse(first.input)).data;
+  const noEnv = first ? start?.no_env === true : keys !== null && !keys?.includes(".env"), experiment = isExperiment(start?.secrets);
   // Only a clone holds the whole repo, so only a clone's folder takes the Mac folder's place in it (#626).
   const prefix = (clone || existing?.holds === "git") && project.id !== PERSONAL_PROJECT_ID ? (await clonePlace(path, repository))?.prefix : "";
-  const job = { threadId, workspace, key, localPath: path, repository, clone, copyAll, teleport, ...(branch ? { branch } : {}), ...(noEnv ? { noEnv } : {}), ...(resumed ? { resumed } : {}), ...(prefix ? { prefix } : {}) };
+  const job = { threadId, workspace, key, localPath: path, repository, clone, copyAll, teleport, ...(branch ? { branch } : {}), ...(noEnv ? { noEnv } : {}), ...(resumed ? { resumed } : {}), ...(prefix ? { prefix } : {}), ...(experiment ? { experiment } : {}) };
   // A Mac folder that can't be read has no `.env` files to send, so it reads as nothing left, never as a reason to wait.
   return clone || copyAll || teleport || (path !== null && ((!noEnv && (await localFiles(path, "env").catch(() => [])).length) || (!repository && (await skillFiles(path)).length))) ? job : null;
 }
@@ -228,7 +268,7 @@ export const keyCopying = (key: string) => copying.has(key);
 export const copyRunning = (threadId: string) => [...copying.values()].includes(threadId);
 
 /** Saves a thread's project copy progress and refreshes its views. A thread deleted mid-copy has no row left to save to. */
-export function reportProjectCopy(deps: Deps, threadId: string, progress: ProjectCopyProgress): void {
+export function reportProjectCopy(deps: Deps, threadId: string, progress: SavedCopyProgress): void {
   const thread = getThread(deps.db, threadId);
   if (!thread) return;
   saveProjectCopyProgress(deps.db, threadId, progress);
@@ -277,7 +317,7 @@ export function copyProject(deps: Deps, client: CloudroomClient, job: ProjectCop
       // A failed private GitHub clone that didn't upload whole files still surfaces as an error so the timeline can offer one-click login recovery.
       // Any user-initiated retry also reports its real error instead of flipping quietly to `complete`.
       const githubLoginFailed = !job.teleport && !gitlabRepository(job.repository) && !message.includes("copied without Git history") && isCloudGithubLoginError(message);
-      const quiet = job.localPath !== null && !job.teleport && !job.explicitRetry && !githubLoginFailed;
+      const quiet = job.localPath !== null && !job.teleport && !job.explicitRetry && !githubLoginFailed && !job.experiment;
       if (!quiet) report({ phase: "error", completed: 0, total: 0, error: message });
       await writeFailureNote(client, job, message).catch(() => {});
       await (quiet ? land(undefined, message) : land(message));
@@ -290,7 +330,7 @@ export function copyProject(deps: Deps, client: CloudroomClient, job: ProjectCop
 
 /** Touches the copy's heartbeat now and each minute until stopped. A touch that fails waits for the next. A Core that
  *  can't take it (404 from an older one, 409 when the touch fails) is asked no more, so it logs no error each minute. */
-function heartbeat(client: CloudroomClient, workspace: string): NodeJS.Timeout {
+export function heartbeat(client: CloudroomClient, workspace: string): NodeJS.Timeout {
   const touch = async () => client.alive(workspace, AbortSignal.timeout(BEAT));
   const timer = setInterval(() => void touch().catch(stop), BEAT).unref();
   const stop = (error: unknown) => { if (error instanceof CloudroomError && (error.status === 404 || error.status === 409)) clearInterval(timer); };
@@ -307,9 +347,10 @@ async function run(deps: Deps, client: CloudroomClient, job: ProjectCopyJob, rep
   let cloneError: string | null = null;
   if (job.clone && job.repository) {
     const branch = job.teleport && job.localPath ? (await git(job.localPath, ["rev-parse", "--abbrev-ref", "HEAD"]))?.trim() : job.branch;
-    cloneError = await clone(client, target, job.repository, branch, !job.teleport);
+    const get = async () => clone(client, target, job.repository!, branch, !job.teleport, job.experiment ? await job.codeLink!() : undefined);
+    cloneError = await get();
     // A short pause first, since an immediate retry often hits the same GitHub timeout (#555).
-    if (cloneError) cloneError = await new Promise((resolve) => setTimeout(resolve, 10_000)).then(() => clone(client, target, job.repository!, branch, !job.teleport));
+    if (cloneError) cloneError = await new Promise((resolve) => setTimeout(resolve, 10_000)).then(get);
   }
   const cloned = job.clone && !cloneError;
   // Git for Windows checks text files out with CRLF, so the cloud checkout must ignore line-ending-only changes.
@@ -320,13 +361,14 @@ async function run(deps: Deps, client: CloudroomClient, job: ProjectCopyJob, rep
   const scope = job.teleport ? (job.localPath && homeFolder(job.localPath) ? "env" : cloned ? "changed" : "all") : job.copyAll || (cloneError && job.localPath && !envRefusal(job.localPath, job.repository) && await smallProject(job.localPath)) ? "all" : "env";
   // A failed clone uploads the Mac folder as the whole project, so only a clone puts it at its path in the repo (#626).
   const prefix = cloneError ? "" : job.prefix ?? "";
-  let partial: string | undefined, late: string | undefined, sent = false;
+  let partial: string | undefined, late: string | undefined, sent = false, left: PackSkip[] = [];
   if (job.localPath) {
     const folder = await mkdtemp(join(ensureDataTempDir(deps.config.dataDir), "cloudroom-copy-"));
     const archive = join(folder, "project.tgz");
     try {
       const packed = await packProject(job.localPath, scope, archive, job.noEnv, job.repository);
       partial = packed.partial;
+      left = packed.left;
       // Uncommitted edits replace checkout files only in a move's first, uninterrupted copy (#1970).
       const edits = scope === "changed" && packed.files.length ? {
         aside: `.cloudroom/local-edits/${new Date().toISOString().slice(0, 19).replaceAll(":", "-")}`,
@@ -343,15 +385,26 @@ async function run(deps: Deps, client: CloudroomClient, job: ProjectCopyJob, rep
       await rm(folder, { recursive: true, force: true });
     }
   }
+  // An uploaded folder has no Git, and an experiment's changes are read as the difference with its first commit.
+  if (job.experiment) await vm(client, `cd -- ${quote(target)} && { [ -e .git ] || { ${START_REPO}; }; }`);
   // Hook scripts Git ignores never arrive, and a missing one can block Claude Code's every Bash call, so say which (#3273).
   const hooks = job.localPath ? await ignoredHookScripts(job.localPath) : [];
-  const listed = hooks.map((path) => `\`${path}\``).join(", ");
-  const warning = hooks.length ? `These hook scripts are Git-ignored and weren't copied: ${listed.length > 200 ? `${listed.slice(0, 199)}…` : listed}. Commit them or remove the hook, or Claude Code's Bash may be blocked in Cloud.` : "";
+  const names = (items: string[], room: number) => {
+    const listed = items.join(", ");
+    return listed.length > room ? `${listed.slice(0, room - 1)}…` : listed;
+  };
+  // A hard link's or a linked folder's contents could be a file the agent's sandbox hides, so they stay on the Mac (docs/scopes/security.md).
+  const why: Record<string, string> = { many_names: "a hard link", link_in_path: "in a linked folder", too_big: "too big", changed: "changed while it was read" };
+  const warning = [
+    left.length ? `These files weren't copied: ${names(left.map(({ path, reason }) => `\`${path}\` (${why[reason] ?? "not a file"})`), 150)}.` : "",
+    hooks.length ? `These hook scripts are Git-ignored and weren't copied: ${names(hooks.map((path) => `\`${path}\``), left.length ? 100 : 200)}. Commit them or remove the hook, or Claude Code's Bash may be blocked in Cloud.` : "",
+  ].filter(Boolean).join(" ");
   // An error keeps only 500 characters (copyProject), so it is cut first and the warning always fits.
-  const note = (message?: string) => warning ? [message?.slice(0, 499 - warning.length), warning].filter(Boolean).join(" ") : message;
+  const note = (message?: string) => warning ? [message?.slice(0, Math.max(0, 499 - warning.length)), warning].filter(Boolean).join(" ") : message;
   // A quiet failure whose fallback upload sent files still shows the warning in the app.
   const failed = (message: string) => Object.assign(new Error(note(message)), warning && sent ? { warning } : {});
   if (cloneError) throw failed(`The ${gitlabRepository(job.repository) ? "GitLab" : "GitHub"} clone failed${scope === "all" && !partial ? ", so your files were copied without Git history" : ""}. ${cloneError}`);
+  if (job.copyAll && job.branch) throw failed(`Could not check out base branch ${job.branch}. The project was copied without Git. Add a GitHub or GitLab remote and push the branch first.`);
   if (late) throw failed(late);
   return { partial: note(partial), ...(warning ? { warning } : {}) };
 }
@@ -360,7 +413,7 @@ async function run(deps: Deps, client: CloudroomClient, job: ProjectCopyJob, rep
 async function writeFailureNote(client: CloudroomClient, job: ProjectCopyJob, message: string): Promise<void> {
   const target = (await client.workspace(job.workspace))?.path;
   if (!target) return;
-  const next = job.localPath
+  const next = job.localPath && !job.experiment
     ? localFilesNote(job.localPath)
     : "Tell the user, since the files are not available anywhere else.";
   const note = `Cloudroom could not copy this project into the cloud, so do not wait for more files.\n\n${message}\n\n${next}\n`;
@@ -388,14 +441,16 @@ async function vm(client: CloudroomClient, command: string, bytes?: Buffer<Array
   if (result.code !== 0) throw new Error(Buffer.from(result.stderr, "hex").toString().trim() || `Cloud command failed (${result.code})`);
 }
 
-/** Retries dropped connections and busy clouds for about 90 seconds, so a network blip doesn't end the copy. */
-export async function retry<T>(attempt: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+const dropped = (error: unknown) => error instanceof CloudroomError && error.retryable;
+/** Retries dropped connections and busy clouds for about 90 seconds, so a network blip doesn't end the copy.
+ *  `again` says which failures to retry instead. */
+export async function retry<T>(attempt: () => Promise<T>, signal?: AbortSignal, again = dropped): Promise<T> {
   for (let tries = 1; ; tries++) {
     try {
       signal?.throwIfAborted();
       return await attempt();
     } catch (error) {
-      if (tries === 7 || !(error instanceof CloudroomError && error.retryable)) throw error;
+      if (tries === 7 || !again(error)) throw error;
       const ms = Math.min(2_000 * 2 ** (tries - 1), 30_000);
       if (signal) await waitWithAbort(ms, signal);
       else await new Promise((resolve) => setTimeout(resolve, ms));
@@ -435,9 +490,12 @@ export async function projectRepository(deps: Deps, projectId: string, path: str
 }
 
 /** Returns null once the clone is in place, or why it failed. gc.auto=0: auto-packing during `git log -S` in a blobless
- * clone fills the sandbox disk with deleted packs the search still holds open. */
-async function clone(client: CloudroomClient, target: string, repository: string, branch?: string, requireBranch = false): Promise<string | null> {
+ * clone fills the sandbox disk with deleted packs the search still holds open. `link`: an experiment's, whose code is
+ * downloaded as files instead. */
+async function clone(client: CloudroomClient, target: string, repository: string, branch?: string, requireBranch = false, link?: string): Promise<string | null> {
   const gitlab = Boolean(gitlabRepository(repository));
+  // Check out a remote branch explicitly. A bare name can resolve to a tag or detach HEAD.
+  const base = requireBranch && !link && branch && branch !== "HEAD" ? branch.replace(/^origin\//, "") : undefined;
   const temporary = quote(`${target}.cloudroom-clone`);
   // Holds the clone's shell PID while it runs, so an answer the connection lost can be checked against what really happened.
   // A clone a dropped request left running (#1970) ends before this one replaces its folder.
@@ -454,17 +512,20 @@ async function clone(client: CloudroomClient, target: string, repository: string
       `rm -rf -- ${temporary}`,
       // Git's words in English, so the reason finds them in any language (#3784). LANGUAGE beats LC_ALL and LC_MESSAGES
       // for messages only, and leaves every other locale setting as the user has it.
-      `LANGUAGE=en git clone --quiet --filter=blob:none -c gc.auto=0 -- ${quote(repository)} ${temporary} || { rm -rf -- ${temporary}; printf '\\035'; ${gitlab ? ':' : 'timeout 10 gh api user --jq .login 2>/dev/null'}; exit 1; }`,
-      branch && branch !== "HEAD" ? (gitlab && requireBranch
-        ? `git -C ${temporary} checkout --quiet -B ${quote(branch)} ${quote("refs/remotes/origin/" + branch)} -- || { rm -rf -- ${temporary}; exit 1; }`
-        : `git -C ${temporary} checkout --quiet ${quote(branch)} 2>/dev/null || true`) : "",
+      link ? `set -o pipefail; mkdir -p -- ${temporary} && curl -fsSL --retry 3 "$(cat)" | tar -xzf - -C ${temporary} --strip-components=1 && (cd -- ${temporary} && ${START_REPO}) || { rm -rf -- ${temporary}; exit 1; }`
+        : `LANGUAGE=en git clone --quiet --filter=blob:none -c gc.auto=0 -- ${quote(repository)} ${temporary} || { rm -rf -- ${temporary}; printf '\\035'; ${gitlab ? ':' : 'timeout 10 gh api user --jq .login 2>/dev/null'}; exit 1; }`,
+      base ? `ref=${quote("refs/remotes/origin/" + base)}` : "",
+      base && base !== branch ? `git -C ${temporary} show-ref --verify --quiet "$ref" || ref=${quote("refs/remotes/origin/" + branch)}` : "",
+      base ? `git -C ${temporary} checkout --quiet -B ${quote(base)} "$ref" -- || { rm -rf -- ${temporary}; exit 4; }`
+        : branch && branch !== "HEAD" && !link && !requireBranch ? `git -C ${temporary} checkout --quiet ${quote(branch)} 2>/dev/null || true` : "",
       // Merged, never skipping a folder or replacing a file: Teleport may have put a file the chat mentioned (`src/new.ts`) in
       // the folder already, and it wins over the clone's copy. Hard links are fast; a plain copy covers another disk.
       `mkdir -p -- ${quote(target)} && { cp -a -l -n -- ${temporary}/. ${quote(target)}/ 2>/dev/null || cp -a -n -- ${temporary}/. ${quote(target)}/; } || true`,
       `rm -rf -- ${temporary}`,
       `test -e ${quote(`${target}/.git`)} || { echo 'The clone did not reach the project folder.' >&2; exit 1; }`,
     ].join("\n"),
-    stdin: "",
+    // Never in the command, which Core's diagnostics keep.
+    stdin: Buffer.from(link ?? "").toString("hex"),
     keep: true,
   }, AbortSignal.timeout(CLONE_TIMEOUT)).catch((error: unknown) => {
     if (error instanceof CloudroomError && error.retryable) return error;
@@ -484,6 +545,7 @@ async function clone(client: CloudroomClient, target: string, repository: string
     }
   }
   if (result.code === 0) return null;
+  if (result.code === 4) throw new Error(`Could not check out base branch ${branch}. Check the branch name and push it first.`);
   const error = gitSaid(Buffer.from(result.stderr, "hex").toString()) || `git clone exited with code ${result.code}`;
   if (gitlab && !Buffer.from(result.stdout, "hex").includes(0x1d)) return `Git said: ${error}`;
   if (gitlab) return `Check access to this project in Settings → Cloud environment → GitLab. Git said: ${error}`;
@@ -571,11 +633,11 @@ export function localFiles(root: string, scope: "all" | "changed" | "env", limit
 }
 
 async function listFiles(root: string, scope: "all" | "changed" | "env", limit: number): Promise<string[]> {
-  const listed = await git(root, ["ls-files", "-z", scope === "all" ? "--cached" : "--modified", "--others", "--exclude-standard"]);
+  const listed = await git(root, ["ls-files", "-z", scope === "all" ? "--cached" : "--modified", "--others", "--exclude-standard", "--exclude=.pnpm-store/"]);
   // `--modified` skips staged edits and staged new files, so add what the index changed since the last commit, in this folder
   // and relative to it like `ls-files` (#626).
   const staged = listed === null || scope === "all" ? "" : await git(root, ["diff", "-z", "--name-only", "--cached", "--relative", "--ignore-submodules=dirty"]) ?? "";
-  const ignored = listed === null ? "" : await git(root, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]) ?? "";
+  const ignored = listed === null ? "" : await git(root, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--", ":(exclude,glob)**/.pnpm-store/**"]) ?? "";
   // A repo root keeps ignored `.env` files at any depth, since monorepo apps need theirs. Any other folder (a workspace, or a
   // folder inside a checkout) keeps them only at its root and nested repo roots, so it doesn't send every secret under it (#140).
   const place = listed === null ? null : (await git(root, ["rev-parse", "--show-prefix"]))?.trim() ?? null;
@@ -703,12 +765,10 @@ async function* walk(root: string, folder: string, checkouts = false): AsyncGene
 const SKILL_FOLDERS = [".claude/skills", ".agents/skills"];
 const SKILLS_LIMIT = 10 * 1024 * 1024;
 
-type SkillFile = { path: string; dev: number; ino: number; size: number };
-
 /** The files in the project's skill folders that Git doesn't ignore, but none over 10 MB in all, in a home folder (its
  *  skills are the user's own), or on any error, so a copy never waits or fails on them. Links are never followed, so
  *  each file is in the project itself, and a Git checkout Git can't list sends none, since a walk would send ignored files. */
-export async function skillFiles(root: string): Promise<SkillFile[]> {
+export async function skillFiles(root: string): Promise<string[]> {
   try {
     if (homeFolder(root)) return [];
     const top = await realpath(root);
@@ -721,14 +781,14 @@ export async function skillFiles(root: string): Promise<SkillFile[]> {
     const listed = folders.length && checkout(top) ? await git(top, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...folders]) : null;
     if (listed === null && checkout(top)) return [];
     const found = listed?.split("\0").filter(Boolean) ?? (async function* () { for (const folder of folders) yield* walk(top, folder, true); })();
-    const files: SkillFile[] = [];
+    const files: string[] = [];
     let total = 0;
     for await (const path of found) {
       if (isEnv(path)) continue;
       const info = await lstat(join(top, path)).catch(() => null);
       if (!info?.isFile() || !(await own(path))) continue;
       if ((total += info.size) > SKILLS_LIMIT) return [];
-      files.push({ path, dev: info.dev, ino: info.ino, size: info.size });
+      files.push(path);
     }
     return files;
   } catch {
@@ -736,91 +796,114 @@ export async function skillFiles(root: string): Promise<SkillFile[]> {
   }
 }
 
-/** Lists and packs the files on the Mac. A full copy that fails here for any reason (too large, cloud-only Dropbox or
- *  iCloud files, unreadable files) packs only the `.env` files instead and says why. Clones and uncommitted edits never fall back. */
-async function packProject(root: string, scope: "all" | "changed" | "env", archive: string, noEnv = false, repository: string | null = null): Promise<{ files: string[]; partial?: string }> {
+/** Lists and packs the files on the Mac, from the folder's real path, resolved once before anything is listed (`pack`).
+ *  A full copy that fails here for any reason (too large, cloud-only Dropbox or iCloud files, unreadable files) packs
+ *  only the `.env` files instead and says why. Clones and uncommitted edits never fall back. `files` are the ones
+ *  packed, `left` the ones left out for any reason but being gone. */
+async function packProject(root: string, scope: "all" | "changed" | "env", archive: string, noEnv = false, repository: string | null = null): Promise<{ files: string[]; left: PackSkip[]; partial?: string }> {
   // `.env` files other projects own stay here, and the agent is told why (#1120).
   const refused = noEnv ? undefined : envRefusal(root, repository);
+  const top = await realpath(root);
+  const packed = async (files: string[]) => {
+    const { packed, skipped } = files.length ? await pack(top, files, archive) : { packed: [], skipped: [] };
+    return { files: packed, left: skipped.filter(({ reason }) => reason !== "missing") };
+  };
   try {
-    const listed = await localFiles(root, scope);
+    const listed = await localFiles(top, scope);
     const files = listed.filter(path => !(noEnv || refused) || !isEnv(path));
-    if (files.length) await pack(root, files, archive);
-    return { files, ...(refused && files.length < listed.length ? { partial: refused } : {}) };
+    return { ...(await packed(files)), ...(refused && files.length < listed.length ? { partial: refused } : {}) };
   } catch (error) {
     if (scope !== "all" || noEnv || refused) throw error;
-    const files = await localFiles(root, "env").catch(() => { throw error; });
-    if (files.length) await pack(root, files, archive).catch(() => { throw error; });
+    const files = await localFiles(top, "env").catch(() => { throw error; });
     const reason = error instanceof Error ? error.message : String(error);
-    return { files, partial: `Only the \`.env\` files were copied, because the ${COMPUTER} could not pack the rest: ${reason}`.slice(0, 500) };
+    return { ...(await packed(files).catch(() => { throw error; })), partial: `Only the \`.env\` files were copied, because the ${COMPUTER} could not pack the rest: ${reason}`.slice(0, 500) };
   }
 }
 
-export async function pack(root: string, files: string[], archive: string, platform: NodeJS.Platform = process.platform): Promise<void> {
-  if (platform === "win32") return packInNode(root, files, archive);
-  await new Promise<void>((resolve, reject) => {
-    let stderr = "";
-    const tar = spawn(tarCommand(), ["--no-xattrs", "-czf", archive, "--null", "-T", "-"], { cwd: root, env: { ...process.env, COPYFILE_DISABLE: "1" }, stdio: ["pipe", "ignore", "pipe"], timeout: PACK_TIMEOUT, windowsHide: true });
-    tar.stderr.on("data", (chunk: Buffer) => { stderr = (stderr + chunk.toString()).slice(-300); });
-    tar.on("error", reject).on("close", (code) => code === 0 ? resolve() : reject(new Error(`Could not pack the project files${tar.killed ? ` within ${PACK_TIMEOUT / 60_000} minutes` : ""}. ${stderr.trim()}`.trim())));
-    tar.stdin.end(files.map((path) => `${path}\0`).join(""));
-  });
-}
+/** Why `pack` left a listed path out: a reason from files-without-links.ts, `too_big` for a file over 50 MB or past
+ *  the limit, or `changed` for one that kept changing while it was read (`steadyRead`). */
+export type PackSkip = { path: string; reason: string };
 
-/** Windows' tar.exe reads the file list in the ANSI code page, so it can't find a UTF-8 name like `Financiën.md` and the
- *  full copy fails (#2224). There, Node writes the archive, with each name in a PAX header. */
-async function packInNode(root: string, files: string[], archive: string, read: (path: string) => Promise<Packed | null> = (path) => byName(root, path)): Promise<void> {
+/** Packs `files`, relative to `root`, into a gzipped tar. `root` is the real path its caller resolved once, before it
+ *  listed them, or the pack fails. Code outside every sandbox reads these folders, which agents can write, so each file
+ *  is opened once with no link anywhere in its path and read only from that handle, and only a regular file with one
+ *  name goes: a folder swapped for a link, or a hard link, sends nothing from outside the folder
+ *  (docs/scopes/security.md). A link at the end of a path goes as the link. Anything else is left out and named in
+ *  `skipped`, and so is a file that kept changing while it was read, a file over 50 MB, or one that would take the
+ *  handles' sizes past `limit`, so a file that grew since it was listed can't pass it. Node writes the archive, with
+ *  each name in a PAX header, since `tar` reopens names, and Windows' tar.exe can't read UTF-8 ones (#2224). */
+export async function pack(root: string, files: string[], archive: string, limit = MAX_TOTAL, timeout = PACK_TIMEOUT): Promise<{ packed: string[]; skipped: PackSkip[] }> {
+  if ((await realpath(root)) !== root) throw new Error("Could not pack the project files, because the project folder moved or turned into a link.");
+  const packed: string[] = [], skipped: PackSkip[] = [];
   const pad = (size: number) => Buffer.alloc(-size & 511);
+  let total = 0;
   async function* blocks() {
     for (const path of files) {
-      const entry = await read(path);
-      if (!entry) continue;
-      const { info, link, body } = entry;
+      const entry = await openFileOrLinkWithoutLinks(root, path);
+      if ("skipped" in entry) {
+        skipped.push({ path, reason: entry.skipped });
+        continue;
+      }
+      // A link gets time 0, so the same links pack the same bytes and a loop's `.env` upload stays cached (project-loops.ts).
+      let body: Buffer = Buffer.alloc(0), mode = 0o777, mtime = 0, link = "";
+      // Windows' links can use either slash; a Mac or Linux link's backslash is part of a name.
+      if ("link" in entry) link = process.platform === "win32" ? entry.link.replaceAll("\\", "/") : entry.link;
+      else {
+        try {
+          const read = await steadyRead(entry.handle, Math.min(MAX_FILE, limit - total));
+          if (typeof read === "string") {
+            skipped.push({ path, reason: read });
+            continue;
+          }
+          total += read.body.length;
+          body = read.body;
+          mode = read.info.mode & 0o777;
+          mtime = Math.max(0, Math.floor(read.info.mtimeMs / 1000));
+        } finally {
+          await entry.handle.close();
+        }
+      }
       const pax = Buffer.from(paxRecord("path", path) + (link ? paxRecord("linkpath", link) : ""));
       yield Buffer.concat([tarHeader("PaxHeader", "x", pax.length, 0o644, 0), pax, pad(pax.length)]);
-      yield tarHeader(path, link ? "2" : "0", body.length, info.mode & 0o777, Math.max(0, Math.floor(info.mtimeMs / 1000)));
-      yield body;
-      yield pad(body.length);
+      yield tarHeader(path, link ? "2" : "0", body.length, mode, mtime);
+      if (body.length) yield body;
+      if (body.length % 512) yield pad(body.length);
+      packed.push(path);
     }
     yield Buffer.alloc(1024);
   }
-  const signal = AbortSignal.timeout(PACK_TIMEOUT);
-  await pipeline(Readable.from(blocks()), createGzip(), createWriteStream(archive), { signal }).catch((error: unknown) => {
-    throw new Error(`Could not pack the project files${signal.aborted ? ` within ${PACK_TIMEOUT / 60_000} minutes` : ""}. ${error instanceof Error ? error.message : String(error)}`);
+  const signal = AbortSignal.timeout(timeout);
+  const piped = pipeline(Readable.from(blocks()), createGzip(), createWriteStream(archive), { signal });
+  // An aborted pipeline still waits for a read in progress, which may never end (a cloud-only file, a hung network
+  // disk), so the deadline ends the pack on its own. That read's handle closes once it returns.
+  const deadline = new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
+  deadline.catch(() => {});
+  await Promise.race([piped, deadline]).catch((error: unknown) => {
+    piped.catch(() => {});
+    throw new Error(`Could not pack the project files${signal.aborted ? ` within ${timeout / 60_000} minutes` : ""}. ${error instanceof Error ? error.message : String(error)}`);
   });
+  return { packed, skipped };
 }
 
-type Packed = { info: Stats; link: string; body: Buffer };
-
-async function byName(root: string, path: string): Promise<Packed> {
-  const info = await lstat(join(root, path));
-  const link = info.isSymbolicLink() ? (await readlink(join(root, path))).replaceAll("\\", "/") : "";
-  return { info, link, body: link ? Buffer.alloc(0) : await readFile(join(root, path)) };
+/** A file's bytes and the stat they match, read up to 3 times until the file holds still between two stats. A file
+ *  rewritten while it is read could otherwise go cut short, like `{"` of a JSON file: GNU tar's "file changed as we
+ *  read it". `too_big` past `max` bytes, `changed` when it never held still. */
+async function steadyRead(handle: FileHandle, max: number): Promise<{ info: Stats; body: Buffer } | "too_big" | "changed"> {
+  for (let tries = 0; tries < 3; tries++) {
+    const info = await handle.stat();
+    if (info.size > max) return "too_big";
+    const body = await readHandleBytes(handle, info.size), after = await handle.stat();
+    if (body.length === info.size && after.size === info.size && after.mtimeMs === info.mtimeMs && after.ctimeMs === info.ctimeMs) return { info, body };
+  }
+  return "changed";
 }
 
-/** Packs the project's skills, each read through a handle that never follows a link and only if it is still the file
- *  listed and inside the project, so a folder swapped for a link mid-copy sends nothing from outside (#4243). `tar`
- *  reopens names, so the `.env` files it packs get no such check, as before. False when there are none. */
-export async function packSkills(root: string, archive: string, files?: SkillFile[]): Promise<boolean> {
-  files ??= await skillFiles(root);
-  if (!files.length) return false;
-  const top = await realpath(root), listed = new Map(files.map((file) => [file.path, file]));
-  await packInNode(top, [...listed.keys()], archive, async (path) => {
-    const file = listed.get(path)!, full = join(top, path);
-    const handle = await open(full, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0)).catch(() => null);
-    if (!handle) return null;
-    try {
-      const info = await handle.stat();
-      if (!info.isFile() || info.dev !== file.dev || info.ino !== file.ino || (await realpath(full).catch(() => null)) !== full) return null;
-      // At most one byte past the listed size, so a file that changed since it was listed is skipped and the 10 MB cap holds.
-      const body = Buffer.alloc(file.size + 1);
-      let read = 0, bytes = 1;
-      while (bytes && read < body.length) read += bytes = (await handle.read(body, read, body.length - read, read)).bytesRead;
-      return read === file.size ? { info, link: "", body: body.subarray(0, read) } : null;
-    } finally {
-      await handle.close();
-    }
-  });
-  return true;
+/** Packs the project's skills like any copy, from the folder's real path, resolved once before they are listed, and up
+ *  to their 10 MB (#4243). False when none went. */
+export async function packSkills(root: string, archive: string, files?: string[]): Promise<boolean> {
+  const top = await realpath(root);
+  files ??= await skillFiles(top);
+  return files.length > 0 && (await pack(top, files, archive, SKILLS_LIMIT)).packed.length > 0;
 }
 
 /** A PAX record starts with its own length, digits included. */

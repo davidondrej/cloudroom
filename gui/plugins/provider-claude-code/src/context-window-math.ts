@@ -1,24 +1,17 @@
-import { toPositiveNumber } from "@cloudroom/plugin-sdk/provider-bridge";
+import {
+  experimental_hasMillionContext as hasMillionContext,
+  toPositiveNumber,
+} from "@cloudroom/plugin-sdk/provider-bridge";
 
 const STANDARD_CONTEXT_WINDOW = 200_000;
 const EXTENDED_CONTEXT_WINDOW = 1_000_000;
 
+/** Those with 1M context that `hasMillionContext` can't tell by their version. */
 const ONE_MILLION_MODELS = new Set([
   "best",
-  "claude-fable-5",
-  "claude-fable-5-1",
-  "claude-fable-5-2",
-  "claude-haiku-5-5",
-  "claude-mythos-5",
-  "claude-mythos-5-1",
-  "claude-mythos-5-2",
   "claude-opus-4-7",
   "claude-opus-4-8",
   "claude-opus-5",
-  "claude-opus-5-5",
-  "claude-opus-5-6",
-  "claude-sonnet-5-5",
-  "claude-sonnet-5-6",
   "fable",
 ]);
 
@@ -41,15 +34,10 @@ export function modelMatchesSelection(
 }
 
 export function resolveLargeClaudeContextWindow(model: string): number | null {
-  const withoutDate = model.replace(/-\d{8}$/u, "");
-  if (
-    model.endsWith("[1m]") ||
-    ONE_MILLION_MODELS.has(model) ||
-    ONE_MILLION_MODELS.has(withoutDate)
-  ) {
-    return EXTENDED_CONTEXT_WINDOW;
-  }
-  return null;
+  return hasMillionContext(model) ||
+    ONE_MILLION_MODELS.has(normalizeModelStem(model))
+    ? EXTENDED_CONTEXT_WINDOW
+    : null;
 }
 
 export function resolveClaudeModelContextWindowHint(

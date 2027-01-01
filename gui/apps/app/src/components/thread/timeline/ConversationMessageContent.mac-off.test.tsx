@@ -31,6 +31,6 @@ it("with the Mac off, an agent's image loads from the Cloud thread's sandbox, no
   );
   // An <img> never reaches the in-page stand-in, so /api/v1/threads/…/host-files went to the offline Mac and broke.
   expect(screen.getByRole("img", { name: "Chart" }).getAttribute("src")).toBe(
-    "/__cloud/threads/thr_image/image?path=%2Fhome%2Fcloudroom-agent%2Fchart.png",
+    "/__cloud/threads/thr_image/image?path=%2Fhome%2Fcloudroom-agent%2Fchart.png&message=msg_image",
   );
 });

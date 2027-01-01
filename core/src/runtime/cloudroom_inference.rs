@@ -107,8 +107,8 @@ impl CloudroomInference {
         }
         if models.is_empty() {
             models.insert(
-                "cloudroom-agent".into(),
-                json!({ "name": "Auto", "reasoning": true }),
+                "deepseek-v4.1-flash-1214".into(),
+                json!({ "name": "DeepSeek V4.1 Flash 1214", "reasoning": true }),
             );
         }
         let provider = json!({

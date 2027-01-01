@@ -36,6 +36,7 @@ interface ProviderCliInstallJob {
 }
 
 export interface ProviderCliInstallFailure {
+  action: ProviderCliInstallActionKind;
   issueFingerprint: string;
   logDialogState: ProviderCliInstallLogDialogState;
 }
@@ -253,6 +254,7 @@ function showProviderCliInstallFailureToast(args: {
   setProviderCliInstallFailure({
     jobKey: args.jobKey,
     failure: {
+      action: args.issue.action.kind,
       issueFingerprint: args.issue.fingerprint,
       logDialogState,
     },

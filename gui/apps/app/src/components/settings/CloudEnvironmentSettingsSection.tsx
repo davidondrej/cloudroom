@@ -1054,9 +1054,15 @@ function ReposCard({
 function SetupScriptCard({ envId, setup, keys, onSave }: { envId: string | null; setup: string; keys: string[]; onSave: (setup: string) => Promise<unknown> }) {
   const [draft, setDraft] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const clis = useQuery({ queryKey: CLIS_KEY, queryFn: ({ signal }) => sdk.cloudroom.macClis(signal), retry: false }).data?.clis ?? [];
+  const catalog = useQuery({ queryKey: CLIS_KEY, queryFn: ({ signal }) => sdk.cloudroom.macClis(signal), retry: false }).data?.clis ?? [];
   const { copied, copy } = useClipboardCopy({ text: AGENT_PROMPT });
   const script = draft ?? setup;
+  // Keep the old hf block selectable for removal without rewriting the user's script.
+  const clis = catalog.map((cli) => {
+    if (cli.name !== "hf") return cli;
+    const previous = cli.install.replace('PATH="$PATH:$HOME/.local/bin" uv', "~/.local/bin/uv");
+    return script.includes(previous) ? { ...cli, install: previous } : cli;
+  });
   const dirty = draft !== null && draft !== setup;
   const toggle = (install: string) => {
     const part = [`\n\n${install}`, `${install}\n\n`, install].find((text) => script.includes(text));

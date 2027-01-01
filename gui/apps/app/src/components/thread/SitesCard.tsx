@@ -12,7 +12,7 @@ const DONE_KEY = "cloudroom.sites.offered";
 // null: not asked yet. "asking": the account is deciding. "open": it shows. "done": answered, or gone until the app restarts.
 const cardAtom = atom<null | "asking" | "open" | "done">(null);
 
-/** Offers the Sites & files plugin once per account, in a chat whose site is online, when its agent is done. */
+/** Offers the Sites & files plugin once per account, in a chat whose site is online, after the reply that follows its deploy. */
 export function SitesCard({ threadId, turn, idle, attached }: { threadId: string; turn: number; idle: boolean; attached: boolean }) {
   const [card, setCard] = useAtom(cardAtom);
   const { asks, has, check, turnOn } = useSitesOffer();

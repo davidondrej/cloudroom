@@ -162,12 +162,9 @@ export async function captureLoopGrant(
       threadId = body.threadId;
     }
   } else {
-    // Its own archive only (the header the CLI sends for --self), with no live children.
+    // Its own archive only (the header the CLI sends for --self), which takes the threads under it along.
     const asking = context.req.header(HUMAN_CLICK_THREAD_HEADER);
-    if (
-      context.req.path === `/api/v1/threads/${asking}/archive-all` &&
-      context.req.query("includeLive") === undefined
-    ) {
+    if (context.req.path === `/api/v1/threads/${asking}/archive-all`) {
       threadId = asking;
     }
   }

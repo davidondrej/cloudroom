@@ -4,15 +4,28 @@ import {
   typedRoutes,
   type PublicApiSchema,
 } from "@cloudroom/server-contract";
+import { isUtf8 } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import { COMMAND_TIMEOUT_MS } from "../../constants.js";
 import { ApiError } from "../../errors.js";
+import { isCloudThread } from "../../services/cloudroom/commands.js";
+import { cloudFile } from "../../services/cloudroom/teleport-local.js";
 import {
   createDaemonFileContentResponse,
+  remapDaemonFileRouteError,
   serveDaemonFileContent,
   type DaemonFileReadResult,
 } from "../../services/hosts/daemon-file-response.js";
-import { requirePublicThreadEnvironment } from "../../services/lib/entity-lookup.js";
+import {
+  isColocatedPrimaryHost,
+  resolveLocalReadRoot,
+} from "../../services/hosts/local-file-stream.js";
+import { callHostRetryableOnlineRpc } from "../../services/hosts/online-rpc.js";
+import {
+  requirePublicThread,
+  resolveThreadEnvironment,
+} from "../../services/lib/entity-lookup.js";
 import type { AppDeps } from "../../types.js";
 
 const HTML_PREVIEW_BYTE_LIMIT = 5 * 1024 * 1024;
@@ -38,7 +51,9 @@ function isHtmlMediaType(mime: string | null | undefined): boolean {
   return mime?.split(";")[0]?.trim().toLowerCase() === "text/html";
 }
 
-function assertPreviewableHtml(result: DaemonFileReadResult): void {
+function assertPreviewableHtml(
+  result: Pick<DaemonFileReadResult, "mimeType" | "contentEncoding" | "sizeBytes">,
+): void {
   if (!isHtmlMediaType(result.mimeType) || result.contentEncoding !== "utf8") {
     throw new ApiError(
       415,
@@ -113,8 +128,12 @@ export function registerFilePreviewRoutes(
     if (rawPath.includes("\0") || !path.isAbsolute(rawPath)) {
       throw new ApiError(400, "invalid_path", "Invalid file path", false);
     }
-    const resolvedPath = path.resolve(rawPath);
-    if (!isHtmlMediaType(lookupMimeType(resolvedPath) || null)) {
+    const thread = requirePublicThread(deps.db, context.req.param("id"));
+    const cloud = isCloudThread(thread);
+    // Keep the sandbox path as-is on Windows, just like host-files/content.
+    const resolvedPath = cloud ? rawPath : path.resolve(rawPath);
+    const mimeType = lookupMimeType(resolvedPath) || undefined;
+    if (!isHtmlMediaType(mimeType)) {
       throw new ApiError(
         415,
         "unsupported_media_type",
@@ -122,10 +141,25 @@ export function registerFilePreviewRoutes(
         false,
       );
     }
-    const { environment } = requirePublicThreadEnvironment(
-      deps.db,
-      context.req.param("id"),
-    );
+    if (cloud) {
+      const bytes = await cloudFile(deps, thread.id, resolvedPath).catch(
+        (error: unknown) => {
+          if (error instanceof ApiError && error.body.code === "cloud_file_unavailable") {
+            throw new ApiError(error.status, error.body.code, "Could not read the HTML file from the cloud.");
+          }
+          throw error;
+        },
+      );
+      assertPreviewableHtml({
+        mimeType,
+        contentEncoding: isUtf8(bytes) ? "utf8" : "base64",
+        sizeBytes: bytes.length,
+      });
+      return new Response(new Uint8Array(bytes), {
+        headers: applyHtmlPreviewSecurityHeaders(),
+      });
+    }
+    const { environment } = resolveThreadEnvironment(deps.db, thread);
     return serveDaemonFileContent(
       deps,
       { hostId: environment.hostId, path: resolvedPath },
@@ -138,7 +172,10 @@ export function registerFilePreviewRoutes(
     );
   });
 
-  router.post(publicApiRoutes.files.createPreview, (context, payload) => {
+  // The lease's folder is the real path of the one the user opened, resolved once now. Its reads take any local
+  // caller and run outside every sandbox, in a folder an agent can write, so a link swapped in above it later must not
+  // move it (pinnedRoot below; docs/scopes/security.md).
+  router.post(publicApiRoutes.files.createPreview, async (context, payload) => {
     const hostId = resolveHostId(payload.hostId);
     if (!isAbsoluteAnyPlatform(payload.rootPath)) {
       throw new ApiError(
@@ -148,12 +185,17 @@ export function registerFilePreviewRoutes(
         false,
       );
     }
+    const rootPath = isColocatedPrimaryHost(deps, hostId)
+      ? await resolveLocalReadRoot(payload.rootPath, payload.rootPath)
+      : (
+          await callHostRetryableOnlineRpc(deps, {
+            command: { type: "host.real_folder", path: payload.rootPath },
+            hostId,
+            timeoutMs: COMMAND_TIMEOUT_MS,
+          }).catch(remapDaemonFileRouteError)
+        ).path;
     return context.json(
-      leases.create({
-        hostId,
-        rootPath: payload.rootPath,
-        ttlMs: payload.ttlMs,
-      }),
+      leases.create({ hostId, rootPath, ttlMs: payload.ttlMs }),
     );
   });
 
@@ -172,7 +214,10 @@ export function registerFilePreviewRoutes(
       ? path.win32.join(lease.rootPath, ...segments)
       : path.posix.join(lease.rootPath, ...segments);
     const htmlRequested = isHtmlMediaType(lookupMimeType(relative) || null);
+    const isGet = context.req.method === "GET";
     const ifNoneMatch = context.req.header("if-none-match");
+    const ifRange = isGet ? context.req.header("if-range") : undefined;
+    const range = isGet ? context.req.header("range") : undefined;
 
     return serveDaemonFileContent(
       deps,
@@ -180,6 +225,7 @@ export function registerFilePreviewRoutes(
         hostId: lease.hostId,
         path: joined,
         rootPath: lease.rootPath,
+        pinnedRoot: true,
         ...(!htmlRequested ? { ifNoneMatch } : {}),
       },
       (result) => {
@@ -191,15 +237,15 @@ export function registerFilePreviewRoutes(
         }
         return createDaemonFileContentResponse(result, {
           headers,
-          ifNoneMatch: htmlContent ? undefined : ifNoneMatch,
+          ...(htmlContent ? {} : { ifNoneMatch, ifRange, range }),
         });
       },
       htmlRequested
         ? undefined
         : {
             directLocal: {
-              ifRange: context.req.header("if-range"),
-              range: context.req.header("range"),
+              ifRange,
+              range,
             },
           },
     );

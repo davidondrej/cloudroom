@@ -74,6 +74,12 @@
 - `room-cli skill show <skill-id> --json` returns the revision. Pass that revision,
   plus `--file`, to `room-cli skill update <skill-id>`. Use update or delete only when
   the list says editable.
+- `room-cli skill share <name>` shares one of the user's own one-file skills with
+  their team. Later edits to that file reach the team by themselves.
+  `room-cli skill unshare <name>` stops it, and `room-cli skill team` lists what the
+  team shares. Share only a skill the user named: every teammate can read it.
+  Adding a teammate's skill takes the user's click in the app, under
+  Skills > From your team.
 - Use `room-cli skill search [query]` for live skills.sh results from publishers
   Cloudroom trusts. With no query it lists what is trending. The page defaults
   to zero, and the page size defaults to 24. The `ranking` field names the

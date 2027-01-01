@@ -58,6 +58,27 @@ it("keeps a fork's embedded images in its transcript instead of splitting them o
   expect(await readFile(join(root, "data", ".cloudroom-tmp", "teleport", "thr_source", "teleport_one", "thr_source.jsonl"), "utf8")).toContain("[Teleport attachment pending: .cloudroom/teleport/teleport_one/attachment/thr_source-image-0.png.");
 });
 
+it("sizes and captures the current Claude worktree after a round trip, refusing ambiguous copies (#3538)", async () => {
+  const projects = join(root, "claude", "projects");
+  const current = join(projects, state.workspace.replace(/[^a-zA-Z0-9]/g, "-"));
+  const transcript = JSON.stringify({ type: "user", sessionId: nativeId, message: { role: "user", content: "back from Cloud" } }) + "\n";
+  await mkdir(current);
+  await writeFile(join(current, `${nativeId}.jsonl`), transcript);
+  const size = (threadId: string) => captureTeleport({
+    type: "thread.teleport", threadId: "thr_source", transferId: "check", action: "size",
+    workspaceContext: { workspacePath: state.workspace },
+    sessions: [{ threadId, nativeId, harness: "claude-code" }],
+  } as never, options());
+  await expect(size("thr_source")).resolves.toMatchObject({ files: [{ size: Buffer.byteLength(transcript) }] });
+  await capture("roundtrip");
+  expect(Buffer.from((await read("roundtrip", 0)).data, "base64").toString()).toBe(transcript);
+
+  await expect(size("thr_child")).rejects.toThrow("Saved claude-code conversation is unavailable");
+  await rename(current, join(projects, "other"));
+  await expect(size("thr_source")).rejects.toThrow("Saved claude-code conversation is unavailable");
+  await expect(capture("ambiguous")).rejects.toThrow("Saved claude-code conversation is unavailable");
+});
+
 it("captures a read-only file (Windows copies the read-only flag)", async () => {
   const transcript = join(root, "claude", "projects", "workspace", `${nativeId}.jsonl`);
   await chmod(transcript, 0o444);
@@ -87,6 +108,29 @@ esac
   await expect(captureTeleport(command("import"), options)).resolves.toEqual({ nativeId: "ses_2686" });
   await writeFile(join(root, "chat.json"), JSON.stringify({ info: { id: "ses_2686" }, messages: [{ type: "user", text: "hi" }, { type: "user", text: "more" }] }));
   await expect(captureTeleport(command("import"), options)).rejects.toThrow("older copy");
+});
+
+it.skipIf(process.platform === "win32")("rejects malformed OpenCode exports but captures a large chat when the CLI exits immediately (#5395)", async () => {
+  await writeFile(join(root, "opencode"), `#!/usr/bin/env node
+if (process.argv[2] === "--version") console.log("2.3.0");
+else {
+  process.stdout.write(require("node:fs").readFileSync("chat.json"));
+  process.exit(0);
+}
+`, { mode: 0o755 });
+  const command = {
+    type: "thread.teleport", threadId: "thr_source", transferId: "oc_large", action: "capture",
+    workspaceContext: { workspacePath: state.workspace },
+    sessions: [{ threadId: "thr_source", nativeId: "ses_large", harness: "opencode" }],
+  } as never;
+  const opts = { dataDir: join(root, "data"), runtimeManager: { getShellEnv: () => ({ PATH: `${root}:${process.env.PATH}` }) } } as never;
+  const file = join(state.workspace, "chat.json");
+  await writeFile(file, "{");
+  await expect(captureTeleport(command, opts)).rejects.toThrow(SyntaxError);
+  const chat = JSON.stringify({ info: { id: "ses_large" }, messages: [{ text: "é".repeat(1024 * 1024) }] });
+  await writeFile(file, chat);
+  await captureTeleport(command, opts);
+  expect(await readFile(join(root, "data", ".cloudroom-tmp", "teleport", "thr_source", "oc_large", "thr_source.jsonl"), "utf8")).toBe(chat);
 });
 
 it("sends the GUI history with an Antigravity chat, since the server needs it to finish the move", async () => {

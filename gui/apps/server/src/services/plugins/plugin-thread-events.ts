@@ -89,12 +89,17 @@ export function emitPluginMessageCancelled(entry: ThreadQueuedMessage): void {
 }
 
 export function emitPluginTurnFailed(threadId: string): void {
+  announceCloudTurnFailed(threadId);
+  activeEmitter?.emitTurnFailed(threadId);
+}
+
+/** Core retries Cloud turns itself, so its failures reach Never Stop but no plugin, except a plan limit. */
+export function announceCloudTurnFailed(threadId: string): void {
   try {
     turnFailedCallback?.(threadId);
   } catch {
     // Keep turn.failed delivery isolated from synchronous callback failures.
   }
-  activeEmitter?.emitTurnFailed(threadId);
 }
 
 export async function waitForHeldTurnFailures(): Promise<void> {

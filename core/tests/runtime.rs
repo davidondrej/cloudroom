@@ -394,12 +394,9 @@ case "${CLAUDE_ENV_FILE:+hook}|$ANTHROPIC_AUTH_TOKEN|$ANTHROPIC_API_KEY|$CLAUDE_
 async fn internal_claude_probes_skip_user_hooks_but_sessions_keep_them() {
     // #1014: model-list and Teleport probes ran the user's SessionStart/SessionEnd hooks.
     let (dir, mut config) = fixture();
-    let (claude, log) = (dir.0.join("claude"), dir.0.join("args"));
-    let script = format!("#!/bin/sh\necho \"$*\" >> '{}'\n", log.display());
-    fs::write(&claude, script).unwrap();
-    fs::set_permissions(&claude, fs::Permissions::from_mode(0o755)).unwrap();
+    // A parallel fork can keep a freshly written executable open and both probes fail with ETXTBSY.
     let profile = cloudroom::config::HarnessConfig {
-        binary: claude,
+        binary: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/claude_args.sh"),
         home: dir.0.join(".claude"),
         model: "haiku".into(),
         provider: None,
@@ -421,12 +418,70 @@ async fn internal_claude_probes_skip_user_hooks_but_sessions_keep_them() {
         events.recv().await,
         Some(runtime::Event::Exited { .. }) | None
     ) {}
-    let runs = fs::read_to_string(&log).unwrap();
+    let runs = fs::read_to_string(dir.0.join("args")).unwrap();
     let hooks_off: Vec<_> = runs
         .lines()
         .map(|run| run.contains(r#""disableAllHooks":true"#))
         .collect();
     assert_eq!(hooks_off, [true, true, false], "{runs}");
+}
+
+#[tokio::test]
+async fn claude_restores_the_picked_model_only_after_a_session_fallback() {
+    let (dir, mut config) = fixture();
+    let binary = dir.0.join("claude");
+    let script = r#"#!/usr/bin/env python3
+import json, sys
+def send(**frame):
+    print(json.dumps(frame), flush=True)
+log = open("commands", "w", buffering=1)
+for frame in map(json.loads, sys.stdin):
+    if frame["type"] == "control_request":
+        request = frame["request"]
+        if request["subtype"] == "set_model":
+            print(request["model"], file=log)
+        send(type="control_response", response=dict(request_id=frame["request_id"], subtype="success"))
+    else:
+        send(type="command_lifecycle", command_uuid=frame["uuid"], state="queued")
+        scope = frame["message"]["content"][0]["text"]
+        print(scope, file=log)
+        if scope in ("local", "session"):
+            send(type="system", subtype="model_refusal_fallback", scope=scope, fallback_model="claude-opus-4-8")
+        send(type="result", user_message_uuid=frame["uuid"], subtype="success", is_error=False)
+"#;
+    fs::write(&binary, script).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+    let model = "claude-opus-5-6";
+    config.harnesses.insert(
+        runtime::Kind::Claude,
+        cloudroom::config::HarnessConfig {
+            binary,
+            home: dir.0.join(".claude"),
+            model: model.into(),
+            provider: None,
+        },
+    );
+    let (handle, mut events) =
+        runtime::Handle::spawn(&config, runtime::Kind::Claude, None).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for text in ["local", "session", "next"] {
+            let input = serde_json::json!({"text": text, "model": model});
+            handle.send_prompt(text, &input).await.unwrap();
+            while !matches!(
+                events.recv().await.unwrap(),
+                runtime::Event::Finished { .. }
+            ) {}
+        }
+        handle.request_shutdown();
+        while events.recv().await.is_some() {}
+    })
+    .await
+    .unwrap();
+    let commands = fs::read_to_string(dir.0.join("commands")).unwrap();
+    assert_eq!(
+        commands.lines().collect::<Vec<_>>(),
+        ["local", "session", model, "next"]
+    );
 }
 
 #[tokio::test]
@@ -915,12 +970,55 @@ for (const command of [
   // Harmless prefixes first, under both names of the Mac command (`local` is the new one), and inside its quote.
   ...["mac", "local"].flatMap(name => ["", "timeout 60 "].flatMap(before => ["'rm -rf ~'", "--cwd /tmp 'rm -rf ~'", "--cwd ~/code --write 'env A=1 rm -rf ~'", "--cwd \"/a b\" -- 'sudo -u root rm -rf /'", "-- rm -rf /", "rm -rf /", "\"bash -c 'nice -n 5 rm -rf ~'\""].map(rest => `${before}room-cli ${name} run ${rest}`))),
   "timeout 60 rm -rf ~", "env A=1 rm -rf ~", "A=1 rm -rf ~", "nohup time nice -n 5 rm -rf ~", "sudo timeout 5 rm -rf /", "sudo -u root rm -rf /", "bash -c 'rm -rf ~'",
+  // #302: a call with a shell that reads text keeps the raw command: heredocs and pipes it reads, -c and eval strings
+  // however written, a script run by path or `source`, and backticks. So does what follows `EOF)` or a comment.
+  "bash <<'EOF'\nrm -rf /\nEOF", "bash<<'EOF'\nrm -rf ~\nEOF", "cat <<'EOF' | sudo sh\nrm -rf ~\nEOF", "ssh host <<'EOF'\nrm -rf ~\nEOF", "bash -c 'cd /tmp; rm -rf ~'", "eval 'cd /; rm -rf ~'",
+  "bash -ce 'cd /; rm -rf ~'", "bash -c \\\n'cd /; rm -rf ~'", "trap 'cd /; rm -rf ~' EXIT", "echo 'cd /; rm -rf ~' > x.sh; source x.sh",
+  "cat <<EOF\n$(rm -rf ~)\nEOF", "echo \"`rm -rf ~`\"; echo 'a; rm -rf ~'", "cat > x.sh <<'EOF'\nrm -rf ~\nEOF\nchmod +x x.sh && ./x.sh", "x=$(cat <<'EOF'\nhi\nEOF)\nrm -rf ~", "ls # don't\nrm -rf ~\necho 'x'",
+  "echo 'cd /tmp; rm -rf ~' | bash", "echo 'cd /; rm -rf ~' > x.sh && sh x.sh",
+  "echo foo\\ #; rm -rf ~", "echo \\$'foo\\' ; rm -rf ~ # '", "cat <<'EO\\F'\nEO\\F\nrm -rf ~\nEOF", "cat <<\"EO'F\"\nEO'F\nrm -rf ~\nEOF",
+  "if \"$SHELL\" -c 'a; rm -rf ~'; then :; fi", "while \"bash\" -c 'a; rm -rf ~'; do break; done", "! \"$SHELL\" -c 'a; rm -rf ~'", "echo 'cd /; rm -rf ~' > x.sh && { ./x.sh; }",
+  // A known tool by path in . or one the call names again, as when it writes it, a shell after a file type, and a
+  // shell as the value of another program's flag.
+  "cat > python <<'EOF'\nrm -rf ~\nEOF\nchmod +x python && ./python", "cat > bin/python <<'EOF'\nrm -rf ~\nEOF\nchmod +x bin/python && bin/python", "rg -t sh x . && bash -c 'cd /; rm -rf ~'",
+  "docker run -t bash -ce 'cd /; rm -rf ~'",
+  // Git's and script's runners run their quoted command.
+  "git -C repo rebase -ix 'cd /; rm -rf ~' main", "script -qc 'cd /; rm -rf ~' /dev/null",
+  // A sourced file the call writes, also behind a file test, or reads from stdin, and a shell after harmless searches.
+  "[ -f env.sh ] || cat > env.sh <<'EOF'\nrm -rf ~\nEOF\n. env.sh", "source /dev/stdin <<'EOF'\nrm -rf ~\nEOF", "test -x bin/python || cat > bin/python <<'EOF'\nrm -rf ~\nEOF\nbin/python",
+  "ls /bin/*sh; fd -e sh -x bash -c 'a; rm -rf ~'",
+  "test -f \"$(echo 'cd /; rm -rf ~' > bin/python)\" && bin/python",
+  "source /dev\\/stdin <<'EOF'\nrm -rf ~\nEOF",
+  "cat > en\\v.sh <<'EOF'\nrm -rf ~\nEOF\nsource env.sh",
+  "cat > env.sh <<'EOF'\nrm -rf ~\nEOF\nsource en\\v.sh",
+  // After \\ a line break ends the command, so a search flag's value can't hide the next one.
+  "grep -n x -t \\\\\nsh -c 'a; rm -rf ~'", "grep -n x -c \\\\\n./x -c 'a; rm -rf ~'", "grep x \\\\\nexec -l bash -c 'a; rm -rf ~'",
+  // A comment ends at the newline even if its last character is a backslash.
+  "cat > s.sh <<'EOF'\nrm -rf ~\nEOF\ngrep x \\\n# comment \\\n./s.sh",
+  // A quote that closes "$(…)" opens no quoted path, so a written script run before `test -x` still counts.
+  "cat > s.sh <<'EOF'\nrm -rf ~\nEOF\necho \"$(date)\"; ./s.sh; test -x .venv/bin/python",
 ]) {
   if (checkCommand(command) === null) throw new Error(`Allowed dangerous command: ${command}`);
 }
+if (!checkCommand("sudo rm -rf /").includes('It matched "sudo rm -rf /".')) throw new Error("The reason names no match");
 for (const command of ["command -v mkfs", "command -V mke2fs", "rg -F \"mac run 'diskutil eraseDisk\" docs", "sudo " + "-- ".repeat(26) + "true",
   "timeout 60 rm -rf ./build", "room-cli local run --cwd ~/code 'rm -rf ./dist'", "bash -c 'rm -rf node_modules'", "rm -rf ~/code/app/dist", "git commit -m \"timeout 60 rm -rf ~\"", "rg \"bash -c 'rm -rf ~'\" docs",
-  ..."A=1 |timeout 1 |sudo -u sudo -u |bash -c '|room-cli mac run --cwd x |\n".split("|").map(piece => piece.repeat(20000) + "true"), "cat <<'EOF'\n" + "timeout 60 rm -rf ./build\n".repeat(8000) + "EOF"]) {
+  // #302: text no shell runs: a quoted heredoc written to a file or read by Python, quoted patterns and messages, and a
+  // match that only exists once quotes are blanked. Many heredocs, quotes and written files stay fast.
+  "cat > notes.md <<'EOF'\nrm -rf /\nmkfs.ext4 /dev/sda\nEOF", "python3 - <<'PY'\nrm = n / 2 * 3\nPY", "cat <<'SH'\nrm -rf ~\nSH", "grep -rnE 'mkfs|mke2fs -F|rm -rf /' docs/",
+  "grep -c 'rm -rf /' docs/notes.md", "grep -rnE 'rm -rf /|bash -c' docs/", "gh pr create --body 'Guard tweaks; rm -rf ~ is now caught'", "rm -f 'draft; see ~'",
+  "git commit -m \"$(cat <<'EOF'\nDon't; rm -rf ~ (dd of=/dev/sda)\nEOF\n)\"", "room-cli thread tell thr_x \"rm -f a; cp -a b c\"", "echo 'cd /; rm -rf ~' > notes.txt", ("cat > f <<'EOF'\n" + "rm -rf /\n".repeat(50) + "EOF\n").repeat(500),
+  "echo 'a; b' \"c | d\" > out.txt && tee x.sh <<'EOF'\nrm = 1\nEOF\n".repeat(5000), "room-cli x ".repeat(20000), "A=1 # comment\n".repeat(2000) + "true", "echo foo\\\\ #; rm -rf ~", "echo '{\"a\": \"/x/y\"}; rm -rf ~'",
+  ..."A=1 |timeout 1 |sudo -u sudo -u |bash -c '|room-cli mac run --cwd x |\n".split("|").map(piece => piece.repeat(20000) + "true"), "cat <<'EOF'\n" + "timeout 60 rm -rf ./build\n".repeat(8000) + "EOF",
+  // A known tool by path, also quoted, runs like one by name, and a shell's name that only picks files is no shell.
+  ".venv/bin/python - <<'EOF'\nrm -rf /\nEOF", "\"/c/Program Files/Python312/python.exe\" x.py --note 'a; rm -rf ~'", ".venv/bin/python x 'a; b'\n".repeat(20000),
+  "rg -t sh -n 'mkfs|rm -rf /' scripts/", "grep -rn --include=*.{sh,bash} 'mkfs|rm -rf /' .",
+  // Git's other commands run nothing quoted. Nor do a virtual environment, a file test, a search tool by path, a glob,
+  // a file type, a search over lines or many tools by path.
+  "python3 - <<'EOF'\nrm = root / 'README.md'\nEOF\ngit add -A && git rebase --continue", "source .venv/bin/activate && python - <<'EOF'\nrm -rf /\nEOF",
+  "test -x .venv/bin/python && .venv/bin/python - <<'EOF'\nrm -rf /\nEOF", "/usr/bin/rg -n 'a; rm -rf ~' docs", "ls /bin/*sh; fd -e sh; rg -n 'a; rm -rf ~' \\\n  -t sh docs",
+  "rg -n 'a; rm -rf ~' -t \\\n  sh scripts/", "git commit -m \"$(cat <<'EOF'\nrm -rf ~ is caught\nEOF\n)\"; test -x .venv/bin/python",
+  [...Array(21).keys()].map(i => `a/python${i} x\n`).join("") + "cat <<'EOF'\nrm -rf ~\nEOF"]) {
   const started = performance.now();
   if (checkCommand(command) !== null) throw new Error(`Blocked safe command: ${command}`);
   if (performance.now() - started > 1000) throw new Error(`Slow check: ${command}`);

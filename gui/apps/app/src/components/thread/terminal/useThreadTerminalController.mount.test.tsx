@@ -34,7 +34,6 @@ function controllerArgs(
   visibility: PanelVisibility,
 ): ThreadTerminalControllerArgs {
   return {
-    canCreateTerminal: true,
     isPanelOpen: visibility.isPanelOpen,
     isPanelPersistedOpen: visibility.isPanelPersistedOpen,
     syncThreadId: null,

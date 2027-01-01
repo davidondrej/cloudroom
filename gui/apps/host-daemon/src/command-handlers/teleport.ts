@@ -77,6 +77,21 @@ const TRANSFER_READ_FLAGS =
 const signature = (s: Awaited<ReturnType<typeof stat>>) =>
   `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
 
+const CONVERSATION_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+/** Agents that keep each conversation in one SQLite file, and the query that finds its ID there. */
+const DATABASES: Partial<Record<string, { name: string; path: (id: string) => string; identity: string }>> = {
+  antigravity: {
+    name: "Antigravity",
+    path: (id) => join(homedir(), ".gemini", "antigravity-cli", "conversations", `${id}.db`),
+    identity: "SELECT 1 FROM trajectory_meta WHERE cascade_id=? LIMIT 1",
+  },
+  grok: {
+    name: "Grok Build",
+    path: (id) => join(process.env.GROK_HOME || join(homedir(), ".grok"), "agent-host", "sessions", id, "session.sqlite"),
+    identity: "SELECT 1 FROM ItemTable WHERE key='agentHost:sessionManifest' AND json_extract(value,'$.sessionId')=?",
+  },
+};
+
 async function digest(path: string): Promise<string> {
   const hash = createHash("sha256");
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
@@ -90,6 +105,7 @@ async function digest(path: string): Promise<string> {
 }
 
 async function nativePath(
+  command: CommandOf<"thread.teleport">,
   harness: string,
   threadId: string,
   nativeId: string,
@@ -138,6 +154,14 @@ async function nativePath(
         ))
       )
         found.push(path);
+    }
+    // Teleport to Local leaves the old worktree's copy behind. Only the parent's workspace is known here.
+    if (found.length > 1 && threadId === command.threadId) {
+      const cwd = command.workspaceContext.workspacePath;
+      const resolved = await realpath(cwd).catch(() => cwd);
+      const folders = [cwd, resolved].map((path) => path.replace(/[^a-zA-Z0-9]/g, "-"));
+      const current = found.filter((path) => folders.includes(basename(dirname(path))));
+      if (current.length === 1) return current[0]!;
     }
   } else if (harness === "cursor") {
     const path = join(
@@ -199,12 +223,13 @@ async function nativeSizes(command: CommandOf<"thread.teleport">) {
     if (session.harness === "opencode") continue;
     const parent = session.threadId === command.threadId;
     const kind = parent ? "native" : "context";
+    const database = DATABASES[session.harness];
     const source =
-      session.harness === "antigravity"
-        ? /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(session.nativeId)
-          ? join(homedir(), ".gemini", "antigravity-cli", "conversations", `${session.nativeId}.db`)
+      database
+        ? CONVERSATION_ID.test(session.nativeId)
+          ? database.path(session.nativeId)
           : null
-        : await nativePath(session.harness, session.threadId, session.nativeId, true);
+        : await nativePath(command, session.harness, session.threadId, session.nativeId, true);
     if (!source || !(await fits(session.threadId, source, kind).catch(() => false))) continue;
     if (!parent || session.harness !== "codex") continue;
     let path: string = source;
@@ -280,7 +305,7 @@ async function runCapture(
     if (session?.harness !== "opencode" || !command.file)
       throw new Error("Unsupported Teleport import");
     const cwd = await realpath(command.workspaceContext.workspacePath);
-    const imported = await runOpenCode("import", command.file, cwd, options);
+    const imported = await runOpenCode("import", command.file, cwd, root, options);
     // OpenCode 2 keeps a chat it already has instead of adding its new
     // messages. Only a copy with the same messages, as a retried move leaves,
     // counts as imported; resuming an older one would lose turns.
@@ -290,7 +315,7 @@ async function runCapture(
         return Array.isArray(list) ? JSON.stringify(list) : undefined;
       };
       const local = messages(
-        (await runOpenCode("export", session.nativeId, cwd, options)).stdout,
+        (await runOpenCode("export", session.nativeId, cwd, root, options)).stdout,
       );
       if (!local || local !== messages(await readFile(command.file, "utf8")))
         throw new Error(
@@ -444,23 +469,24 @@ async function runCapture(
       .map((session) => session.nativeId),
   );
   for (const session of sessions) {
-    if (session.harness === "antigravity") {
-      if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(session.nativeId)) throw new Error("Invalid Antigravity conversation ID");
+    const database = DATABASES[session.harness];
+    if (database) {
+      if (!CONVERSATION_ID.test(session.nativeId)) throw new Error(`Invalid ${database.name} conversation ID`);
       const name = session.nativeId + ".db";
-      const source = join(homedir(), ".gemini", "antigravity-cli", "conversations", name);
+      const source = database.path(session.nativeId);
       const info = await lstat(source).catch((error: NodeJS.ErrnoException) => { if (error.code !== "ENOENT") throw error; return null; });
       if (!info && session.optional && session.threadId !== command.threadId) {
-        capture.omitted.push(session.threadId + " has no saved Antigravity conversation");
+        capture.omitted.push(`${session.threadId} has no saved ${database.name} conversation`);
         continue;
       }
-      if (!info?.isFile()) throw new Error("Antigravity conversation unavailable");
+      if (!info?.isFile()) throw new Error(`${database.name} conversation unavailable`);
       // The server ends a transfer on this exact text like a Cancel (#2280).
       if (info.size > HOST_ARTIFACT_MAX_BYTES) throw new Error("Native history exceeds the bounded capture size");
       const frozen = join(root, session.threadId + ".db");
       const db = new DatabaseSync(source, { readOnly: true });
       try {
         db.exec("PRAGMA trusted_schema=OFF");
-        if (!db.prepare("SELECT 1 FROM trajectory_meta WHERE cascade_id=? LIMIT 1").get(session.nativeId)) throw new Error("Antigravity conversation identity mismatch");
+        if (!db.prepare(database.identity).get(session.nativeId)) throw new Error(`${database.name} conversation identity mismatch`);
         await backup(db, frozen);
       } finally { db.close(); }
       const parent = session.threadId === command.threadId;
@@ -472,6 +498,7 @@ async function runCapture(
     const source = opencode
       ? await exportOpenCode(session.nativeId, root, workspace, options)
       : await nativePath(
+          command,
           session.harness,
           session.threadId,
           session.nativeId,
@@ -825,6 +852,7 @@ async function runOpenCode(
   action: "export" | "import",
   arg: string,
   cwd: string,
+  root: string,
   options: CommandDispatchOptions,
 ): Promise<{ stdout: string; stderr: string }> {
   const env = {
@@ -834,8 +862,9 @@ async function runOpenCode(
   };
   // Found the way agent startup finds it: OpenCode's installer folder is often
   // off PATH, and Windows runs its .exe or .cmd (#2277).
-  const run = (args: string[]) =>
-    execPortableFile(findCliExecutable("opencode", env) ?? "opencode", args, {
+  const cli = findCliExecutable("opencode", env) ?? "opencode";
+  const run = (args: string[], command = cli) =>
+    execPortableFile(command, args, {
       cwd,
       env,
       maxBuffer: HOST_ARTIFACT_MAX_BYTES,
@@ -848,9 +877,23 @@ async function runOpenCode(
     (out) => out.stdout,
     () => "",
   );
-  return Number(/(\d+)\.\d+\.\d+/.exec(version)?.[1] ?? 1) < 2
-    ? run([action, arg])
-    : run(["session", action, "--standalone", arg]);
+  const args = Number(/(\d+)\.\d+\.\d+/.exec(version)?.[1] ?? 1) < 2
+    ? [action, arg]
+    : ["session", action, "--standalone", arg];
+  if (action !== "export" || process.platform === "win32") return run(args);
+
+  // OpenCode can exit before a large write to a pipe drains (#5395). Give
+  // stdout a private file, as Teleport from Cloud does. Pass paths as arguments.
+  const path = join(root, `opencode-${randomUUID()}.json`);
+  await writeFile(path, "", { flag: "wx", mode: 0o600 });
+  try {
+    const { stderr } = await run(["-c", 'exec "$@" > "$0"', path, cli, ...args], "/bin/sh");
+    if ((await stat(path)).size > HOST_ARTIFACT_MAX_BYTES)
+      throw new Error("Native history exceeds the bounded capture size");
+    return { stdout: await readFile(path, "utf8"), stderr };
+  } finally {
+    await rm(path, { force: true });
+  }
 }
 
 async function exportOpenCode(
@@ -863,6 +906,7 @@ async function exportOpenCode(
     "export",
     nativeId,
     workspace,
+    root,
     options,
   ).catch((error: unknown) => {
     // Too big for the buffer: the server ends the transfer on this text like a Cancel (#2280).

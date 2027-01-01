@@ -371,7 +371,7 @@ export function createDesktopBrowserBroker(args: {
     resetServer() {
       hostId = null;
       for (const lease of [...leases.values()]) revoke(lease);
-      args.manager.destroyAll();
+      void args.manager.destroyAll();
       for (const instance of instances.values()) {
         instance.threads.clear();
         instance.descriptor.generation = randomUUID();

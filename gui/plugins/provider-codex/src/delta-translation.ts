@@ -18,6 +18,7 @@ import {
   codexPluginMcpWarning,
   detectPreModelFailureHint,
   maybeWindowsSandboxWarning,
+  MCP_COMMAND_NOT_FOUND,
   popCodexRetryError,
   recoverUnparseableTurnCompletion,
   SAFE_MCP_SERVER_NAME_RE,
@@ -217,9 +218,12 @@ function translateMcpStartupFailure(
   const hasSafeName =
     typeof name === "string" && SAFE_MCP_SERVER_NAME_RE.test(name);
   const subject = hasSafeName ? `MCP server ${name}` : "An MCP server";
-  const inspectCmd = hasSafeName
-    ? `Check its setup with \`codex mcp get ${name}\` or sign in again with \`codex mcp login ${name}\``
+  let inspectCmd = hasSafeName
+    ? `Check its setup with \`codex mcp get ${name}\``
     : "See your servers with `codex mcp list`";
+  if (hasSafeName && reason !== MCP_COMMAND_NOT_FOUND) {
+    inspectCmd += ` or sign in again with \`codex mcp login ${name}\``;
+  }
   const followUp =
     name === "codex_apps"
       ? ""

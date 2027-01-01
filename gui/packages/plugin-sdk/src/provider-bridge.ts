@@ -209,6 +209,8 @@ export {
   npmGlobalInstallSource as experimental_npmGlobalInstallSource,
   npmLatestVersion as experimental_npmLatestVersion,
   planStepsPresentation as experimental_planStepsPresentation,
+  CURL_HTTPS_ONLY as experimental_CURL_HTTPS_ONLY,
+  POWERSHELL_TLS12 as experimental_POWERSHELL_TLS12,
   presentationDetail as experimental_presentationDetail,
   presentationFileName as experimental_presentationFileName,
   presentationTitle as experimental_presentationTitle,
@@ -280,7 +282,15 @@ export {
  * database. Bridges deny them to sandboxed agents, given the session's
  * `ROOM_DATA_DIR`; empty when it is unset.
  */
-export { privateDataPaths as experimental_privateDataPaths } from "@cloudroom/process-utils";
+export {
+  CLAUDE_UNSAVED_SESSIONS_DIR_NAME as experimental_claudeUnsavedSessionsDirName,
+  ensureDataPrivateDir as experimental_ensureDataPrivateDir,
+  existingDataPrivateDir as experimental_existingDataPrivateDir,
+  privateDataPaths as experimental_privateDataPaths,
+} from "@cloudroom/process-utils";
+
+/** The user's own Claude Code and Codex MCP servers for some folders, to block those a project leaves out. */
+export { listLocalMcpServers as experimental_listLocalMcpServers } from "@cloudroom/process-utils";
 
 /**
  * Linux cgroup v2 counters of the process limit (pids.max) and OOM kills.
@@ -483,7 +493,9 @@ export type {
 
 export {
   contextSnapshotSchema,
+  hasMillionContext as experimental_hasMillionContext,
   normalizeClaudeRateLimitInfo as experimental_normalizeClaudeRateLimitInfo,
+  withVersions as experimental_withVersions,
   type ContextSnapshot,
   type ContextCategory,
   type ContextEntry,

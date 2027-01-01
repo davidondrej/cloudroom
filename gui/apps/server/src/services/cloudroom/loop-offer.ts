@@ -4,6 +4,7 @@ import { z } from "zod";
 import { ApiError } from "../../errors.js";
 import type { AppDeps } from "../../types.js";
 import type { PluginService } from "../plugins/plugin-service.js";
+import { userTimeZone } from "../system/time-zone.js";
 import { lastTurn, requestUserText } from "../threads/prompt-suggestion.js";
 import { getLastThreadOutput } from "../threads/thread-data.js";
 import { clipEnds } from "../threads/thread-purpose.js";
@@ -77,7 +78,7 @@ export async function answerLoopOffer(deps: AppDeps, threadId: string, action: "
   // Gone in every window from the click on, and back if sending fails.
   save(deps, { open: null, quietUntil: action === "dismissed" ? Date.now() + 7 * DAY : quietUntil });
   if (action === "accepted") {
-    const tell = `\n${open.tell.replace("{zone}", Intl.DateTimeFormat().resolvedOptions().timeZone)}`;
+    const tell = `\n${open.tell.replace("{zone}", userTimeZone(deps.db))}`;
     await acceptThreadSendRequest(deps, {
       thread,
       payload: { input: [{ type: "text", text: open.say, mentions: [] }, { type: "text", text: tell, mentions: [], visibility: "agent-only" }], mode: "queue-if-active", fromComposer: true },

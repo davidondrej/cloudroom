@@ -108,6 +108,7 @@ export async function resolvePluginProviderEnvHealth(args: {
 export async function resolvePluginMention(args: {
   pluginId: string;
   itemId: string;
+  threadId?: string;
 }): Promise<PluginMentionResolveResult> {
   const bridge = activeBridge;
   if (!bridge) {

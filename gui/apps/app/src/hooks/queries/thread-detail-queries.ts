@@ -1,5 +1,5 @@
 import { skipToken, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import type { PendingInteraction, ThreadListEntry } from "@cloudroom/domain";
+import { waitsForOtherAgents, type PendingInteraction, type ThreadListEntry } from "@cloudroom/domain";
 import type {
   PromptHistoryResponse,
   ThreadPendingInteractionsResponse,
@@ -182,6 +182,12 @@ export function useThreadQueuedMessages(
           threadId: requireThreadId(id, "useThreadQueuedMessages"),
         }),
       queryKey: threadQueuedMessagesQueryKey(id),
+      // Reads once more when a hidden report's wait ends: a busy thread may not have taken it, and nothing else says so.
+      refetchInterval: ({ state }) => {
+        const waits = (state.data ?? []).filter(waitsForOtherAgents).map((row) => row.sendAt ?? 0);
+        const left = Math.min(...waits) - Date.now();
+        return waits.length > 0 && left > 0 ? left + 500 : false;
+      },
       refetchOnMount: options?.refetchOnMount ?? true,
       refetchOnWindowFocus: true,
       staleTime: options?.staleTime,

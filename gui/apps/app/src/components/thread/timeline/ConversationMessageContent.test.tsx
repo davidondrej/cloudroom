@@ -33,32 +33,47 @@ function threadListEntry(
 }
 
 describe("ConversationMessageContent assistant images", () => {
-  it("serves local Markdown images through the thread host-file route", () => {
-    render(
+  function reply(id: string, streaming: boolean) {
+    return (
       <MemoryRouter>
         <RouteNavigationProvider>
           <ConversationMessageContent
             role="assistant"
             attachments={null}
-            id="msg_image"
+            key={id}
+            id={id}
             threadId="thr_image"
             turnId="turn_image"
             showActions={false}
             mobileActionDisplay="overflow"
-            streaming={false}
+            streaming={streaming}
             text="![Generated diagram](/workspace/output/diagram.png)"
           />
         </RouteNavigationProvider>
-      </MemoryRouter>,
+      </MemoryRouter>
     );
+  }
 
+  it("serves local Markdown images through the thread host-file route", () => {
+    render(reply("msg_image", false));
     expect(
       screen
         .getByRole("img", { name: "Generated diagram" })
         .getAttribute("src"),
     ).toBe(
-      "/api/v1/threads/thr_image/host-files/content?path=%2Fworkspace%2Foutput%2Fdiagram.png",
+      "/api/v1/threads/thr_image/host-files/content?path=%2Fworkspace%2Foutput%2Fdiagram.png&message=msg_image",
     );
+  });
+
+  it("refreshes a reused image path between replies but keeps its URL as streaming ends", () => {
+    const src = () =>
+      screen.getByRole("img", { name: "Generated diagram" }).getAttribute("src");
+    const view = render(reply("first", true));
+    const first = src();
+    view.rerender(reply("first", false));
+    expect(src()).toBe(first);
+    view.rerender(reply("second", false));
+    expect(src()).not.toBe(first);
   });
 });
 

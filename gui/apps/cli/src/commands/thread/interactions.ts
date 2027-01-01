@@ -18,6 +18,7 @@ import {
   isUserQuestionPendingInteractionPayload,
   jsonValueSchema,
   parseExtensionKind,
+  USER_ONLY_INTERACTION_PLUGINS,
   type ApprovalPendingInteraction,
   type JsonValue,
   type PendingInteraction,
@@ -247,7 +248,10 @@ function renderPluginFormDetails(
   );
   console.log(`  Data: ${JSON.stringify(item.payload.data)}`);
   console.log(
-    `  Answer: room-cli thread interactions respond ${item.id} ${item.threadId} --value '<json>'`,
+    isPluginPendingInteraction(item) &&
+      USER_ONLY_INTERACTION_PLUGINS.has(item.origin.pluginId)
+      ? "  Answer: only the user can answer this card, in the Cloudroom app."
+      : `  Answer: room-cli thread interactions respond ${item.id} ${item.threadId} --value '<json>'`,
   );
 }
 

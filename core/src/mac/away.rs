@@ -9,7 +9,10 @@ use std::{
     sync::Mutex,
     time::{Duration, Instant},
 };
-use tokio::{sync::watch, time::timeout_at};
+use tokio::{
+    sync::{Notify, watch},
+    time::timeout_at,
+};
 
 /// Marks a refusal because the computer is away. Any other, like Mac access turned off, reaches the agent as it is.
 pub(super) const AWAY: StatusCode = StatusCode::SERVICE_UNAVAILABLE;
@@ -18,6 +21,9 @@ const TRIES: u32 = 3;
 pub(super) const ASK: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 const LATER: &str = "Continue cloud work and try again later.";
 const GAVE_UP: &str = "Cloudroom already waited for it several times in a row and this thread never reached it, so it won't wait again. Tell the user what is left to do.";
+
+/// A command its computer hasn't taken by now shows as waiting in the chat. Most are taken within a second.
+const SLOW: Duration = Duration::from_secs(3);
 
 /// Each session's failed tries in a row, and when the last one ended.
 pub(super) type Tries = Mutex<HashMap<String, (u32, Instant)>>;
@@ -29,6 +35,42 @@ pub(super) fn code(reason: &str) -> StatusCode {
         "stale" | "paired_away" | "not_connected" | "never_connected" | "disconnected" => AWAY,
         _ => StatusCode::CONFLICT,
     }
+}
+
+/// Has the chat say that a command waits for its computer (busy, asleep or reconnecting), until the computer takes it or
+/// the command ends: a `command_waiting` record each way. Never returns.
+pub(super) async fn show_wait<T>(m: &Manager, peer: Peer, taken: &Notify) -> T {
+    struct Shown<'a>(&'a Manager, String);
+    impl Shown<'_> {
+        fn tell(&self, waiting: bool) {
+            let _ = (self.0).note(&self.1, "command_waiting", json!({"waiting": waiting}));
+        }
+    }
+    impl Drop for Shown<'_> {
+        fn drop(&mut self) {
+            self.tell(false);
+        }
+    }
+    let session = (peer.1).and_then(|pid| m.harness_session(&crate::secrets::ancestors(pid)));
+    if let Some(session) = session {
+        let slow = async {
+            tokio::time::sleep(SLOW).await;
+            // A card in the chat that asks the user says so itself.
+            while m.mac.pick.has_pending(&session) {
+                tokio::time::sleep(SLOW).await;
+            }
+        };
+        let late = tokio::select! {
+            () = taken.notified() => false,
+            () = slow => true,
+        };
+        if late {
+            let shown = Shown(m, session);
+            shown.tell(true);
+            taken.notified().await;
+        }
+    }
+    std::future::pending().await
 }
 
 /// `attempts`, while the website tells the user's computers to look for this sandbox: now and every `ASK` of one try, as

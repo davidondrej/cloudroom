@@ -1,6 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import type { SkillProvider, SkillSummary } from "@cloudroom/server-contract";
+import type {
+  SkillProvider,
+  SkillSummary,
+  TeamSkill,
+} from "@cloudroom/server-contract";
 import {
   ResourceInfiniteScrollSentinel,
   useResourceInfiniteItems,
@@ -18,12 +22,14 @@ import {
   ResourceSortMenu,
   ResourceToolbar,
   ResourceDetailIncludesSection,
+  type ResourceOverflowMenuItem,
 } from "@cloudroom/shared-ui/resource-list";
 import { RoomLogo } from "@/components/ui/cloudroom-logo";
 import { Print, PrintDialog } from "@/components/plugin/PluginPrint";
 import { CreateWithTemplatesButton } from "@/components/create-via-prompt-examples";
 import { ProvenancePill } from "@/components/tools/ProvenancePill";
 import { SkillDetailView } from "@/components/tools/SkillDetailView";
+import { teamSkillBadge } from "@/components/tools/TeamSkills";
 import { TOOLS_PAGE_BAND_CLASSES } from "@/components/tools/tools-navigation";
 import {
   groupSkillCopies,
@@ -281,6 +287,7 @@ const PREFETCH_HOVER_INTENT_MS = 150;
 function SkillRow({
   group,
   skill,
+  teamSkills,
   providerRoster,
   onSelect,
   onPrefetch,
@@ -288,11 +295,13 @@ function SkillRow({
   group: SkillGroup;
   /** The copy this row opens. */
   skill: SkillSummary;
+  teamSkills: readonly TeamSkill[];
   providerRoster: ProviderRoster;
   onSelect: () => void;
   onPrefetch?: (skill: SkillSummary) => void;
 }) {
   const description = skillDescription(skill, providerRoster);
+  const teamBadge = teamSkillBadge(teamSkills, skill.name);
   const prefetchTimer = useRef<number | null>(null);
   const cancelScheduledPrefetch = () => {
     if (prefetchTimer.current === null) return;
@@ -339,6 +348,8 @@ function SkillRow({
               }
               accessibleLabel={`${skill.name} is included with ${includedPluginDescription(skill, providerRoster)}`}
             />
+          ) : teamBadge ? (
+            <ProvenancePill {...teamBadge} />
           ) : undefined
         }
         description={description}
@@ -349,8 +360,11 @@ function SkillRow({
   );
 }
 
+const NO_TEAM_SKILLS: readonly TeamSkill[] = [];
+
 interface SkillsOverviewProps {
   skills: readonly SkillSummary[];
+  teamSkills?: readonly TeamSkill[];
   providerRoster: ProviderRoster;
   isLoading: boolean;
   hasError: boolean;
@@ -369,6 +383,7 @@ type SkillsCollectionMode = "library" | "browse";
 
 export function SkillsOverview({
   skills,
+  teamSkills = NO_TEAM_SKILLS,
   providerRoster,
   isLoading,
   hasError,
@@ -523,6 +538,7 @@ export function SkillsOverview({
             key={group.id}
             group={group}
             skill={skill}
+            teamSkills={teamSkills}
             providerRoster={providerRoster}
             onSelect={() => onSelectSkill(skill)}
             onPrefetch={onPrefetchSkill}
@@ -652,6 +668,10 @@ interface SkillDetailDialogViewProps {
   /** Every agent's copy of this skill, `skill` included. */
   copies?: readonly SkillSummary[];
   onSelectCopy?: (copy: SkillSummary) => void;
+  /** Shared with or from the user's team. */
+  teamBadge?: { label: string; tooltip: string };
+  /** "Share with team" or "Stop sharing". */
+  teamItem?: ResourceOverflowMenuItem | null;
   providerRoster: ProviderRoster;
   files: readonly string[];
   selectedPath: string;
@@ -674,6 +694,8 @@ export function SkillDetailDialogView({
   skill,
   copies = [],
   onSelectCopy = () => {},
+  teamBadge,
+  teamItem = null,
   providerRoster,
   files,
   selectedPath,
@@ -702,10 +724,9 @@ export function SkillDetailDialogView({
     skill.scope === "plugin" ? providerPluginNameForSkill(skill) : null;
   const disabledReason = skillMutationDisabledReason(skill, providerRoster);
   const canEditSelectedPath = canEdit && selectedPath === "SKILL.md";
+  const canManage = canEdit || canDelete || canOpenInEditor;
   const headerActions =
-    skill.scope !== "plugin" &&
-    (canEdit || canDelete || canOpenInEditor) &&
-    !confirmingDelete ? (
+    skill.scope !== "plugin" && canManage && !confirmingDelete ? (
       <ResourceOverflowMenu
         label={`${skill.name} actions`}
         items={[
@@ -729,6 +750,7 @@ export function SkillDetailDialogView({
                 },
               ]
             : []),
+          ...(teamItem ? [teamItem] : []),
           { kind: "separator" as const },
           {
             label: "Delete",
@@ -740,6 +762,11 @@ export function SkillDetailDialogView({
           },
         ]}
       />
+    ) : teamItem && !confirmingDelete ? (
+      <ResourceOverflowMenu
+        label={`${skill.name} actions`}
+        items={[teamItem]}
+      />
     ) : null;
   return (
     <SkillDetailView
@@ -747,7 +774,8 @@ export function SkillDetailDialogView({
       title={skill.name}
       path={skill.filePath}
       titleBadge={
-        skill.scope === "room-builtin"
+        teamBadge ??
+        (skill.scope === "room-builtin"
           ? {
               label: "Cloudroom Official",
               tooltip: "Ships with Cloudroom",
@@ -783,7 +811,7 @@ export function SkillDetailDialogView({
                   ),
                   accessibleLabel: `${skill.name} is imported from ${providerLabel(skill.provider, providerRoster)}`,
                 }
-              : undefined
+              : undefined)
       }
       copies={
         copies.length > 1 ? (

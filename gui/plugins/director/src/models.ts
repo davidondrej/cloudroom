@@ -32,9 +32,9 @@ const effort = (model: Listed): ReasoningLevel => (model.supportedReasoningEffor
 const SMALL_VARIANT = /(?:^|[-_.:/\s])(mini|nano|lite)(?:$|[-_.:/\s])/i;
 const LOW_VARIANT = /(?:^|[-_.:/\s])(low|fast|batch)(?:$|[-_.:/\s])/i;
 /** Harnesses whose health check verifies a real login, not just an installed binary. */
-const VERIFIED_AUTH = new Set(["claude-code", "codex", "acp-antigravity", "acp-cursor", "pi"]);
+const VERIFIED_AUTH = new Set(["claude-code", "codex", "acp-antigravity", "acp-grok", "acp-cursor", "pi"]);
 
-export const canAutoPick = (id: string) => VERIFIED_AUTH.has(id) || id === "uncensored";
+export const AUTO_PICK: readonly string[] = [...VERIFIED_AUTH, "uncensored"];
 
 /** "anthropic/claude-opus-5.5-fast" reads as Opus 5.5; a model outside every family (or a mini/nano/lite variant) reads as null. */
 function read(model: string): { family: Family; version: number } | null {
@@ -92,7 +92,7 @@ export function checkModel(agent: { providerId: string; model: string }, lists: 
 export function pickDefaultAgent(readyProviders: readonly string[], lists: ReadonlyMap<string, readonly Listed[]>): z.infer<typeof agentSchema> | null {
   const eligible = new Map<string, Listed[]>();
   for (const id of readyProviders) {
-    if (!canAutoPick(id)) continue;
+    if (!AUTO_PICK.includes(id)) continue;
     const models = lists.get(id)?.filter((item) => !item.localOnly);
     if (models?.length) eligible.set(id, models);
   }

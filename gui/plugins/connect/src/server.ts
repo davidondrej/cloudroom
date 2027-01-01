@@ -3,6 +3,7 @@ import {
   registerServerAccess,
 } from "./server-access.js";
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
+import { z } from "zod";
 import { registerConnectCli } from "./cli.js";
 import { createKvCredentialStore } from "./credential.js";
 import { connectRpcContract, createRpcHandlers } from "./rpc.js";
@@ -21,6 +22,7 @@ import {
 
 const RELAY_CREDENTIAL_KV_KEY = "relay-credential";
 const LEGACY_CREDENTIAL_KV_KEY = "credential";
+const claimedNameSchema = z.object({ name: z.string().nullable() });
 
 function recentlyRemote(status: TunnelStatus): boolean {
   return (
@@ -80,6 +82,10 @@ export default async function plugin(room: RoomPluginApi) {
     hostResolver,
     getLoopbackBaseUrl,
     getCredential: credential,
+    naming: {
+      suggest: (input) => room.sdk.cloudroom.linkName(input),
+      claim: async (input) => claimedNameSchema.parse(await phone.call("/api/share-names", input)).name,
+    },
     log: room.log,
     onChange: publish,
   });

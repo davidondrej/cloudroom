@@ -1,4 +1,4 @@
-import { gitlabRepository } from "@cloudroom/domain";
+import { EXPERIMENT_TAG, gitlabRepository } from "@cloudroom/domain";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
@@ -6,10 +6,13 @@ import { CloudroomClient, CloudroomConnectionError, CloudroomError } from "./cli
 import { startStepRunning, type StartStep } from "./events.js";
 import { landForkCode } from "./fork.js";
 import {
+  checkoutWaits,
   copyKey,
   copyProject,
   copyRunning,
+  heartbeat,
   keyCopying,
+  localFilesNote,
   localProjectPath,
   planProjectCopy,
   planProjectCopyOrThrow,
@@ -24,13 +27,14 @@ import {
   CORE_OWN,
   CUT_SHORT,
   feature,
+  slowSandbox,
   staleOrSilent,
   STALLED,
   type Landed,
 } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { SANDBOX_PREFIX, sandboxThread, type SandboxWakeTrigger } from "./sandboxes.js";
-import { baseBranch, binding, command, commands, localTeleports, projectCopyProgress, teleportBlocked, teleportProgress, type Binding } from "./store.js";
+import { baseBranch, binding, command, commands, localTeleports, projectCopyProgress, teleportBlocked, teleportProgress, TIMED_OUT, type Binding } from "./store.js";
 
 export interface TransferHooks {
   deliver: (threadId: string) => Promise<void>;
@@ -40,6 +44,8 @@ export interface TransferHooks {
 /** Coordinates Teleport sandboxes/freezes, project copies, cut-copy recovery, and branch setup. */
 export class CloudTransfers {
   private readonly releasing = new Map<string, Promise<void>>();
+  /** When each thread's landing copy counts as stalled. A new landing, or an archive before it lands, ends it. */
+  private readonly deadlines = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(private readonly rt: CloudRuntime, private readonly hooks: TransferHooks) {}
 
@@ -171,15 +177,18 @@ export class CloudTransfers {
         throw new CloudroomConnectionError(error.message, error);
       }));
       if (create) this.hooks.progress(threadId, [{ key: "workspace", text: `Using workspace: ${workspace.path}`, status: "completed" }]);
-      if (!workspace.head) return null;
       const quoted = `'${name}'`;
       // A warm project snapshot skips the clone, so switch to the chosen base branch here.
-      const base = baseBranch(command(this.rt.host.db, `first_${threadId}`)?.input);
-      const switchBase = base ? `[ "$current" = '${base}' ] || { git fetch -q origin '${base}' && git checkout -q -B '${base}' 'origin/${base}'; } 2>/dev/null; ` : "";
+      // An experiment already downloaded the requested revision as files and has no remote.
+      const requested = baseBranch(command(this.rt.host.db, `first_${threadId}`)?.input);
+      const base = thread.originPluginId === EXPERIMENT_TAG || requested === "HEAD" ? undefined : requested;
+      if (!workspace.head) return create && base ? `Could not check out base branch ${base}. Link the project to a Git remote and push the branch first.` : null;
+      const localBase = base?.replace(/^origin\//, "");
+      const baseFailed = 4;
       // Only the branch Cloudroom's clone or snapshot checked out moves. One the agent made or checked out itself stays,
       // with its commits and any merge in progress (#1370, #1377). With no known default branch, it moves as before.
       const kept = 3;
-      const moves = `default=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null); [ -z "$default" ] || [ "$current" = "\${default#origin/}" ]${base ? ` || [ "$current" = '${base}' ]` : ""} || { printf '%s\\n' "$current"; exit ${kept}; }; `;
+      const moves = `default=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null); [ -z "$default" ] || [ "$current" = "\${default#origin/}" ]${base ? ` || [ "$current" = '${localBase}' ]` : ""} || { printf '%s\\n' "$current"; exit ${kept}; }; `;
       // A warm snapshot can hold another thread's old branch (#930). With no local changes and no upstream, the thread
       // starts its own branch from the base's fresh commit; the old branch stays. Otherwise, as when the switch would
       // overwrite an ignored file such as a copied `.env`, it is renamed, as a title change or a child's code did before.
@@ -191,9 +200,14 @@ export class CloudTransfers {
       const fetch = (ref: string) => `git fetch -q origin '${ref}' 2>/dev/null`;
       // The default branch is fetched by name, so `origin/<default>` moves too and the Diff panel compares against it.
       const fetchBase = !base ? `{ { origin_head=$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null) && git fetch -q origin "refs/heads/\${origin_head#origin/}" 2>/dev/null; } || ${fetch("HEAD")}; }` : base.startsWith("origin/") ? `{ ${fetch(`refs/heads/${base.slice(7)}`)} || ${fetch(`refs/heads/${base}`)}; }` : fetch(`refs/heads/${base}`);
-      const leftover = `case "$current" in ${own}) ;; *) { [ -z "$(git status --porcelain -uno)" ] && ! git rev-parse -q --verify "$current@{upstream}" >/dev/null && ${fetchBase} && git checkout -q --no-overwrite-ignore -b ${quoted} FETCH_HEAD 2>/dev/null; } || ${rename} ;; esac`;
+      const fromRemote = `${fetchBase} && git checkout -q --no-overwrite-ignore -b ${quoted} FETCH_HEAD 2>/dev/null`;
+      // A stale local branch, or a tag with the same name, is never the requested remote base.
+      const startBranch = base ? `${fromRemote} || exit ${baseFailed}` : `git pull -q --ff-only 2>/dev/null; git checkout -q -b ${quoted}`;
+      const leftover = `case "$current" in ${own}) ;; *) { [ -z "$(git status --porcelain -uno)" ] && ! git rev-parse -q --verify "$current@{upstream}" >/dev/null && ${fromRemote}; } || ${base ? `exit ${baseFailed}` : rename} ;; esac`;
+      // A clone tracks its selected base, even a room/ or cloudroom/ branch. An unpushed snapshot still needs the refresh above (#5264).
+      const fromRoom = base ? `if [ "$current" = '${localBase}' ] && git rev-parse -q --verify "$current@{upstream}" >/dev/null; then ${startBranch}; else ${leftover}; fi` : leftover;
       const script = create
-        ? `current=$(git symbolic-ref --quiet --short HEAD) || exit 0; case "$current" in room/*|cloudroom/*) ${leftover} ;; *) ${moves}${switchBase}git pull -q --ff-only 2>/dev/null; git checkout -q -b ${quoted} ;; esac`
+        ? `current=$(git symbolic-ref --quiet HEAD) || exit ${base ? baseFailed : 0}; current=\${current#refs/heads/}; case "$current" in room/*|cloudroom/*) ${fromRoom} ;; *) ${moves}${startBranch} ;; esac`
         // A rename moves only this thread's branch, never a leftover one setup has yet to replace.
         : `current=$(git symbolic-ref --quiet --short HEAD) || exit 0; case "$current" in ${own}${bootstrap ? `|'${bootstrap}'` : ""}) ${rename} ;; esac`;
       // One switch at a time per checkout: a retry waits for the try whose answer was lost, then finds its branch and
@@ -202,15 +216,28 @@ export class CloudTransfers {
       const result = await again((signal) => client.runOnVm({ command: `${lock}${script}\ngit symbolic-ref --quiet --short HEAD`, cwd: workspace.path }, signal));
       const branch = Buffer.from(result.stdout, "hex").toString().trim().split("\n").at(-1);
       if (branch) this.hooks.progress(threadId, [{ key: "branch", text: `Using branch: ${branch}`, status: "completed" }]);
-      if (create && result.code === kept && branch) { onKept?.(branch); return null; }
+      if (create && base && result.code === baseFailed) return `Could not check out base branch ${base}. Check the branch name and push it first.`;
+      if (create && result.code === kept && branch) {
+        onKept?.(branch);
+        return base ? `Could not check out base branch ${base}. The agent's branch ${branch} was kept. Start a new thread to use ${base}.` : null;
+      }
       // A detached checkout exits 0 with no branch to switch. A failed or killed command, or any other branch, means the
       // switch failed (#816).
-      if (!create || (result.code === 0 && (!branch || /^(room|cloudroom)\//.test(branch)))) return null;
+      if (!create || (result.code === 0 && !branch)) return null;
+      if (result.code === 0 && branch && /^(room|cloudroom)\//.test(branch)) {
+        return branch === localBase ? `Cloudroom could not switch to the thread's branch ${name}. The folder is still on the base branch ${base}.` : null;
+      }
       return `Cloudroom could not switch the folder to the thread's branch ${name}${branch ? `, so it is still on ${branch}` : ""}. Git said: ${Buffer.from(result.stderr, "hex").toString().trim().slice(-300) || `exit code ${result.code}`}`;
     } catch (error) {
       // A rename that fails never blocks the agent; the next title change retries.
       return create ? `Cloudroom could not set up the thread's branch ${name}: ${error instanceof Error ? error.message : String(error)}` : null;
     }
+  }
+
+  private clearDeadline(threadId: string, deadline: NodeJS.Timeout | undefined): undefined {
+    if (!deadline || this.deadlines.get(threadId) !== deadline) return;
+    clearTimeout(deadline);
+    this.deadlines.delete(threadId);
   }
 
   /** What a new thread's project copy does once it lands: the thread's own branch, a fork's or child's code, its start
@@ -221,12 +248,18 @@ export class CloudTransfers {
     const stop = new AbortController();
     // Branch setup retries only while its read and a full Git switch still fit before the deadline (#2023).
     const retries = marked && workspace ? AbortSignal.timeout(COPY_DEADLINE - 5.5 * 60_000) : undefined;
+    const epoch = this.rt.epoch;
+    clearTimeout(this.deadlines.get(threadId));
     const deadline = marked && workspace ? setTimeout(() => void (stop.abort(), marked).then(() => {
+      if (this.deadlines.get(threadId) !== deadline) return;
+      this.deadlines.delete(threadId);
+      if (epoch !== this.rt.epoch) return;
       // A copy still paused because its plan never ran (#1040) fails with its own error, card included.
       const parked = projectCopyProgress(this.rt.host.db, threadId);
       if (final === undefined && parked?.phase === "waiting" && parked.error) return this.unplannedFailed(last, threadId, workspace, parked.error);
       return this.filesState(last, threadId, workspace, final ?? `failed: ${STALLED}`, true);
     }), COPY_DEADLINE).unref() : undefined;
+    if (deadline) this.deadlines.set(threadId, deadline); else this.deadlines.delete(threadId);
     const land = async (error?: string, current = client, partial?: string) => {
       if (files) this.hooks.progress(threadId, [{ key: "files", status: error ? "failed" : "completed" }]);
       const finish = async (failure?: string | null) => {
@@ -234,8 +267,8 @@ export class CloudTransfers {
         // write missed, say while the sandbox slept.
         const late = !failure && stop.signal.aborted;
         final = failure ? `failed: ${failure}` : "ready"; last = current;
-        if (!marked || !workspace) return clearTimeout(deadline);
-        await marked.then(() => writeFilesState(current, workspace, final!, late)).then(() => clearTimeout(deadline),
+        if (!marked || !workspace) return this.clearDeadline(threadId, deadline);
+        await marked.then(() => writeFilesState(current, workspace, final!, late)).then(() => this.clearDeadline(threadId, deadline),
           (err: unknown) => this.rt.host.warn("Could not save the project copy state for `room-cli files wait`", err, { threadId }));
       };
       const missing = error ?? partial;
@@ -265,7 +298,7 @@ export class CloudTransfers {
   /** Copies a new thread's project. If its sandbox sleeps or drops mid-copy (say, the usage cap paused it), the copy waits
    *  and restarts on the thread's next connection, up to 3 times, instead of failing. */
   copy(client: CloudroomClient, job: ProjectCopyJob, landed: Landed, after?: Promise<void>, tries = 0): void {
-    copyProject(this.rt.host.deps, client, job, (error, partial) => {
+    copyProject(this.rt.host.deps, client, { ...job, codeLink: () => this.rt.sandboxes.codeLink(job.threadId, job.repository!, job.branch) }, (error, partial) => {
       // A copy that falls short shows no error card, so the log is where we see how often it happens.
       if (error ?? partial) this.rt.host.warn("Cloud project copy fell short", error ?? partial, { threadId: job.threadId });
       return landed(error, client, partial);
@@ -274,6 +307,66 @@ export class CloudTransfers {
       // Reconnecting finds the sandbox's new address, or that it sleeps; the copy resumes once a stream connects.
       this.rt.detach(job.threadId);
     } : undefined);
+  }
+
+  /** Starts a new thread's planned copy, or says why there is none. A plan still running (`inTime`) is saved as
+   *  `uploading` meanwhile, so the agent hears files are coming and an app restart plans it again. */
+  landPlan(threadId: string, client: CloudroomClient, planned: ProjectCopyJob | Error | null | Promise<ProjectCopyJob | Error | null>, landed: Landed, firstSent: Promise<void>, forkCode: boolean, workspace: string | null = null): void {
+    const { deps } = this.rt.host, report = (phase: "uploading" | "waiting" | "complete" | "error", error?: string) => reportProjectCopy(deps, threadId, { phase, completed: 0, total: 0, ...(error ? { error } : {}) });
+    if (planned instanceof Promise) {
+      const epoch = this.rt.epoch, project = this.rt.host.getThread(threadId)?.projectId;
+      reportProjectCopy(deps, threadId, { phase: "uploading", completed: 0, total: 0, planning: true });
+      // While this computer plans, `room-cli files wait` can tell that it went offline (#2168). A full copy then beats itself.
+      const deadline = this.deadlines.get(threadId);
+      const beat = workspace && !forkCode ? heartbeat(client, workspace) : undefined, quiet = () => clearInterval(beat);
+      void planned.then((job) => {
+        const late = this.latePlan(threadId, epoch, project, client, workspace, deadline, forkCode || job instanceof Error);
+        if (!late) return quiet();
+        const full = !(job instanceof Error) && Boolean(job?.clone || job?.copyAll);
+        // An `.env`-only copy saves no progress of its own.
+        if (full) quiet(); else if (!(job instanceof Error)) report("complete");
+        this.landPlan(threadId, late, job, (...args) => landed(...args).finally(quiet), firstSent, forkCode);
+        if (projectCopyProgress(this.rt.host.db, threadId)?.phase !== "waiting") return;
+        // The sandbox was too slow (#1040): a connected stream says it answers now, else its next connection goes on.
+        quiet();
+        this.resumeConnected(threadId);
+      }).catch((error: unknown) => { quiet(); this.rt.host.warn("Cloud project copy did not land", error, { threadId }); });
+      return;
+    }
+    if (planned && !(planned instanceof Error)) return this.copy(client, forkCode ? { ...planned, forkCode } : planned, landed, firstSent);
+    if (!planned) return void landed(undefined, client);
+    // Like any failed copy, the card shows only for a project with no folder on the Mac; otherwise only the agent
+    // is told, and pulls what it needs (docs/scopes/sandboxes.md, David, 2026-10-13).
+    const macPath = localProjectPath(deps, this.rt.host.getThread(threadId)?.projectId ?? "");
+    const unplanned = `The copy could not start: ${planned.message}`.slice(0, 500) + (macPath ? ` ${localFilesNote(macPath)}` : "");
+    this.rt.host.warn("Cloud project copy could not be planned", planned, { threadId });
+    // A sandbox too slow to answer in time gets one more try when the thread's stream connects, like a copy the app
+    // cut off (#1040). The error is kept, so that try fails as this one would have. A fork's code can't wait for it.
+    if (!forkCode && slowSandbox(planned, TIMED_OUT)) return report("waiting", unplanned);
+    if (!macPath) report("error", unplanned);
+    else if (projectCopyProgress(this.rt.host.db, threadId)?.phase === "uploading") report("complete");
+    void landed(unplanned, client);
+  }
+
+  /** The client a plan that took too long lands with now, or none: its thread is gone or moved, or the copy waits, and is
+   *  planned again on the next connection. `anyway`: a fork's code or a plan's error lands without a connected stream. */
+  private latePlan(threadId: string, epoch: number, project: string | undefined, client: CloudroomClient, workspace: string | null, deadline: NodeJS.Timeout | undefined, anyway: boolean): CloudroomClient | undefined {
+    const thread = this.rt.host.getThread(threadId);
+    if (epoch !== this.rt.epoch || !thread || thread.deletedAt) return this.clearDeadline(threadId, deadline);
+    if (thread.projectId !== project) {
+      // The new project brought its own copy. This one's folder stays as it is.
+      if (workspace) void this.filesState(client, threadId, workspace, `failed: ${CUT_SHORT}`, true);
+      return this.clearDeadline(threadId, deadline);
+    }
+    // Another copy took over meanwhile.
+    if (!projectCopyProgress(this.rt.host.db, threadId)?.planning) return undefined;
+    // The sandbox may have slept, or changed its address, since the plan began.
+    const live = this.liveClient(threadId) ?? (anyway ? client : undefined);
+    if (live && !thread.archivedAt && !this.copyBusy(threadId)) return live;
+    this.pauseCutCopy(threadId);
+    // Don't wake an archived sandbox. Its next connection after Undo resumes a waiting copy, with a deadline of its own.
+    if (thread.archivedAt) { this.clearDeadline(threadId, deadline); this.rt.detach(threadId); }
+    return undefined;
   }
 
   /** During an outage, continues a Cloud thread from its older copy instead of waiting (ADR 20261113-202742). */
@@ -363,19 +456,37 @@ export class CloudTransfers {
     this.copy(client, { ...paused.job, resumed: true }, paused.landed, undefined, paused.tries);
   }
 
+  /** The client of a thread's connected stream: its sandbox is awake at that address. */
+  private liveClient(threadId: string): CloudroomClient | undefined {
+    const entry = this.rt.peek(threadId);
+    return entry?.stream?.connected ? entry.streamClient : undefined;
+  }
+
+  /** Goes on with a waiting copy when the thread's stream is connected already, so no new connection would. */
+  resumeConnected(threadId: string): void {
+    const live = this.liveClient(threadId);
+    if (live) this.resumeCopy(threadId, live);
+  }
+
+  /** A thread moved to another project: the old one's copy warning, or a copy it was still planning, no longer shows. */
+  clearOldCopy(threadId: string): void {
+    const old = projectCopyProgress(this.rt.host.db, threadId);
+    if (old?.warning || old?.planning) reportProjectCopy(this.rt.host.deps, threadId, { phase: "complete", completed: 0, total: 0 });
+  }
+
   /** A copy the last app run cut off before it landed waits as paused, and resumeCopy plans it again once the thread's
    *  stream connects (#106), a move's too (#1970). A copy still running in this app is left alone. */
   pauseCutCopy(threadId: string): void {
-    const phase = projectCopyProgress(this.rt.host.db, threadId)?.phase;
+    const { phase, planning } = projectCopyProgress(this.rt.host.db, threadId) ?? {};
     if ((phase === "cloning" || phase === "uploading") && !copyRunning(threadId) && this.copyTarget(threadId)) {
-      reportProjectCopy(this.rt.host.deps, threadId, { phase: "waiting", completed: 0, total: 0 });
+      reportProjectCopy(this.rt.host.deps, threadId, { phase: "waiting", completed: 0, total: 0, ...(planning ? { planning } : {}) });
     }
   }
 
   /** Plans a copy the last app run cut off again, once the thread's stream connects (#106). An empty folder gets the copy
    *  and branch a new thread gets, but no fork's or child's code, which would replace whatever the agent did meanwhile:
    *  the agent is told. A folder that already has files may hold the agent's work, so it only gets missing `.env` files,
-   *  and the copy ends as cut short. */
+   *  and the copy ends as cut short. A project template whose plan never finished still gets its branch, and is ready. */
   private async resumeCutCopy(threadId: string, client: CloudroomClient): Promise<void> {
     const saved = binding(this.rt.host.db, threadId);
     const target = this.copyTarget(threadId);
@@ -386,7 +497,7 @@ export class CloudTransfers {
       return;
     }
     // Set for a new thread's copy that was never planned (#1040): it fails instead, as it would have at once.
-    const unplanned = projectCopyProgress(this.rt.host.db, threadId)?.error;
+    const { error: unplanned, planning } = projectCopyProgress(this.rt.host.db, threadId) ?? {};
     // Stopping the service, or archiving or deleting the thread, while the plan runs leaves its folder alone.
     const epoch = this.rt.epoch;
     const ended = () => { const thread = this.rt.host.getThread(threadId); return epoch !== this.rt.epoch || !thread || Boolean(thread.archivedAt || thread.deletedAt); };
@@ -396,12 +507,13 @@ export class CloudTransfers {
       const key = copyKey(sandboxThread(saved.coreUrl), workspace);
       const plan = target.moved ? { localPath: target.moved, teleport: true, resumed: true } : { branch: baseBranch(input) };
       const job = await planProjectCopyOrThrow(this.rt.host.deps, client, threadId, workspace, {
-        key, ...plan, ...(unplanned ? { signal: AbortSignal.timeout(30_000) } : {}),
+        key, ...plan, ...(unplanned ? { timeout: () => 30_000 } : {}),
       }).catch((error: unknown) => {
         if (!unplanned || keyCopying(key) || this.copyBusy(threadId) || ended()) throw error;
         this.unplannedFailed(client, threadId, workspace, unplanned);
         return undefined;
       });
+      const full = Boolean(job?.clone || job?.copyAll), template = Boolean(planning && !target.moved && !full && await checkoutWaits(client, workspace));
       if (job === undefined || ended()) return;
       // A move, or another copy, that started meanwhile brings its own.
       if (this.copyBusy(threadId) || this.copyTarget(threadId)?.workspace !== workspace) return;
@@ -411,12 +523,16 @@ export class CloudTransfers {
         reportProjectCopy(this.rt.host.deps, threadId, { phase: "complete", completed: 0, total: 0 });
         return void this.filesState(client, threadId, workspace, `failed: ${CUT_SHORT}`, true);
       }
-      if (job && (job.clone || job.copyAll)) {
+      if (full || template) {
         // Only a first copy cut off before its fork's or child's code landed lost that code; a move's or a retry's never had it.
-        const lost = startStepRunning(this.rt.host.db, threadId, "fork") ? "The app restarted while copying the source thread's code, so it was not copied." : undefined;
+        const lost = startStepRunning(this.rt.host.db, threadId, "fork") ? "The copy was cut off before the source thread's code arrived, so it was not copied." : undefined;
         if (lost) this.hooks.progress(threadId, [{ key: "fork", status: "failed" }]);
-        const landed = this.landing(threadId, client, null, true, workspace, this.filesState(client, threadId, workspace, "copying"));
-        this.copy(client, job, (error, current, partial) => landed(error, current, lost ?? partial));
+        const landed = this.landing(threadId, client, null, full, workspace, this.filesState(client, threadId, workspace, "copying"));
+        const land: Landed = (error, current, partial) => landed(error, current, lost ?? partial);
+        // An `.env`-only copy saves no progress of its own.
+        if (template) reportProjectCopy(this.rt.host.deps, threadId, { phase: "complete", completed: 0, total: 0 });
+        if (job) this.copy(client, job, land);
+        else void land();
         return;
       }
       reportProjectCopy(this.rt.host.deps, threadId, { phase: "complete", completed: 0, total: 0 });

@@ -106,13 +106,16 @@ export type ClaudeSuggestedPermissionUpdate = z.infer<
 
 type ToolFileAccessClass = "read" | "write" | "read_write";
 
+/** Tools that reach files. None gets a session rule for the whole tool. Monitor and PowerShell run shell commands, as Bash does. */
 const FILE_TOOL_CLASS = new Map<string, ToolFileAccessClass>([
   ["Bash", "read_write"],
   ["Edit", "write"],
   ["Glob", "read"],
   ["Grep", "read"],
   ["LS", "read"],
+  ["Monitor", "read_write"],
   ["NotebookEdit", "write"],
+  ["PowerShell", "read_write"],
   ["Read", "read"],
   ["Write", "write"],
 ]);

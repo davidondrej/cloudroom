@@ -7,6 +7,7 @@ import type { PromptBoxHandle } from "@/components/promptbox/PromptBoxInternal";
 import { usePromptVoice } from "@/components/promptbox/usePromptVoice";
 import { appToast } from "@/components/ui/app-toast";
 import { transcribeVoiceInput } from "@/lib/net/voice";
+import { useAudioInputDevicePreference } from "@/lib/settings/preferences";
 import { getPromptDraftAccessor } from "./usePromptDraftStorage";
 import {
   deleteVoiceRecording,
@@ -35,11 +36,6 @@ vi.mock("@/components/ui/app-toast", () => ({
     success: vi.fn(),
     warning: vi.fn(),
   },
-}));
-
-vi.mock("@/lib/settings/preferences", async (original) => ({ ...(await original<object>()),
-  buildAudioInputConstraints: vi.fn(() => ({ audio: true })),
-  useAudioInputDevicePreferenceValue: vi.fn(() => null),
 }));
 
 vi.mock("@/lib/voice-recording-backup", () => ({
@@ -383,6 +379,26 @@ describe("useVoiceInput", () => {
     ).not.toHaveBeenCalled();
     expect(voice.promptBox.insertTextAtCursor).not.toHaveBeenCalled();
     expect(voice.result.current.state).toBe("recording");
+  });
+
+  it.each([
+    ["OverconstrainedError", "Selected microphone was not found"],
+    ["NotAllowedError", "Microphone permission denied"],
+  ])("explains a saved mic failure on %s", async (name, description) => {
+    const [, selectMic] = renderHook(useAudioInputDevicePreference).result.current;
+    act(() => selectMic("usb-headset"));
+    const getUserMedia = vi.mocked(navigator.mediaDevices.getUserMedia);
+    getUserMedia.mockRejectedValueOnce(new DOMException("", name));
+    const voice = renderThreadVoice();
+    await act(() => voice.result.current.start());
+    act(() => selectMic(null));
+
+    expect(getUserMedia).toHaveBeenCalledWith({
+      audio: { deviceId: { exact: "usb-headset" } },
+    });
+    expect(appToast.error).toHaveBeenCalledWith("Voice input failed", {
+      description,
+    });
   });
 
   it("closes the mic if the user switches threads while it is opening", async () => {

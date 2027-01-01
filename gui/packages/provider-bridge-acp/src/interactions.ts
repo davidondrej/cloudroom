@@ -27,7 +27,7 @@ import {
 } from "./tool-classification.js";
 import {
   extractAcpContentText,
-  type AcpPermissionOptionKind,
+  type AcpPermissionOption,
   type AcpToolCallUpdateEvent,
   type AcpToolKind,
 } from "./wire.js";
@@ -196,29 +196,32 @@ function extractPermissionReason(
   );
 }
 
+type OfferedOption = Pick<AcpPermissionOption, "kind" | "name">;
+
+/** The option behind "Allow for session". Most agents' "Allow always" outlives the session: Cursor saves the program
+ *  (every `node` command, in every folder) to its own settings. So only an option whose name says session counts,
+ *  and an agent with any other wording gets only Allow once. */
+export function findAcpSessionOption<T extends OfferedOption>(
+  options: readonly T[],
+): T | undefined {
+  return options.find(
+    ({ kind, name }) => kind === "allow_always" && /\bsession\b/iu.test(name),
+  );
+}
+
 export function buildAcpApprovalDecisions(
-  options: readonly { kind: AcpPermissionOptionKind }[],
+  options: readonly OfferedOption[],
 ): PendingInteractionApprovalDecision[] {
-  let hasAllowOnce = false;
-  let hasAllowAlways = false;
-  let hasReject = false;
-  for (const option of options) {
-    if (option.kind === "allow_once") {
-      hasAllowOnce = true;
-    } else if (option.kind === "allow_always") {
-      hasAllowAlways = true;
-    } else if (
-      option.kind === "reject_once" ||
-      option.kind === "reject_always"
-    ) {
-      hasReject = true;
-    }
-  }
+  const hasAllowOnce = options.some(({ kind }) => kind === "allow_once");
+  const hasSessionOption = findAcpSessionOption(options) !== undefined;
+  const hasReject = options.some(
+    ({ kind }) => kind === "reject_once" || kind === "reject_always",
+  );
   const out: PendingInteractionApprovalDecision[] = [];
   if (hasAllowOnce) {
     out.push("allow_once");
   }
-  if (hasAllowAlways) {
+  if (hasSessionOption) {
     out.push("allow_for_session");
   }
   if (hasReject) {
@@ -229,7 +232,9 @@ export function buildAcpApprovalDecisions(
 
 export function buildAcpPermissionInteractionPayload(args: {
   toolCall: PermissionToolCallContext | undefined;
-  options: readonly { kind: AcpPermissionOptionKind }[];
+  /** Never read from the agent's own fields: this card shows nothing else it asks for. */
+  plan?: string | undefined;
+  options: readonly OfferedOption[];
   cwd?: string | undefined;
   classifyToolCall?: DialectClassifier | undefined;
   streamedArgsTitle?: string | undefined;
@@ -237,8 +242,25 @@ export function buildAcpPermissionInteractionPayload(args: {
 }): PendingInteractionPayload {
   const { toolCall } = args;
   const pathOptions: AcpToolCallPathOptions = { cwd: args.cwd };
-  const availableDecisions = buildAcpApprovalDecisions(args.options);
-  const reason = extractPermissionReason(toolCall);
+  const sessionOption = findAcpSessionOption(args.options);
+  const offer = {
+    reason: extractPermissionReason(toolCall),
+    availableDecisions: buildAcpApprovalDecisions(args.options),
+    ...(sessionOption ? { sessionGrantLabel: sessionOption.name } : {}),
+  };
+
+  if (toolCall && args.plan !== undefined) {
+    return {
+      kind: "approval",
+      subject: {
+        kind: "plan",
+        itemId: toolCall.toolCallId,
+        plan: args.plan,
+        planFilePath: null,
+      },
+      ...offer,
+    };
+  }
 
   const operation = toolCall
     ? resolvePermissionOperation(
@@ -262,8 +284,7 @@ export function buildAcpPermissionInteractionPayload(args: {
         writeScope: resolveAcpFileChangeWriteScope(scopePaths),
         sessionGrant: null,
       },
-      reason,
-      availableDecisions,
+      ...offer,
     };
   }
 
@@ -278,8 +299,7 @@ export function buildAcpPermissionInteractionPayload(args: {
         actions: [{ type: "unknown", command: operation.command }],
         sessionGrant: null,
       },
-      reason,
-      availableDecisions,
+      ...offer,
     };
   }
 
@@ -290,8 +310,7 @@ export function buildAcpPermissionInteractionPayload(args: {
       pathOptions,
       args.classifyToolCall,
     ),
-    reason,
-    availableDecisions,
+    ...offer,
   };
 }
 

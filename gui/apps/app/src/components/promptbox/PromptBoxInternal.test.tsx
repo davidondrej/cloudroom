@@ -5286,6 +5286,14 @@ describe("PromptBoxInternal fast mode command", () => {
     expect(neon?.map(({ name }) => name)).toEqual(["neon"]);
     await neon?.[0]?.onSelect();
     expect(selectModel).toHaveBeenLastCalledWith({ providerId: "acp-antigravity", model: "gemini-4-neon" });
+    for (const [models, model] of [
+      [["grok-4.7"], "grok-4.7"],
+      [["grok-4.7", "grok-5-beta", "composer-2.5"], "grok-5-beta"],
+      [["grok-5-beta", "grok-5"], "grok-5"],
+    ] as const) {
+      await promptModelShortcuts(execution, { providerId: "acp-grok", models })?.[0]?.onSelect();
+      expect(selectModel).toHaveBeenLastCalledWith({ providerId: "acp-grok", model });
+    }
     execution.provider.options.push({ value: "codex", label: "Codex" });
     const modelShortcuts = promptModelShortcuts(execution, { providerId: "claude-code", models: ["claude-opus-5[1m]", "claude-opus-5-5[1m]", "claude-fable-5-2"] });
     expect(modelShortcuts?.map(({ name }) => name)).toEqual(["fable", "opus"]);

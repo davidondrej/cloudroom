@@ -4,6 +4,7 @@ import {
   type AntigravityCloudDialogMode,
 } from "@/components/AntigravityCloudLogin";
 import { useAntigravityCloud } from "@/lib/antigravity-cloud";
+import { formatElapsed } from "@/lib/display/download";
 import {
   ClaudeConnectionButton,
   useClaudeConnection,
@@ -387,7 +388,7 @@ function CloudLogin({
   }
   return (
     <Check
-      label={`${provider.displayName} runs in the Cloud with this ${COMPUTER}'s login`}
+      label={`${provider.displayName} runs in the Cloud with ${provider.id === "acp-grok" ? "Cursor" : `this ${COMPUTER}`}'s login`}
     />
   );
 }
@@ -447,11 +448,6 @@ function useCliJob(hostId: string | null, providerId: string) {
 }
 
 const JOB_VERB = { install: "Installing", update: "Updating" } as const;
-
-function formatElapsed(ms: number): string {
-  const seconds = Math.max(0, Math.floor(ms / 1000));
-  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-}
 
 /** A slow download behind a bare spinner looks frozen: say what runs and for how long. */
 function CliJobNote({
@@ -611,22 +607,26 @@ function FailedNote({
   hostId,
   provider,
   status,
+  notInstalled,
 }: {
   hostId: string | null;
   provider: ProviderInfo;
-  status: ProviderCliStatus | undefined;
+  status?: ProviderCliStatus;
+  notInstalled: boolean;
 }) {
   const { busy, failure } = useCliJob(hostId, provider.id);
-  const issue =
-    status === undefined
-      ? null
-      : buildProviderCliIssue({ provider: provider.id, status });
-  if (busy || failure === null || failure.issueFingerprint !== issue?.fingerprint)
-    return null;
+  if (busy || failure === null) return null;
+  // A failed install refreshes status and can change which version is known.
+  if (notInstalled) {
+    if (failure.action !== "install") return null;
+  } else {
+    const issue = status && buildProviderCliIssue({ provider: provider.id, status });
+    if (failure.issueFingerprint !== issue?.fingerprint) return null;
+  }
   return (
     <button
       type="button"
-      aria-label={`View ${provider.displayName} update log`}
+      aria-label={`View ${failure.logDialogState.title}`}
       className="shrink-0 text-xs font-semibold text-destructive hover:underline"
       onClick={() => openProviderCliInstallLog(failure.logDialogState)}
     >
@@ -635,12 +635,15 @@ function FailedNote({
   );
 }
 
-const SIGNS_OUT = new Set(["claude-code", "codex", "acp-cursor"]);
+const SIGNS_OUT = new Set(["claude-code", "codex", "acp-cursor", "acp-grok"]);
+/** Cursor and Grok Build run on one account: one login and one list of accounts. */
+const TWIN: Record<string, string> = { "acp-cursor": "acp-grok", "acp-grok": "acp-cursor" };
 /** Agents with several accounts, on Settings → Agents → Accounts (the Accounts plugin). */
 const HAS_ACCOUNTS = new Set([
   "claude-code",
   "codex",
   "acp-cursor",
+  "acp-grok",
   "acp-antigravity",
 ]);
 
@@ -683,6 +686,7 @@ function ProviderMenu({
   onOpenAntigravityCloud,
   provider,
   showCloud,
+  twin,
 }: {
   canRemove: boolean;
   children?: ReactNode;
@@ -692,6 +696,8 @@ function ProviderMenu({
   onOpenAntigravityCloud: (mode: AntigravityCloudDialogMode) => void;
   provider: ProviderInfo;
   showCloud: boolean;
+  /** The other agent in use on the same login. */
+  twin: ProviderInfo | undefined;
 }) {
   const navigate = useNavigate();
   const action = useAgentAction(onDone);
@@ -818,13 +824,13 @@ function ProviderMenu({
           <DropdownMenuItem
             variant="destructive"
             disabled={!canRemove}
-            onSelect={() => (signsOut ? setConfirm("remove") : run("remove"))}
+            onSelect={() => (signsOut && !twin ? setConfirm("remove") : run("remove"))}
           >
             <Icon name="Trash2" />
             <span className="flex min-w-0 flex-col">
               <span>Remove from Cloudroom</span>
               <span className="truncate text-xs text-muted-foreground">
-                {signsOut ? "Signs out and hides it" : "Hides it from new threads"}
+                {signsOut && !twin ? "Signs out and hides it" : "Hides it from new threads"}
               </span>
             </span>
           </DropdownMenuItem>
@@ -843,6 +849,8 @@ function ProviderMenu({
               : `Disconnect ${name}?`
           }
           description={`Signs ${name} out on this ${COMPUTER}, including in Terminal, removes its Cloud login, and removes any accounts you added.${
+            twin ? ` ${twin.displayName} uses the same login, so it signs out too.` : ""
+          }${
             confirm === "remove"
               ? " It also disappears from new threads. Add it back from this list anytime."
               : " Connect again anytime."
@@ -876,6 +884,7 @@ interface ProviderRowProps {
   showCloud: boolean;
   state: SystemProviderState | undefined;
   status: ProviderCliStatus | undefined;
+  twin: ProviderInfo | undefined;
   cloudWarning?: string;
 }
 
@@ -954,6 +963,7 @@ function ProviderRow({
   showCloud,
   state,
   status: hostStatus,
+  twin,
 }: ProviderRowProps) {
   const status = hostStatus && withAutoUpdateSetting(
     hostStatus, generalSettings.providerAutoUpdate?.includes(provider.id) ?? false,
@@ -1003,6 +1013,7 @@ function ProviderRow({
       onOpenAntigravityCloud={onOpenAntigravityCloud}
       provider={provider}
       showCloud={showCloud}
+      twin={twin}
     >
       {pi && auto}
       {pi && pi.step !== "update" && status?.needsUpdate && status.installAction && (
@@ -1030,7 +1041,7 @@ function ProviderRow({
           current={status?.currentVersion ?? null}
           latest={status?.latestVersion ?? null}
         />
-        <FailedNote hostId={hostId} provider={provider} status={status} />
+        <FailedNote hostId={hostId} provider={provider} status={status} notInstalled={notInstalled} />
         <CliJobNote hostId={hostId} provider={provider} />
         {!provider.available ? <SettingsBadge>Unavailable</SettingsBadge> : null}
         {isDefault ? <SettingsBadge>Default</SettingsBadge> : null}
@@ -1095,12 +1106,14 @@ function NotInstalledRow({
   onDone,
   onOpenAntigravityCloud,
   showCloud,
+  twin,
 }: {
   hostId: string;
   installable: InstallableProvider;
   onDone: () => void;
   onOpenAntigravityCloud: (mode: AntigravityCloudDialogMode) => void;
   showCloud: boolean;
+  twin: ProviderInfo | undefined;
 }) {
   const { busy, startInstall } = useCliJob(hostId, provider.id);
   return (
@@ -1113,6 +1126,7 @@ function NotInstalledRow({
         <span className="min-w-0 truncate font-medium text-muted-foreground">
           {provider.displayName}
         </span>
+        <FailedNote hostId={hostId} provider={provider} notInstalled />
         <CliJobNote hostId={hostId} provider={provider} />
       </span>
       <Cells
@@ -1134,6 +1148,7 @@ function NotInstalledRow({
             onOpenAntigravityCloud={onOpenAntigravityCloud}
             provider={provider}
             showCloud={showCloud}
+            twin={twin}
           />
         }
         status={
@@ -1260,6 +1275,9 @@ export function ProvidersSettingsSection({
   const providers = allProviders.filter(
     (provider) => isInstalled(provider) && !hidden.has(provider.id) && !notOffered(provider.id),
   );
+  // Only when known to be installed: Remove signs out without it, so it must ask first.
+  const twinOf = (id: string) =>
+    providers.find((other) => other.id === TWIN[id] && cliStatus?.[other.id]?.installed);
   const defaultProviderId =
     generalSettings.defaultProviderId ?? allProviders[0]?.id ?? null;
   const statesQuery = useSystemProviderStates({
@@ -1402,6 +1420,7 @@ export function ProvidersSettingsSection({
                   showCloud={showCloud}
                   state={states.get(provider.id)}
                   status={cliStatus?.[provider.id]}
+                  twin={twinOf(provider.id)}
                 />
               ))}
             </SortableSettingsRowList>
@@ -1438,6 +1457,7 @@ export function ProvidersSettingsSection({
                     onDone={refreshStates}
                     onOpenAntigravityCloud={setAntigravityDialog}
                     showCloud={showCloud}
+                    twin={twinOf(entry.provider.id)}
                   />
                 ))}
               </SettingsRowList>

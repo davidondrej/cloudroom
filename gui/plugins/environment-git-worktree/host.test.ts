@@ -1370,7 +1370,7 @@ describe("worktree host entry", () => {
             noPrompt: true,
           }),
         ).rejects.toThrow(
-          /^git fetch --quiet --no-recurse-submodules origin [^]*prompts disabled/u,
+          /^git fetch --quiet --no-recurse-submodules --end-of-options origin [^]*prompts disabled/u,
         );
         expect(await readFile(log, "utf8")).toBe("fixture-store get\n");
       } finally {

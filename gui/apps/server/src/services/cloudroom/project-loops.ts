@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, realpath, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { getAppSettings, getProject } from "@cloudroom/db";
-import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
+import { isExperiment, PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { ensureDataTempDir } from "@cloudroom/process-utils";
 import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
@@ -13,29 +13,34 @@ import { envRefusal, cloudRepository, localFiles, localProjectPath, pack, projec
 
 type Deps = Pick<AppDeps, "db" | "hub" | "config">;
 // The web's limit for a loop's packed .env files (web/lib/cloud-start.ts ENV_LIMIT).
-const ENV_LIMIT = 256_000;
+const ENV_LIMIT = 256_000 / 4 * 3; // Packed bytes before base64 encoding.
 
 /** A project's .env files on this Mac, packed like a Cloud thread's copy: base64 of a .tgz. Empty when the folder has
  *  none, or when they are other projects' secrets (#1120), so a copy saved before is replaced; null when there is no folder
- *  or it can't be read, so nothing replaces the loops' saved copy. */
-export async function packedEnv(root: string | undefined, repository: string | null, dataDir: string): Promise<string | null> {
+ *  or it can't be read, so nothing replaces the loops' saved copy. Listed and packed from the folder's real path,
+ *  resolved once, so a folder swapped for a link meanwhile sends nothing (`pack`). */
+export async function packedEnv(root: string | undefined, repository: string | null, dataDir: string, secrets?: string[]): Promise<string | null> {
   if (!root) return null;
   if (envRefusal(root, repository)) return "";
-  const files = await localFiles(root, "env").catch(() => null);
-  if (files === null) return null;
+  const top = await realpath(root).catch(() => null);
+  const files = top === null ? null : await localFiles(top, "env").catch(() => null);
+  if (top === null || files === null) return null;
   if (!files.length) return "";
   const dir = await mkdtemp(join(ensureDataTempDir(dataDir), "cloudroom-loop-env-"));
   try {
-    await pack(root, files, join(dir, "env.tgz"));
-    const env = (await readFile(join(dir, "env.tgz"))).toString("base64");
-    if (env.length > ENV_LIMIT) throw new ApiError(400, "cloud_automation", "The project's .env files are too large to copy (over 190 KB).");
-    return env;
+    const archive = join(dir, "env.tgz");
+    if (!(await pack(top, files, archive)).packed.length) return "";
+    if ((await stat(archive)).size > ENV_LIMIT) {
+      if (secrets && (!secrets.includes(".env") || isExperiment(secrets))) return null;
+      throw new ApiError(400, "cloud_automation", "The project's .env files are too large to copy (over 190 KB).");
+    }
+    return (await readFile(archive)).toString("base64");
   } finally { await rm(dir, { recursive: true, force: true }); }
 }
 
 /** What a Cloud loop made from a project needs, which a Cloud thread start sends too (ADR 20261101-004659): its GitHub repo,
  *  folder, .env files, and the app's system prompt and guards. The website adds the agent. */
-export async function projectLoopSettings(deps: Deps, projectId: string, vps: boolean, model?: string): Promise<Record<string, unknown>> {
+export async function projectLoopSettings(deps: Deps, projectId: string, vps: boolean, model?: string, secrets?: string[]): Promise<Record<string, unknown>> {
   const project = getProject(deps.db, projectId);
   if (!project) throw new ApiError(404, "cloud_automation", "Project not found.");
   const root = localProjectPath(deps, project.id);
@@ -43,7 +48,7 @@ export async function projectLoopSettings(deps: Deps, projectId: string, vps: bo
   const repository = cloudRepository(await projectRemote(deps, project, root));
   if (!repository) throw new ApiError(400, "cloud_automation", "This project needs a GitHub or GitLab.com remote. Create its Cloud loop from a Cloud thread in it instead.");
   const settings = getAppSettings(deps.db), systemPrompt = cloudroomSystemPrompt(deps.db, "cloud", { vps });
-  const env = await packedEnv(root, repository, deps.config.dataDir);
+  const env = await packedEnv(root, repository, deps.config.dataDir, secrets);
   const autoCompactWindow = await resolveClaudeAutoCompactWindowForCloud("loop", projectId, model ?? "", () => {});
   return {
     repository, workspace: workspaceId(project.id), folder: workspaceName(project.name), project_name: project.name,

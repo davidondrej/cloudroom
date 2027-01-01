@@ -36,6 +36,11 @@ import {
   type ProvisionWorkspaceArgs,
 } from "@cloudroom/host-workspace";
 import type { Logger } from "@cloudroom/logger";
+import {
+  sanitizeInheritedChildProcessEnv,
+  withoutSecureTransportCurl,
+} from "@cloudroom/process-utils";
+import { withoutBridgeRuntimeEnv } from "@cloudroom/provider-bridge-protocol/bridge-kit";
 import { captureEnvironmentHookScripts } from "./environment-hook-scripts.js";
 import { runSetupScript } from "./environment-lifecycle-script.js";
 import { summarizeError } from "./error-utils.js";
@@ -126,6 +131,7 @@ export interface EnsureEnvironmentArgs {
 
 export interface RuntimeManagerOptions {
   bridgeBundleDir?: AgentRuntimeOptions["bridgeBundleDir"];
+  providerEnv?: AgentRuntimeOptions["providerEnv"];
   createRuntime?: (options: AgentRuntimeOptions) => AgentRuntime;
   dataDir?: string;
   dataDirSkillsRootPath?: string | null;
@@ -369,7 +375,7 @@ export class RuntimeManager {
   private readonly createRuntime;
   private readonly hostWatcher;
   private readonly provisionWorkspace;
-  private readonly workspacePathExists;
+  readonly workspacePathExists;
   private baseShellEnv: ShellEnvMap;
   private providerUserEnv: Record<string, string>;
 
@@ -577,26 +583,37 @@ export class RuntimeManager {
   async reapIdleProviderSessions(
     args: RuntimeManagerReapIdleProviderSessionsArgs,
   ): Promise<RuntimeManagerReapIdleProviderSessionsResult> {
-    const reapedSessions: RuntimeManagerReapIdleProviderSessionsResult["reapedSessions"] =
-      [];
-    for (const entry of this.readyEntries()) {
-      const slot = this.slots.get(entry.environmentId);
-      const result = await entry.runtime.reapIdleProviderSessions({
-        ...args,
-        runThreadExclusive: (threadId, work) =>
-          this.enqueueThreadControl(threadId, () => {
-            if (slot?.threadRetentions.has(threadId)) return null;
-            return work();
-          }),
-      });
-      for (const session of result.reapedSessions) {
-        reapedSessions.push({
-          ...session,
-          environmentId: entry.environmentId,
+    const outcomes = await Promise.allSettled(
+      this.readyEntries().map(async ({ environmentId, runtime }) => {
+        const slot = this.slots.get(environmentId);
+        const { reapedSessions } = await runtime.reapIdleProviderSessions({
+          ...args,
+          runThreadExclusive: (threadId, work) =>
+            this.enqueueThreadControl(threadId, () => {
+              if (slot?.threadRetentions.has(threadId)) return null;
+              return work();
+            }),
         });
-      }
-    }
-    return { reapedSessions };
+        return reapedSessions.map((session) => ({ ...session, environmentId }));
+      }),
+    );
+    return {
+      reapedSessions: outcomes.flatMap((outcome) =>
+        outcome.status === "fulfilled" ? outcome.value : [],
+      ),
+    };
+  }
+
+  /** What a bridge gives its Codex, without a thread's own tags: a pooled one serves many threads. */
+  getCodexPoolEnv(): NodeJS.ProcessEnv {
+    const shellEnv = this.getShellEnv();
+    return withoutBridgeRuntimeEnv(
+      withoutSecureTransportCurl({
+        ...sanitizeInheritedChildProcessEnv({ env: process.env }),
+        ...deriveProviderProcessEnv(shellEnv, this.providerUserEnv),
+        ROOM_SERVER_URL: shellEnv.ROOM_SERVER_URL,
+      }),
+    );
   }
 
   async ensureEnvironment(args: EnsureEnvironmentArgs): Promise<RuntimeEntry> {
@@ -822,10 +839,14 @@ export class RuntimeManager {
       this.pruneSlotIfEmpty(slot);
     }
 
-    for (const entry of readyToShutdown) {
-      await entry.runtime.shutdown();
-    }
+    // Together: each waits for its agents' CLIs to exit, often up to 1 s, and quitting the app waits for all of them.
+    // One that fails must not cut the others short.
+    await Promise.allSettled([
+      ...readyToShutdown.map((entry) => entry.runtime.shutdown()),
+      this.shutdownProviderMaintenanceRuntime(),
+    ]);
     await Promise.allSettled(pendingSettlements);
+    // One that a request started meanwhile.
     await this.shutdownProviderMaintenanceRuntime();
     await this.stopSkillsWatcher();
     this.stopSkillsWatcher = NOOP_STOP_WATCHER;
@@ -1334,6 +1355,7 @@ export class RuntimeManager {
       additionalWorkspaceWriteRoots,
       ...(args.skillConfig ? { skillRoots: args.skillConfig.skillRoots } : {}),
       ...(providerEnv ? { env: providerEnv } : {}),
+      providerEnv: this.options.providerEnv,
       shellEnv,
       threadStorageRootPath: this.options.threadStorageRootPath ?? undefined,
       bridgeBundleDir: this.options.bridgeBundleDir,

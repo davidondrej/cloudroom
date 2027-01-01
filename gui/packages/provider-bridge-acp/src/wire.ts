@@ -414,9 +414,6 @@ const permissionOptionKindSchema = z.enum([
   "reject_once",
   "reject_always",
 ]);
-export type AcpPermissionOptionKind = z.infer<
-  typeof permissionOptionKindSchema
->;
 
 const permissionOptionSchema = z
   .object({

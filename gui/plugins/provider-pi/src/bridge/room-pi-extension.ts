@@ -1,21 +1,5 @@
-import { checkCommand } from "@cloudroom/plugin-sdk/internal/command-guard";
-
-/** Uncensored takes at most 10 images and a 4.5 MiB body, but Pi resends every image a thread has read (#3829).
- *  Swaps the oldest images for a note until the request fits. Core's pi-context.ts does the same for Cloud. */
-export function fitUncensoredRequest(payload: unknown): void {
-  const messages = (payload as { messages?: unknown } | null)?.messages;
-  if (!Array.isArray(messages)) return;
-  const images: Record<string, unknown>[] = messages.flatMap((message) =>
-    Array.isArray(message?.content) ? message.content.filter((part: { type?: unknown } | null) => part?.type === "image_url") : []);
-  let left = images.length, bytes = Buffer.byteLength(JSON.stringify(payload));
-  for (const part of images) {
-    if (left-- <= 10 && bytes <= 4 * 1024 * 1024) return;
-    bytes -= JSON.stringify(part).length;
-    delete part.image_url;
-    Object.assign(part, { type: "text", text: "[Earlier image omitted to fit Uncensored's request limit.]" });
-    bytes += JSON.stringify(part).length;
-  }
-}
+import { checkCommandSource } from "@cloudroom/plugin-sdk/internal/command-guard";
+import { fitImages, summarizeFromCache } from "../../../../../core/src/runtime/pi-requests.mjs";
 
 /** Pi's extension registerProvider() ignores top-level compat; each model must carry it.
  *  Returns `${provider.id}/${model.id}` keys whose window was shrunk mid-thread (#4372). */
@@ -147,7 +131,7 @@ function isLoopbackEndpoint(baseUrl: unknown): boolean {
   }
 }
 
-/** Drops reasoning_effort for local servers, whose templates reject values like "medium"; Ollama keeps "none" (think=false). */
+/** Drops reasoning_effort for local servers, whose templates reject values like "medium"; Ollama and LM Studio keep "none" (thinking off). */
 export function stripLocalReasoningEffort(
   payload: unknown,
   model: unknown,
@@ -156,7 +140,9 @@ export function stripLocalReasoningEffort(
   const body = payload as Record<string, unknown>;
   if (
     body.reasoning_effort === "none" &&
-    (model as { provider?: unknown } | null)?.provider === "ollama"
+    ["ollama", "lmstudio", "lm-studio"].includes(
+      String((model as { provider?: unknown } | null)?.provider),
+    )
   )
     return;
   delete body.reasoning_effort;
@@ -927,8 +913,9 @@ export function fitLocalCompaction(
 }
 
 export const ROOM_PI_EXTENSION_SOURCE = String.raw`
-const inspectCloudroomCommand = (${checkCommand.toString()});
-const fitUncensoredRequest = (${fitUncensoredRequest.toString()});
+const inspectCloudroomCommand = (${checkCommandSource("bash")});
+const fitImages = (${fitImages.toString()});
+const summarizeFromCache = (${summarizeFromCache.toString()});
 const registerLocalProviders = (${registerLocalProviders.toString()});
 const registerCloudroomProvider = (${registerCloudroomProvider.toString()});
 const isLocalPiModel = (${isLocalPiModel.toString()});
@@ -1112,14 +1099,16 @@ export default function bbExtension(pi) {
   registerCloudroomProvider(pi, process.env.ROOM_PI_CLOUDROOM_PROVIDER);
   const toolsFile = process.env.PI_BB_TOOLS_FILE;
   const config = toolsFile ? JSON.parse(readFileSync(toolsFile, "utf8")) : { tools: [], commandGuardEnabled: true };
-  const tools = config.tools;
-  const guardEnabled = config.commandGuardEnabled !== false;
+  const tools = Array.isArray(config?.tools) ? config.tools : [];
+  const guardEnabled = config?.commandGuardEnabled !== false;
   // Pi repairs partial JSON as it streams. Never execute a local tool on a guessed argument.
   const argumentsByIndex = new Map();
   const incompleteCalls = new Set();
   let consecutiveLengthContinues = 0;
   let thinkingOff = false;
   let brokenToolCalls = 0;
+  // The request to our own model that is out now, and the last one it answered. Compaction repeats that one.
+  let sent, answered;
   pi.on("input", () => {
     consecutiveLengthContinues = 0;
     thinkingOff = false;
@@ -1160,6 +1149,11 @@ export default function bbExtension(pi) {
   // local failures before the generic HTTP 500 retry policy sees them.
   pi.on("message_end", ({ message }, ctx) => {
     if (message.role === "assistant" && message.stopReason !== "error") brokenToolCalls = 0;
+    if (sent && message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted") {
+      const { input, output, cacheRead, cacheWrite } = message.usage, prompt = input + cacheRead + cacheWrite;
+      // Only a prompt that mostly came from the cache is sure to be there again.
+      answered = cacheRead * 2 > prompt ? { ...sent, tokens: prompt + output } : undefined;
+    }
     if (message.role !== "assistant" || message.stopReason !== "error" || !isLocalPiModel(ctx.model)) return;
     const error = message.errorMessage ?? "";
     let errorMessage;
@@ -1190,7 +1184,12 @@ export default function bbExtension(pi) {
     }
   });
   pi.on("before_provider_request", (event, ctx) => {
-    if (ctx?.model?.provider === "uncensored") fitUncensoredRequest(event.payload);
+    sent = undefined;
+    const provider = ctx?.model?.provider;
+    if (provider === "uncensored" || provider === "cloudroom") {
+      fitImages(event.payload, provider);
+      sent = { payload: event.payload, leaf: ctx.sessionManager.getLeafId(), provider, model: ctx.model.id, at: Date.now() };
+    }
     if (isLocalPiModel(ctx?.model)) {
       stripLocalReasoningEffort(event.payload, ctx.model);
       fitLocalMaxTokens(event.payload, ctx.model);
@@ -1233,8 +1232,9 @@ export default function bbExtension(pi) {
 
   // Pi may cut right after messages the model never answered, such as a big paste, and summarize them unread. Cut before
   // them, or not at all. A failed or stopped reply is no answer, nor is a cut-off one Pi is about to retry.
-  pi.on("session_before_compact", ({ preparation, branchEntries, customInstructions, reason, willRetry }, ctx) => {
-    if (!isLocalPiModel(ctx.model)) return;
+  pi.on("session_before_compact", (event, ctx) => {
+    const { preparation, branchEntries, customInstructions, reason, willRetry } = event;
+    if (!isLocalPiModel(ctx.model)) return summarizeFromCache(answered, event, ctx);
     const messages = branchEntries.filter(({ type, message }) => type === "message" && !["error", "aborted"].includes(message.stopReason));
     if (willRetry && messages.at(-1)?.message.role === "assistant") messages.pop();
     const first = messages[messages.findLastIndex(({ message }) => message.role !== "user") + 1];
@@ -1250,6 +1250,7 @@ export default function bbExtension(pi) {
     }
   });
   pi.on("session_compact", (_event, ctx) => {
+    answered = undefined;
     if (ctx?.model?.provider && ctx?.model?.id) {
       reducedWindowModels.delete(ctx.model.provider + "/" + ctx.model.id);
     }

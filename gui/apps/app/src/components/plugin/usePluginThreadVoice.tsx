@@ -4,7 +4,10 @@ import type { ExperimentalThreadVoice } from "@cloudroom/plugin-sdk";
 import { WaveformVisualizer } from "@/components/promptbox/WaveformVisualizer";
 import { useSendThreadMessage } from "@/hooks/mutations/thread-runtime-mutations";
 import { useThread } from "@/hooks/queries/thread-queries";
-import { usePromptDraftStorage } from "@/hooks/usePromptDraftStorage";
+import {
+  holdPendingPromptMessage,
+  usePromptDraftStorage,
+} from "@/hooks/usePromptDraftStorage";
 import { saveVoiceText, useUnsentVoice } from "@/hooks/useUnsentVoice";
 import { useVoiceInput, type TranscriptDelivery } from "@/hooks/useVoiceInput";
 import { recordFeatureUse } from "@/lib/feature-usage";
@@ -32,7 +35,7 @@ export function usePluginThreadVoice({
     () => ({ kind: "thread" as const, projectId, threadId }),
     [projectId, threadId],
   );
-  const { restoreFailedSend } = usePromptDraftStorage(draftScope);
+  const { storageKey, restoreFailedSend } = usePromptDraftStorage(draftScope);
   const { mutateAsync: sendMessage } = useSendThreadMessage();
   const [sentAt, setSentAt] = useState<number | null>(null);
   const [isRefused, setIsRefused] = useState(false);
@@ -49,6 +52,8 @@ export function usePluginThreadVoice({
         return;
       }
       if (signal.aborted) return;
+      const submittedDraft = { ...emptyPromptDraftState(), text };
+      const releasePending = holdPendingPromptMessage(storageKey, submittedDraft);
       try {
         await sendMessage({
           id: threadId,
@@ -56,14 +61,16 @@ export function usePluginThreadVoice({
           mode: "queue-if-active",
           requestId: crypto.randomUUID(),
         });
+        releasePending();
         setSentAt(Date.now());
       } catch (error) {
+        releasePending();
         setIsRefused(true);
         // Kept in the thread like any message that didn't send, so nothing the user said is lost.
-        restoreFailedSend(
-          { ...emptyPromptDraftState(), text },
-          { cleared: true, refused: isDefiniteRejection(error) },
-        );
+        restoreFailedSend(submittedDraft, {
+          cleared: true,
+          refused: isDefiniteRejection(error),
+        });
         showMutationErrorToast({
           error,
           fallbackMessage: "Failed to send message",
@@ -71,7 +78,7 @@ export function usePluginThreadVoice({
         });
       }
     },
-    [draftScope, isCloud, label, restoreFailedSend, sendMessage, threadId],
+    [draftScope, isCloud, label, restoreFailedSend, sendMessage, storageKey, threadId],
   );
 
   const recordingMeta = useMemo(

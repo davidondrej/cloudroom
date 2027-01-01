@@ -114,11 +114,18 @@ it.each([
       JSON.stringify({ accessToken: "t", refreshToken: "", expiresAt: null }),
     );
   const profile = ["machine", "machine-own", "machine-cloud"].includes(target) ? "pa" : null;
+  // B, and Cursor C in the joined row, have no saved login on this computer.
   await bb.storage.kv.set("accounts:v1", [
     { ...account("a"), profile },
     account("b"),
+    ...(target === "joined"
+      ? [{ ...account("c"), provider: "acp-cursor" }]
+      : []),
   ]);
-  await bb.storage.kv.set("order:v1", { "claude-code": ["a", "b"] });
+  await bb.storage.kv.set("order:v1", {
+    "claude-code": ["a", "b"],
+    "acp-cursor": ["c"],
+  });
   await plugin(bb);
   if (target === "started-cloud") {
     await harness.emitThreadEvent("thread.active", {
@@ -133,13 +140,14 @@ it.each([
     });
   status = "active";
   await harness.callRpc("accounts.use", { provider: "claude-code", id: "b" });
-  // A message joining the running turn asks for the env again; the turn stays on A.
+  // A message joining the running turn asks for the env again; the turn stays on A, so B's and C's missing logins
+  // don't stop it (#1190).
+  const turn = { threadId: "t", projectId: "p", hostId: "h" };
   if (target === "joined")
-    await harness.resolveProviderEnv("claude-code", {
-      threadId: "t",
-      projectId: "p",
-      hostId: "h",
-    });
+    for (const provider of ["claude-code", "acp-cursor"])
+      await expect(harness.resolveProviderEnv(provider, turn)).resolves.toEqual(
+        [],
+      );
   await harness.emitThreadEvent(
     "turn.failed",
     makeTurnFailedEvent({
@@ -154,6 +162,61 @@ it.each([
   expect(Object.keys((await bb.storage.kv.get("limits:v1")) ?? {})).toEqual(
     limited,
   );
+  // Once the turn ends, a new one on B or C stops instead.
+  status = "idle";
+  if (target === "joined")
+    for (const provider of ["claude-code", "acp-cursor"])
+      await expect(harness.resolveProviderEnv(provider, turn)).rejects.toThrow(
+        "can't be read",
+      );
+});
+
+it.each([true, false])("a Cloud Claude limit leaves the selected local login healthy (saw start: %s)", async (sawStart) => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-cloud-"));
+  dirs.push(dataDir);
+  const thread = makeThreadResponse({ id: "t", providerId: "claude-code", executionTarget: "cloud" });
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "accounts",
+    dataDir,
+    sdk: { threads: { get: async () => thread } },
+  });
+  await fs.writeFile(path.join(dataDir, ".claude.json"), JSON.stringify({
+    oauthAccount: { emailAddress: "local@example.com" },
+  }));
+  await bb.storage.kv.set("accounts:v1", [account("added")]);
+  await bb.storage.kv.set("mac-login:v1", true);
+  await bb.storage.kv.set("order:v1", { "claude-code": ["local", "added"] });
+  await bb.storage.kv.set("cloud:v1", "added");
+  const reset = Date.now() + 3 * 86_400_000;
+  vi.stubEnv("CLAUDE_CONFIG_DIR", dataDir);
+  vi.stubGlobal("fetch", async () => new Response(null, { status: 503 }));
+  try {
+    await plugin(bb);
+    if (sawStart) await harness.emitThreadEvent("thread.active", { thread });
+    await harness.emitThreadEvent("turn.failed", makeTurnFailedEvent({
+      threadId: thread.id,
+      errorInfo: { category: "rate-limit", providerCode: "cloud_plan_limit", httpStatusCode: 429 },
+      rateLimits: {
+        providerId: "claude-code",
+        kind: "subscription-window",
+        status: "blocked",
+        windows: [{ providerKey: "seven_day", label: null, status: "blocked", resetsAtMs: reset }],
+        reachedReason: "seven_day",
+        overageStatus: null,
+        overageReason: null,
+      },
+    }));
+    expect(await harness.callRpc("accounts.list", { provider: "claude-code" })).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: "local", inUse: true, limitedUntil: null }),
+        expect.objectContaining({ id: "added", limitedUntil: reset }),
+      ]),
+    );
+  } finally {
+    await harness.dispose();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
 });
 
 it(
@@ -1191,7 +1254,7 @@ it.each(["added", "local"])("reconciles %s Claude warnings on Reload", async (lo
     await bb.storage.kv.set("accounts:v1", [
       { ...account("added"), profile: "added", plan: "pro", tier: "pro" },
     ]);
-    await bb.storage.kv.set("cloud:v1", "added");
+    await bb.storage.kv.set("cloud:v1", login);
     await bb.storage.kv.set("order:v1", {
       "claude-code": login === "local" ? ["local", "added"] : ["added", "local"],
     });
@@ -1514,6 +1577,104 @@ it("This Mac's Codex bars read this computer's own login, never the saved accoun
   } finally {
     await harness.dispose();
     vi.unstubAllEnvs();
+  }
+});
+
+// A Local Codex turn on an added account can fail on a token OpenAI stopped accepting: a check reads the login that
+// turn used, and the Cloudroom service renews it on a 401 (#4704). Plan limits, other failures, restarts, Cloud
+// threads, and This Mac aren't checked. The thread is read once, as before.
+it("a failed Local Codex turn checks the added account it ran on", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+  dirs.push(dataDir);
+  let executionTarget: "local" | "cloud" = "local",
+    inUse = true;
+  let reads = 0;
+  const codexAccounts = vi.fn(async (_input: { action: string }) => ({
+    signedIn: true,
+    accounts: [
+      {
+        id: "w",
+        name: null,
+        email: "w@example.com",
+        plan: "Go",
+        inUse,
+        error: null,
+        credits: null,
+        windows: [],
+      },
+    ],
+  }));
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "accounts",
+    dataDir,
+    sdk: {
+      threads: {
+        get: async ({ threadId }: { threadId: string }) => {
+          reads++;
+          return makeThreadResponse({
+            id: threadId,
+            providerId: "codex",
+            executionTarget,
+          });
+        },
+      },
+      cloudroom: { codexAccounts },
+      plugins: { callRpc: async () => null },
+    },
+  });
+  const fail = async (
+    category:
+      | "stream-disconnected"
+      | "rate-limit"
+      | "unauthorized"
+      | "context-window-exceeded",
+    interruptionReason: "host-daemon-restarted" | null = null,
+    httpStatusCode: number | null = null,
+  ) => {
+    codexAccounts.mockClear();
+    reads = 0;
+    await harness.emitThreadEvent(
+      "turn.failed",
+      makeTurnFailedEvent({
+        threadId: "t",
+        errorInfo: { category, providerCode: null, httpStatusCode },
+        interruptionReason,
+      }),
+    );
+    return codexAccounts.mock.calls.flatMap(([input]) =>
+      input.action === "check" ? [input] : [],
+    );
+  };
+  const turn = () =>
+    harness.resolveProviderEnv("codex", {
+      threadId: "t",
+      projectId: "p",
+      hostId: "h",
+    });
+  try {
+    await plugin(bb);
+    await harness.callRpc("accounts.list", { provider: "codex" });
+    await turn();
+    expect(await fail("stream-disconnected")).toEqual([
+      { action: "check", id: "w" },
+    ]);
+    expect(await fail("unauthorized")).toHaveLength(1);
+    expect(reads).toBe(1);
+    expect(await fail("rate-limit")).toHaveLength(0);
+    expect(await fail("context-window-exceeded")).toHaveLength(0);
+    expect(await fail("unauthorized", "host-daemon-restarted")).toHaveLength(0);
+    expect(await fail("stream-disconnected", null, 500)).toHaveLength(0);
+    executionTarget = "cloud";
+    expect(await fail("unauthorized")).toHaveLength(0);
+    executionTarget = "local";
+    // Switched to This Mac after the turn began: the turn's own login is checked, and the next turn's isn't.
+    inUse = false;
+    await harness.callRpc("accounts.list", { provider: "codex" });
+    expect(await fail("unauthorized")).toEqual([{ action: "check", id: "w" }]);
+    await turn();
+    expect(await fail("unauthorized")).toHaveLength(0);
+  } finally {
+    await harness.dispose();
   }
 });
 

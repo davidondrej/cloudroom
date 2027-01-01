@@ -1,5 +1,6 @@
 import { prependOlderTimelineRows } from "@cloudroom/client-core";
 import {
+  cloudGitEnvironmentId,
   describeThreadInterruption,
   resolveEnvironmentMergeBaseBranch,
   type Environment,
@@ -531,9 +532,24 @@ export function registerShowCommand(
           return cachedEnv;
         };
 
+        // A Cloud thread's Git answers under an ID made from its own, and it compares with its default branch.
+        const cloudGitId =
+          thread.executionTarget === "cloud"
+            ? cloudGitEnvironmentId(threadId)
+            : null;
+        const cloudBase = async (environmentId: string): Promise<string> => {
+          const res = await sdk.environments.status({ environmentId });
+          return res.outcome === "available"
+            ? res.workspace.branch.defaultBranch
+            : "main";
+        };
+
         const resolveMergeBase = async (override?: string): Promise<string> => {
           const branch =
-            override ?? resolveEnvironmentMergeBaseBranch(await getEnv());
+            override ??
+            (cloudGitId
+              ? await cloudBase(cloudGitId)
+              : resolveEnvironmentMergeBaseBranch(await getEnv()));
           if (!branch) {
             throw new Error(
               "Thread environment does not have a merge base branch",
@@ -552,9 +568,10 @@ export function registerShowCommand(
         }
 
         let gitDiff: GitDiffOutcome | undefined;
-        if (opts.gitDiff && thread.environmentId) {
+        const gitId = cloudGitId ?? thread.environmentId;
+        if (opts.gitDiff && gitId) {
           const query = await buildDiffQuery(opts, resolveMergeBase);
-          gitDiff = await loadGitDiff(sdk, thread.environmentId, query);
+          gitDiff = await loadGitDiff(sdk, gitId, query);
         }
 
         const envId = thread.environmentId;
@@ -710,7 +727,7 @@ export function registerShowCommand(
     .action(
       action(async (id: string | undefined, opts: LogFlags) => {
         const threadId = requireThreadIdOrSelf(id, opts);
-        const sdk = createCliRoomSdk(getUrl(), CLI_READ_TIMEOUT_MS);
+        const sdk = createCliRoomSdk(getUrl(), CLI_READ_TIMEOUT_MS, "room-cli");
         const fmt = resolveLogFormat(opts);
 
         if (opts.all && opts.limit !== undefined) {
@@ -802,6 +819,7 @@ export function registerShowCommand(
           const res = await createCliRoomSdk(
             getUrl(),
             CLI_READ_TIMEOUT_MS,
+            "room-cli",
           ).threads.output({ threadId });
           if (outputJson(opts, res)) return;
           console.log(res.output || "(no output)");

@@ -166,6 +166,7 @@ export function assertHumanClick(context: HumanClickReader): void {
 export function assertUserClick(
   deps: Pick<ServerAppDeps, "config">,
   context: HumanClickReader & Parameters<typeof getGateAuthKind>[0],
+  message = "Only the user can answer this card, in the Cloudroom app.",
 ): void {
   if (
     getGateAuthKind(context) === "machine" ||
@@ -176,7 +177,7 @@ export function assertUserClick(
     throw new ApiError(
       403,
       "invalid_request",
-      "Only the user can answer this card, in the Cloudroom app.",
+      message,
     );
   }
 }
@@ -554,26 +555,30 @@ export function installHumanClick(
       !verifier.enabled ||
       approved.has(context.req.raw) ||
       verifier.verify(header, method, path) ||
-      // A signed-in phone or other Mac may change Mac/Thread access, manage the VPS, answer an app-only card (GPU) or its team's setup script, or double a sandbox's memory, nothing else.
+      // A signed-in phone or other Mac may change Mac/Thread access, manage the VPS, answer an app-only card (GPU) or its team's setup script, share or copy its team's API keys, or give a sandbox more memory, CPUs or disk, nothing else.
       // The relay runs in this process; a machine on the relay is not a person.
       ((action === "mac-access" ||
         action === "thread-access" ||
         action === "cloud-vps" ||
         action === "interaction-respond" ||
-        action === "memory-offer" ||
-        action === "team-script") &&
+        action === "resize-offer" ||
+        action === "team-script" ||
+        action === "team-skill-add" ||
+        action === "team-key") &&
         getGateAuthKind(context) === "session" &&
         deps.callerProofs.isInternal(context.req.header(CALLER_TOKEN_HEADER)));
     context.set(HUMAN_CLICK_CONTEXT_KEY, human);
-    // Mac and Thread access, interaction responses, and memory offers check for themselves: only raising either access, an app-only card, or an offer needs a click.
+    // Mac and Thread access, interaction responses, and resize offers check for themselves: only raising either access, an app-only card, or an offer needs a click.
     if (
       human ||
       action === null ||
       action === "mac-access" ||
       action === "thread-access" ||
       action === "interaction-respond" ||
-      action === "memory-offer" ||
-      action === "team-script"
+      action === "resize-offer" ||
+      action === "team-script" ||
+      action === "team-skill-add" ||
+      action === "team-key"
     )
       return next();
     // The app's own click failed: it didn't start this server.

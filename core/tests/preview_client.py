@@ -1,6 +1,8 @@
 """Browser-facing preview regressions. Real HTTP/Unix sockets; no SSH or production access."""
+import base64
 import concurrent.futures
 import contextlib
+import ctypes
 import hashlib
 from http.server import BaseHTTPRequestHandler
 import http.client
@@ -23,6 +25,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 import uuid
+from xml.etree import ElementTree
 
 spec = importlib.util.spec_from_file_location('preview', Path(__file__).parents[1] / 'src/preview/client.py')
 preview = importlib.util.module_from_spec(spec)
@@ -74,7 +77,7 @@ class PreviewTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         sock = Path(self.directory.name) / 'upstream.sock'
         self.upstream = UnixServer(str(sock), App)
-        self.tunnel = SimpleNamespace(socket_path=sock, generation='test-generation', closed=False, reuse=True,
+        self.tunnel = SimpleNamespace(socket_path=sock, generation='test-generation', closed=False, reuse=True, relay=False, probe=None,
             process=SimpleNamespace(poll=lambda: None), connections=set(), connections_lock=threading.Lock())
         self.server = preview.Server(('127.0.0.1', 0), preview.Proxy)
         self.server.authority = f'p3000-test.localhost:{self.server.server_port}'
@@ -92,7 +95,7 @@ class PreviewTests(unittest.TestCase):
             return response.status, response.getheaders(), response.read()
 
     def test_browser_path_streaming_upload_and_readiness(self):
-        self.assertTrue(preview.Tunnel.healthy(self.tunnel))  # HEAD 405 still proves transport works.
+        self.assertTrue(preview.Tunnel.healthy(self.tunnel)[0])  # HEAD 405 still proves transport works.
         self.assertEqual(self.request()[2], b'ok')
         self.assertEqual(self.request('GET', '/events')[2], b'data: 0\n\ndata: 1\n\ndata: 2\n\n')
         body = b'x' * 131072
@@ -130,7 +133,7 @@ class PreviewTests(unittest.TestCase):
             connection.request('HEAD', '/')
             self.assertEqual(connection.getresponse().status, 405)
         self.server.RequestHandlerClass = App
-        self.assertFalse(preview.Tunnel.healthy(self.tunnel))
+        self.assertFalse(preview.Tunnel.healthy(self.tunnel)[0])
 
     def test_another_app_on_ipv6_loopback_moves_the_preview(self):
         # Browsers try ::1 first for *.localhost, so an app there would get the preview's browser traffic (#837).
@@ -146,9 +149,9 @@ class PreviewTests(unittest.TestCase):
                 with contextlib.closing(http.client.HTTPConnection(host, port, timeout=5)) as connection:
                     connection.request('GET', '/', headers={'Host': self.tunnel.server.authority})
                     self.assertEqual(connection.getresponse().read(), b'ok')
-            self.assertTrue(preview.Tunnel.healthy(self.tunnel))
+            self.assertTrue(preview.Tunnel.healthy(self.tunnel)[0])
             self.tunnel.servers[1].RequestHandlerClass = App  # A broken IPv6 listener is not ready.
-            self.assertFalse(preview.Tunnel.healthy(self.tunnel))
+            self.assertFalse(preview.Tunnel.healthy(self.tunnel)[0])
 
     def test_slow_http_does_not_block_other_browser_requests(self):
         with concurrent.futures.ThreadPoolExecutor() as pool:
@@ -334,11 +337,12 @@ class UpstreamTimeoutTests(unittest.TestCase):
         # #1798: the relay in front of a user's VPS answers the upgrade with 400, then a plain 200, so the report must
         # say "Tunnel unavailable", not "Cloud HTTP server unavailable". Core's own 409 still means the app is down.
         # #2016: no answer, or a 101 with no app answer back yet (a stalled sandbox), is the tunnel's too.
-        rows = [({'websocket': 400, 'cloudroom-tunnel': 200}, True, False),
-                ({'websocket': 409}, False, True),
-                ({'websocket': None}, True, False),
-                ({'websocket': 101}, True, False)]
-        for answers, refused, down in rows:
+        # #3896: each says where it stopped. A 400 tries a real WebSocket handshake (`frames`) before cloudroom-tunnel.
+        rows = [({'websocket': 400, 'frames': 400, 'cloudroom-tunnel': 200}, True, False, 'the tunnel request got HTTP 200'),
+                ({'websocket': 409}, False, True, 'the tunnel request got HTTP 409'),
+                ({'websocket': None}, True, False, 'the tunnel request failed before any answer'),
+                ({'websocket': 101}, True, False, 'the tunnel opened, but nothing came back within 10 s')]
+        for answers, refused, down, failure in rows:
             with self.subTest(answers=answers), socket.create_server(('127.0.0.1', 0)) as listener, \
                     tempfile.TemporaryDirectory(prefix='cr-preview-') as folder:
                 def answer():
@@ -346,20 +350,94 @@ class UpstreamTimeoutTests(unittest.TestCase):
                         client, _ = listener.accept()
                         with client:
                             head = client.recv(4096).decode()
-                            code = answers[head.split('Upgrade: ', 1)[1].split('\r\n', 1)[0]]
+                            code = answers['frames' if 'Sec-WebSocket-Key' in head else head.split('Upgrade: ', 1)[1].split('\r\n', 1)[0]]
                             if code:
                                 client.sendall(f'HTTP/1.1 {code} X\r\nContent-Length: 0\r\n\r\n'.encode())
                 threading.Thread(target=answer, daemon=True).start()
                 core = SimpleNamespace(url=f'http://127.0.0.1:{listener.getsockname()[1]}', headers={})
-                relay = preview.Relay(core, 3000, 'device', Path(folder) / 'relay.sock')
+                relay, attempt = preview.Relay(core, 3000, 'device', Path(folder) / 'relay.sock'), preview.Attempt()
                 try:
                     if 101 in answers.values():
-                        relay.open()[0].close()
+                        relay.open(attempt)[0].close()
                     else:
-                        self.assertRaises(OSError, relay.open)
-                    self.assertEqual((relay.refused, relay.down), (refused, down))
+                        self.assertRaises(OSError, relay.open, attempt)
+                    self.assertEqual((not attempt.answered, relay.down, attempt.stage), (refused, down, failure))
                 finally:
                     relay.terminate()
+        # Only the probe's own tunnel counts: a browser's kept tunnel that ends while the probe's handshake waits doesn't
+        # change what status says. The probe goes around the relay's listener, so a stopped listener or a missing socket
+        # file is never ready, and a relay whose socket can't bind leaves nothing behind.
+        real = socket.create_connection
+        with socket.create_server(('127.0.0.1', 0)) as listener, tempfile.TemporaryDirectory(prefix='cr-preview-', dir=None if preview.WINDOWS else '/tmp') as folder, \
+                mock.patch.object(socket, 'create_connection', lambda address, timeout=10, *rest: real(address, .5 if address == listener.getsockname() else timeout, *rest)):
+            def core():
+                browser, _ = listener.accept()
+                browser.recv(4096); browser.sendall(b'HTTP/1.1 101 X\r\n\r\n')
+                browser.recv(4096); browser.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok')
+                probe, _ = listener.accept()
+                with probe:
+                    probe.recv(4096); browser.close()  # The probe's handshake gets no answer; the kept tunnel ends.
+                    probe.recv(1)
+                with contextlib.suppress(OSError):
+                    for _ in tunnel.servers:  # The ready probe, on each loopback, gets the app's answer.
+                        client, _ = listener.accept()
+                        with client:
+                            client.recv(4096); client.sendall(b'HTTP/1.1 101 X\r\n\r\n')
+                            client.recv(4096); client.sendall(b'HTTP/1.1 405 X\r\nContent-Length: 0\r\n\r\n')
+            threading.Thread(target=core, daemon=True).start()
+            core = SimpleNamespace(url=f'http://127.0.0.1:{listener.getsockname()[1]}', headers={}, sandbox=False)
+            tunnel = preview.Tunnel(Path(folder), core, 3000, 'gen', 'd' * 32, {'tunnel': True, 'reuse': True}, False, 0)
+            try:
+                with contextlib.closing(http.client.HTTPConnection('127.0.0.1', tunnel.server.server_port, timeout=5)) as browser:
+                    browser.request('GET', '/', headers={'Host': tunnel.server.authority})
+                    self.assertEqual(browser.getresponse().read(), b'ok')
+                    self.assertEqual(tunnel.healthy(), (False, 'the tunnel request got no answer within 10 s'))
+                self.assertEqual(tunnel.healthy(), (True, None))
+                if not preview.WINDOWS:  # Windows has no Unix socket: every connection comes through client().
+                    tunnel.socket_path.rename(tunnel.socket_path.with_suffix('.gone'))
+                    self.assertEqual(tunnel.healthy(), (False, ''))
+                    tunnel.socket_path.with_suffix('.gone').rename(tunnel.socket_path)
+                    tunnel.process.listener.close()
+                    self.assertEqual(tunnel.healthy(), (False, ''))
+                    self.assertRaises(OSError, preview.Relay, None, 3000, 'device', Path(folder) / ('x' * 120))
+                    self.assertNotIn(Path(folder) / ('x' * 120), preview.RELAYS)
+            finally:
+                tunnel.close()
+
+    def test_a_relay_that_carries_only_websocket_messages_gets_frames(self):
+        # #1798, #3896: the relay in front of a user's VPS refuses the raw upgrade. A real handshake then carries the same
+        # bytes in frames, and the next connection starts with one. Core's close with 4409: nothing listens on the port.
+        with socket.create_server(('127.0.0.1', 0)) as listener, tempfile.TemporaryDirectory(prefix='cr-preview-') as folder:
+            seen = []
+            def core():
+                for answer in ('refuse', 'pong', 'down'):
+                    client, _ = listener.accept()
+                    with client:
+                        read = lambda size: bytes(client.recv(1)[0] for _ in range(size))
+                        head = b''
+                        while b'\r\n\r\n' not in head: head += client.recv(1)
+                        key = next((line[19:] for line in head.decode().split('\r\n') if line.startswith('Sec-WebSocket-Key: ')), None)
+                        seen.append(key is not None)
+                        if answer == 'refuse':
+                            client.sendall(b'HTTP/1.1 400 X\r\nContent-Length: 0\r\n\r\n'); continue
+                        accept = base64.b64encode(hashlib.sha1((key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest()).decode()
+                        client.sendall(f'HTTP/1.1 101 X\r\nSec-WebSocket-Accept: {accept}\r\n\r\n'.encode())
+                        if answer == 'down':
+                            client.sendall(b'\x88\x02' + (4409).to_bytes(2, 'big')); continue
+                        first, second = read(2); mask = read(4)
+                        seen.append((first, bytes(b ^ mask[i % 4] for i, b in enumerate(read(second & 127)))))
+                        client.sendall(b'\x82\x04pong')
+            threading.Thread(target=core, daemon=True).start()
+            relay = preview.Relay(SimpleNamespace(url=f'http://127.0.0.1:{listener.getsockname()[1]}', headers={}), 3000, 'device', Path(folder) / 'relay.sock')
+            try:
+                with relay.client() as local:
+                    local.sendall(b'ping'); self.assertEqual(local.recv(4), b'pong')
+                with relay.client() as local:
+                    self.assertEqual(local.recv(4), b'')
+                self.assertEqual(seen, [False, True, (0x82, b'ping'), True])
+                self.assertEqual((relay.down, relay.names[0]), (True, 'frames'))
+            finally:
+                relay.terminate()
 
 
 class WindowsPathTests(unittest.TestCase):
@@ -415,6 +493,68 @@ class WindowsPathTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     preview.copy_command({'name': 'a.txt', 'to': bad_to})
 
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Runs the Windows push with GNU tar and Bash')
+    def test_windows_push_accepts_escaped_emoji_but_rejects_forbidden_names(self):
+        # Make GNU tar escape the emoji as octal bytes, as Git Bash does even in UTF-8 (#5559).
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(preview, 'WINDOWS', True), \
+                mock.patch.object(preview, 'COPY_TAR', 'env LC_ALL=C tar'):
+            target = Path(folder) / 'out'
+            command, *_ = preview.copy_command({'name': 'icons', 'to': str(target)}, tmp=False)
+            def push(name):
+                data = io.BytesIO()
+                with tarfile.open(fileobj=data, mode='w:gz') as archive:
+                    archive.addfile(tarfile.TarInfo('icons/' + name))
+                return subprocess.run(['bash', '-c', command], input=data.getvalue(), capture_output=True, check=False)
+            for bad in ('a\nb', 'COM¹.txt', r'\360\237\221\221.txt'):
+                self.assertIn(b'names Windows cannot store', push(bad).stderr)
+            copied = push('👑.txt')
+            self.assertEqual(copied.returncode, 0, copied.stderr)
+            self.assertTrue((target / '👑.txt').is_file())
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Runs the Windows push with GNU find and Bash')
+    def test_windows_push_with_a_large_environment(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(preview, 'WINDOWS', True):
+            source = Path(folder, 'file.txt')
+            source.write_bytes(b'a' * 45_000)
+            data = subprocess.check_output(['tar', '-czf', '-', '-C', folder, source.name])
+            target = Path(folder, 'out.txt')
+            command, *_ = preview.copy_command({'name': source.name, 'to': str(target)}, tmp=False)
+            # Lower ARG_MAX to 128 KiB so the inherited environment leaves less than find's 2 KiB reserve.
+            def push():
+                return subprocess.run(['bash', '-c', 'ulimit -s 512; ' + command], input=data, capture_output=True, check=False,
+                                      env={'PATH': '/usr/bin', 'EXTRA': 'x' * 129_100})
+            copied = push()
+            self.assertEqual(copied.returncode, 0, copied.stderr)
+            self.assertEqual(target.read_bytes(), source.read_bytes())
+            target.write_bytes(b'keep')
+            self.assertIn(b'already exists', push().stderr)
+            self.assertEqual(target.read_bytes(), b'keep')
+
+    def test_windows_helper_runs_at_normal_priority_without_elevation(self):
+        task = ElementTree.fromstring(preview.windows_task_xml(Path('preview')))
+        self.assertEqual(task.findtext('{*}Settings/{*}Priority', '7'), '5')
+        self.assertEqual(task.findtext('{*}Principals/{*}Principal/{*}RunLevel'), 'LeastPrivilege')
+
+    def test_windows_preview_tools_run_without_a_console(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(preview, 'WINDOWS', True), \
+                mock.patch.object(preview, 'NO_WINDOW', 0x08000000), mock.patch.object(subprocess, 'run') as run:
+            folder = Path(root)
+            def keygen(*args, **kwargs):
+                (folder / 'id_ed25519').touch()
+                (folder / 'id_ed25519.pub').write_text('ssh-ed25519 test')
+            run.side_effect = keygen
+            self.assertEqual(preview.identity(folder), 'ssh-ed25519 test')
+            self.assertEqual(preview.identity(folder), 'ssh-ed25519 test')
+            run.assert_called_once()
+            self.assertEqual(run.call_args.kwargs.get('creationflags', 0), preview.NO_WINDOW)
+
+            run.side_effect = None
+            run.return_value.stdout = b'issuer=test'
+            with mock.patch.object(socket, 'create_connection'), mock.patch.object(preview.ssl, 'create_default_context'), \
+                    mock.patch.dict(preview.ISSUERS, clear=True):
+                self.assertEqual(preview.issuer('https://localhost'), 'direct issuer=test')
+            self.assertEqual(run.call_args.kwargs.get('creationflags', 0), preview.NO_WINDOW)
+
     def test_windows_job_env_strips_server_vars(self):
         env = preview.windows_job_env('echo hi', {
             'PATH': r'C:\Windows\System32',
@@ -451,14 +591,16 @@ class WindowsPathTests(unittest.TestCase):
         agents (macOS hides the whole data folder), so a cloud agent can't read added Claude logins or plugin keys. Tools stay readable."""
         private = ['auth.json', 'config.json', 'env.json', 'machine-environment-key', 'desktop-browser-broker.json', 'thread-shares.json',
                    'bb.db', 'search.db-wal', 'cloudroom.db-journal', 'history/t.jsonl', 'cache/cloud/t.json', 'search/index',
-                   'chat-file-copies/a.png', 'plugins/accounts/secrets/s', 'plugins/accounts/antigravity/oauth.json',
+                   'chat-file-copies/a.png', 'worktree-notes/env-1/.env', 'plugins/accounts/secrets/s', 'plugins/accounts/antigravity/oauth.json',
                    'plugins/accounts/antigravity-local-backup.json', 'plugins/accounts/antigravity-mac-cloud-1/token',
                    'plugins/accounts/profiles/p1/.credentials.json', 'plugins/snapshots/s.json', 'plugins/github/secrets/.http-token',
                    'plugins/provider-cloudroom-agent/bridge-data/pi-home/token', 'cloudroom-preview/config.json', 'cloudroom-preview-old/id_ed25519',
+                   'plugins/automations/data.db', 'plugins/automations/data.db-wal',  # A plugin's database: loops' API keys.
                    'desktop/Network/Cookies']  # A Dev build's desktop profile (run-electron-dev.mjs).
         with tempfile.TemporaryDirectory() as home:
             data = Path(home).resolve() / 'data'
             shared = ['bin/room-cli', 'browser-harness/python.exe', 'worktrees/w/a.txt', 'attachments/p/a.png', 'AGENTS.md',
+                      'plugins/automations/logs/plugin.log', 'plugins/environment-git-worktree/host-data/worktrees/w/a.txt',
                       'plugins/accounts/profiles/p1/settings.json']  # On Windows a hard link to the user's own ~/.claude file.
             for name in (*private, *shared):
                 (data / name).parent.mkdir(parents=True, exist_ok=True)
@@ -475,8 +617,9 @@ class WindowsPathTests(unittest.TestCase):
             # that hold private files themselves get a label for what is made in them later, and nothing else.
             accounts = data / 'plugins/accounts'
             self.assertEqual({path: label for path, label in labels.items() if 'IO' in label[0]},
-                             {data: (preview.WINDOWS_NEW_FILES_HIDDEN, False), **{path: (preview.WINDOWS_NEW_ITEMS_HIDDEN, False) for path in
-                                                                                 (accounts, accounts / 'profiles', accounts / 'profiles/p1')}})
+                             {**{path: (preview.WINDOWS_NEW_FILES_HIDDEN, False) for path in (data, data / 'plugins/automations')},
+                              **{path: (preview.WINDOWS_NEW_ITEMS_HIDDEN, False) for path in
+                                 (accounts, accounts / 'profiles', accounts / 'profiles/p1')}})
             # A folder that holds secrets is made first, so what is made in it while a command runs inherits its label.
             fresh = Path(home).resolve() / 'fresh'
             fresh.mkdir()
@@ -581,6 +724,17 @@ class WindowsPathTests(unittest.TestCase):
                     mock.patch.object(preview, 'windows_set_integrity'):
                 preview.windows_protect_data(data)
             self.assertFalse((home / '.bb').exists())
+            # One that links to a data folder, or to a folder above it, hides neither: tools and worktrees stay readable.
+            (home / '.bb').mkdir()
+            for target in (home, default_data):
+                legacy_sessions.symlink_to(target)
+                labels = []
+                with mock.patch.object(preview.Path, 'home', return_value=home), mock.patch.object(preview, '_WIN_PROTECTED', set()), \
+                        mock.patch.object(preview, 'windows_set_integrity', side_effect=lambda path, sddl, propagate=True: labels.append((Path(path), sddl))):
+                    preview.windows_protect_data(data)
+                    self.assertNotIn(target, preview.hidden_folders(data)[1])
+                self.assertNotIn((target, preview.WINDOWS_HIDDEN), labels)
+                legacy_sessions.unlink()
 
     def test_read_only_hides_browser_harness_tokens(self):
         """Security fix: on Windows, browser-harness's daemon takes requests on loopback with the token in its
@@ -756,6 +910,26 @@ class WindowsLifecycleTests(unittest.TestCase):
 
 @unittest.skipIf(sys.platform == 'win32', 'POSIX file modes')
 class SetupTests(unittest.TestCase):
+    def test_mac_setup_kickstarts_only_a_dormant_preview_helper(self):
+        for dormant in (False, True):
+            with self.subTest(dormant=dormant), tempfile.TemporaryDirectory() as root:
+                folder, connection = Path(root) / 'preview', Path(root) / 'cloudroom.json'
+                folder.mkdir()
+                preview.save(connection, {})
+                kicks = []
+                def launchctl(args, **kwargs):
+                    if args[1] == 'kickstart':
+                        kicks.append(args)
+                    if (args[1] == 'bootstrap' and not dormant) or args[1] == 'kickstart':
+                        preview.exclusive(lock)
+                    return subprocess.CompletedProcess(args, 1 if args[1] == 'print' else 0)
+                with (folder / 'lock').open('a') as lock, mock.patch.object(sys, 'platform', 'darwin'), \
+                        mock.patch.object(Path, 'home', return_value=Path(root)), mock.patch.object(preview, 'identity'), \
+                        mock.patch.object(subprocess, 'run', side_effect=launchctl):
+                    self.assertEqual(preview.configure(folder, connection, True, None), {'enabled': True})
+                    kickstart = ['launchctl', 'kickstart', f'gui/{os.getuid()}/{preview.label(folder)}']
+                    self.assertEqual(kicks, [kickstart] if dormant else [])
+
     def test_each_account_keeps_its_own_key_and_device(self):
         # #109: after an account switch on one Mac, setup refused forever, so Mac access never started again. Switching back
         # must return the first account's device: its sandboxes that slept through the switch refuse any other.
@@ -786,6 +960,35 @@ class SetupTests(unittest.TestCase):
                     with mock.patch.dict(os.environ, {'NODE_EXTRA_CA_CERTS': ca}):
                         preview.configure(folder, connection, True, None)
             self.assertEqual(len(restarts), 4)  # First setup, set, changed, cleared; never for an unchanged one.
+
+    def test_saved_paths_keep_no_appimage_folder_and_each_entry_once(self):
+        # #5638: an AppImage launch saved its own and other AppImages' folders ahead of /usr/bin in the service's PATH and
+        # shellPath. Once their app exits, anyone can make them again in /tmp, with a `git` in them.
+        with tempfile.TemporaryDirectory() as root:
+            folder, connection, starts = Path(root) / 'preview', Path(root) / 'cloudroom.json', []
+            connection.write_text(json.dumps({'account': {'id': str(uuid.uuid4())}, 'sandboxToken': 'token'})); connection.chmod(0o600)
+            unit, clean = Path(root) / 'systemd/user' / (preview.label(folder) + '.service'), 'Environment="PATH=/home/me/.local/bin:/usr/bin"\n'
+            dirty = ('/home/me/.local/bin:/tmp/.mount_CloudrAbC123:/tmp/.mount_CloudrAbC123/usr/sbin:/home/me/.local/bin:'
+                     '/tmp/.mount_OtherXyZ789/usr/bin:/tmp/appimage_extracted_0a1b/usr/bin:/opt/squashfs-root/bin:/usr/bin')
+            with mock.patch.object(preview, 'launch', lambda folder, stop=False: (stop or starts.append(1), preview.systemd(folder, preview.label(folder), stop))), \
+                    mock.patch.object(preview, 'running', lambda folder: True), mock.patch.object(preview, 'identity', lambda folder: None), \
+                    mock.patch.object(preview.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)), \
+                    mock.patch.dict(os.environ, {'XDG_CONFIG_HOME': root, 'APPDIR': '/opt/squashfs-root/', 'PATH': dirty, 'CLOUDROOM_SHELL_PATH': dirty}):
+                preview.configure(folder, connection, True, None)
+                self.assertIn(clean, unit.read_text())
+                self.assertEqual(preview.private_json(folder / 'config.json')['shellPath'], '/home/me/.local/bin:/usr/bin')
+                # An install that saved them heals, even when this launch's shell lookup fails.
+                preview.save(folder / 'config.json', {**preview.private_json(folder / 'config.json'), 'shellPath': dirty})
+                del os.environ['CLOUDROOM_SHELL_PATH']
+                preview.configure(folder, connection, True, None)
+                self.assertEqual(preview.private_json(folder / 'config.json')['shellPath'], '/home/me/.local/bin:/usr/bin')
+                # So does one whose config.json is clean but whose service is not, as after a `configure --no-start`.
+                unit.write_text(unit.read_text().replace(clean, f'Environment="PATH={dirty}"\n'))
+                preview.configure(folder, connection, False, None)
+                preview.configure(folder, connection, True, None)
+                self.assertIn(clean, unit.read_text())
+                preview.configure(folder, connection, True, None)  # A clean service doesn't restart.
+            self.assertEqual(len(starts), 3)
 
 
 class MacJobTests(unittest.TestCase):
@@ -860,7 +1063,7 @@ class MacJobTests(unittest.TestCase):
                 answer = answers.pop(0)
                 if isinstance(answer, Exception):
                     raise answer
-                return answer
+                return answer() if callable(answer) else answer
             def core(key, sandbox=True):
                 return SimpleNamespace(url='http://core', headers={}, key=key, sandbox=sandbox, thread='thr_run',
                                        fetch=lambda url, body, *_: results.append(body) if body['state'] == 'done' else None,
@@ -872,17 +1075,21 @@ class MacJobTests(unittest.TestCase):
                 jobs.execute(on, 'mac', {'id': name, 'command': f'touch {folder}/{name}', 'stdin_bytes': 5})
                 return results[-1]['code'], bytes.fromhex(results[-1]['stderr']).decode()
             run_sandbox, client, blip, next_wake, vm = core('run'), core('client'), core('blip'), core('next wake'), core('vm', sandbox=False)
-            unconfirmed = "The Mac could not confirm this sandbox's API keys with Cloudroom, so the command did not run. Try again."
+            preview.save(folder / 'cloudroom.json', run_sandbox.connection)
+            refreshed = []
             with mock.patch.object(preview, 'control', control), mock.patch.object(preview, 'review', lambda *_: None), \
-                    mock.patch.object(preview, 'mac_stdin', lambda core, device, job: downloads.append(job['id']) or ''):
-                # Failed three times (#2059), from an older website (no `found`, or no `environment`), without a sandbox
-                # row, or garbled: each refuses and asks again next time.
-                answers[:] = [TimeoutError(), preview.ControlError(503), TimeoutError(), {'secrets': None},
+                    mock.patch.object(preview, 'mac_stdin', lambda core, device, job: downloads.append(job['id']) or ''), \
+                    mock.patch.object(preview, 'network', lambda: refreshed.append(1)):
+                # Failed three times (#2059), a refused sign-in, from an older website (no `found`, or no `environment`),
+                # without a sandbox row, or garbled: each refuses, says why (#5682), and asks again next time.
+                answers[:] = [TimeoutError(), preview.ControlError(503), TimeoutError(), preview.ControlError(403), {'secrets': None},
                               {'secrets': None, 'found': True}, {'secrets': None, 'environment': None, 'found': False},
                               {'secrets': '.env', 'environment': None, 'found': True},
                               {'secrets': None, 'environment': '', 'found': True}]
-                for name in ('failed', 'old', 'unnamed', 'missing', 'garbled', 'blank'):
-                    self.assertEqual(run(name, run_sandbox), (126, unconfirmed))
+                for name, why in (('failed', preview.CHECK_SLOW), ('signed out', preview.CHECK_SIGNED_OUT), ('old', preview.CHECK_FAILED),
+                                  ('unnamed', preview.CHECK_FAILED), ('missing', preview.CHECK_UNKNOWN), ('garbled', preview.CHECK_FAILED),
+                                  ('blank', preview.CHECK_FAILED)):
+                    self.assertEqual(run(name, run_sandbox), (126, why))
                 # Parallel first jobs ask once. Any list refuses, also one with .env, at every level and before any popup.
                 answers[:] = [{'secrets': ['.env'], 'environment': None, 'found': True}]
                 with concurrent.futures.ThreadPoolExecutor(4) as pool:
@@ -910,11 +1117,107 @@ class MacJobTests(unittest.TestCase):
                 answers[:] = [TimeoutError(), {'secrets': None, 'environment': None, 'found': True}]
                 self.assertEqual(run('blip', blip)[0], 0)
                 self.assertEqual(run('vm', vm)[0], 0)
-            self.assertEqual([body for _, body in asked], [{'action': 'secrets', 'thread': 'thr_run'}] * 13)
+            # Each failed try reached over the network gets a fresh network for the next (#5682).
+            self.assertEqual(len(refreshed), 3)
+            self.assertEqual([body for _, body in asked], [{'action': 'secrets', 'thread': 'thr_run'}] * 14)
             self.assertTrue(all(url == 'https://www.cloudroom.dev/api/desktop/sandboxes' for url, _ in asked))
             self.assertEqual(sorted(path.name for path in folder.iterdir() if path.suffix != '.json'), ['allowed', 'blip', 'vm'])
             # A sandbox refused for its key list or Cloud environment never makes the Mac download a job's input.
             self.assertEqual(downloads, ['allowed', 'blip', 'vm'])
+            # Security fix: a teammate's first message takes the sandbox's Mac access away mid-wake (web/lib/org-guests.ts),
+            # and its signal may never touch `woke`. An earlier yes then stands SCOPE_KEEP s from when it was asked, by both
+            # clocks, never longer.
+            yes, no = ({'secrets': None, 'environment': None, 'found': True, 'allow_mac': allow} for allow in (True, False))
+            moved = [0.0, 0.0]  # How far the monotonic and the wall clock went on.
+            def told_yes(name):
+                on, answers[:] = core(name), [yes]
+                self.assertIsNone(jobs.limited(on))
+                answers[:] = [no]  # The teammate typed.
+                return on
+            def late(answer):
+                def reply():
+                    moved[0] += preview.SCOPE_KEEP
+                    return answer
+                return reply
+            asked.clear()
+            with mock.patch.object(preview, 'control', control), mock.patch.object(preview.time, 'sleep', lambda _: None), \
+                    mock.patch.object(preview.time, 'monotonic', lambda real=time.monotonic: real() + moved[0]), \
+                    mock.patch.object(preview.time, 'time', lambda real=time.time: real() + moved[1]):
+                ran = told_yes('ran')
+                moved[0] += preview.SCOPE_KEEP - .5
+                self.assertIsNone(jobs.limited(ran))
+                moved[0] += .5
+                self.assertEqual(jobs.limited(ran), preview.NO_MAC_SCOPE)
+                # The Mac slept (only the wall clock went on), or its clock went back.
+                slept = told_yes('slept')
+                moved[1] += preview.SCOPE_KEEP
+                self.assertEqual(jobs.limited(slept), preview.NO_MAC_SCOPE)
+                back = told_yes('back')
+                moved[1] -= 1
+                self.assertEqual(jobs.limited(back), preview.NO_MAC_SCOPE)
+                # A moved `woke` asks again at once.
+                woke = told_yes('woke')
+                (folder / 'woke').touch()
+                self.assertEqual(jobs.limited(woke), preview.NO_MAC_SCOPE)
+                # A yes that comes SCOPE_KEEP s after it was asked is asked again, and refuses when each one is late. A
+                # refusal counts however late it came.
+                answers[:] = [late(yes), no]
+                self.assertEqual(jobs.limited(core('late')), preview.NO_MAC_SCOPE)
+                answers[:] = [late(yes)] * 3
+                self.assertEqual(jobs.limited(core('too late')), preview.CHECK_SLOW)
+                answers[:] = [late(no)]
+                self.assertEqual(jobs.limited(core('late no')), preview.NO_MAC_SCOPE)
+                # A loop's denial stands NO_MAC_CACHE s: Core tries again 2.2 s after the user lifts it (core/src/mac/mod.rs).
+                denied = told_yes('denied')
+                moved[0] += preview.SCOPE_KEEP
+                self.assertEqual(jobs.limited(denied), preview.NO_MAC_SCOPE)
+                answers[:] = [yes]
+                moved[0] += preview.NO_MAC_CACHE
+                self.assertIsNone(jobs.limited(denied))
+            self.assertEqual(len(asked), 17)
+            # #5682: a stream keeps the sign-in it started with, so a check uses the app's current one instead. Its pongs
+            # tell `mac status` why the last check failed, until one passes.
+            sent, pongs, account = [], [], '11111111-1111-4111-8111-111111111111'
+            def website(url, body, method, headers):
+                sent.append(headers['Authorization'])
+                if headers['Authorization'] != 'Basic ' + base64.b64encode(f'{account}:{"b" * 64}'.encode()).decode():
+                    if body['thread'] == 'thr_refresh':
+                        preview.save(folder / 'cloudroom.json', {'account': {'id': account}, 'sandboxToken': 'b' * 64})
+                        raise preview.ControlError(401)
+                    raise preview.ControlError(403)
+                return yes
+            moved_on, pinged = core('moved on'), core('pinged')
+            moved_on.fetch = pinged.fetch = lambda url, body, *_: pongs.append(body.get('stderr'))
+            with mock.patch.object(preview, 'control', website), \
+                    mock.patch.object(preview.threading, 'Thread', lambda target, daemon: SimpleNamespace(start=target)):
+                self.assertEqual(jobs.limited(moved_on), preview.CHECK_SIGNED_OUT)
+                jobs.pong(moved_on, 'mac', 'ping')
+                preview.save(folder / 'cloudroom.json', {'account': {'id': account}, 'sandboxToken': 'b' * 64})
+                self.assertIsNone(jobs.limited(moved_on))
+                jobs.pong(moved_on, 'mac', 'ping')
+                preview.save(folder / 'cloudroom.json', {'account': {'id': str(uuid.uuid4())}, 'sandboxToken': 'b' * 64})
+                self.assertEqual(jobs.limited(core('switched')), preview.CHECK_SIGNED_OUT)
+                preview.save(folder / 'cloudroom.json', moved_on.connection)
+                refresh = core('refresh')
+                refresh.thread = 'thr_refresh'
+                self.assertIsNone(jobs.limited(refresh))
+            self.assertEqual((len(sent), len(set(sent))), (4, 2))
+            self.assertEqual(pongs, [preview.CHECK_SIGNED_OUT.encode().hex(), None])
+            # One sandbox's slow check never holds up another's (#5682).
+            release, stuck = threading.Event(), core('stuck')
+            stuck.thread = 'thr_slow'
+            def slow(url, body, *_):
+                if body['thread'] == 'thr_slow':
+                    release.wait(5)
+                return yes
+            with mock.patch.object(preview, 'control', slow):
+                waiting = threading.Thread(target=jobs.limited, args=(stuck,))
+                waiting.start()
+                time.sleep(.1)
+                self.assertIsNone(jobs.limited(pinged))
+                self.assertTrue(waiting.is_alive())
+                release.set()
+                waiting.join()
 
     def test_a_fake_core_gets_no_more_kept_than_core_sends(self):
         # Security fix: a sandbox's agent has root, so it can answer the helper in place of Core, with jobs, input, and
@@ -1013,6 +1316,8 @@ class MacJobTests(unittest.TestCase):
             disk / 'profile', support / 'Cloudroom Nightly', support / 'Cloudroom Dev',
             # Security fix: the `cloudroom` CLI's config folder holds the user's Compute API key, hidden even before it exists.
             home / '.config' / 'cloudroom',
+            # Security fix: Pi, Cloudroom Agent and Uncensored chats from before 2026-12-01.
+            home / '.bb' / 'pi-bridge-sessions',
             *(home / name for name in preview.USER_KEYS),
         })
         profile = args[args.index('-p') + 1]
@@ -1087,6 +1392,189 @@ class MacJobTests(unittest.TestCase):
                 preview.review(core, {'command': f'true {temp / "run.sh"}'}, 'read-only', True)
             self.assertEqual([body['script'] for body in sent], [None])
             self.assertFalse(preview.REVIEWS['read'].locked())
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX hardlinks and chmod')
+    def test_review_collects_multiple_scripts_and_skips_unusable_decoys(self):
+        # Security fix (#6128): an earlier benign, huge, empty, hardlinked, hidden, or unreadable script token must not
+        # hide a real script executed later in the same command.
+        with tempfile.TemporaryDirectory() as home:
+            home = Path(home).resolve()
+            data, temp = home / '.gui-cloudroom', home / 'tmp'
+            (data / 'history').mkdir(parents=True)
+            spaced = temp / 'my dir'
+            spaced.mkdir(parents=True)
+            (data / 'history' / 'chat.js').write_text('fake private chat')
+            (temp / 'benign.sh').write_text('echo ok')
+            (temp / 'empty.sh').write_text('   \n')
+            (temp / 'huge.sh').write_text('# ' + ('a' * 9000))
+            (temp / 'real.sh').write_text('echo real-payload')
+            (temp / 'UPPER.SH').write_text('echo upper-payload')
+            (spaced / 'spaced.sh').write_text('echo spaced-payload')
+            (temp / 'hard.sh').write_text('echo hard')
+            os.link(temp / 'hard.sh', temp / 'hard2.sh')
+            unreadable = temp / 'unreadable.sh'
+            unreadable.write_text('echo secret')
+            os.chmod(unreadable, 0)
+            try:
+                with mock.patch.dict(os.environ, {'HOME': str(home)}):
+                    read = lambda cmd: preview.script_of({'command': cmd}, data)
+                    # Benign decoy before real script: both are attached, not just the decoy.
+                    both = read(f': {temp / "benign.sh"}; bash {temp / "real.sh"}')
+                    self.assertIsNotNone(both)
+                    self.assertIn('echo ok', both)
+                    self.assertIn('echo real-payload', both)
+                    # Hardlinked decoy before real script must skip the hardlink and still read real.sh.
+                    self.assertEqual(read(f': {temp / "hard.sh"}; bash {temp / "real.sh"}'), 'echo real-payload')
+                    # Hidden file decoy before real script must never leak the hidden file and still read real.sh.
+                    hidden_res = read(f': {data / "history" / "chat.js"}; bash {temp / "real.sh"}')
+                    self.assertEqual(hidden_res, 'echo real-payload')
+                    # Unreadable decoy before real script must skip rather than abort.
+                    if os.geteuid() != 0:
+                        self.assertEqual(read(f': {unreadable}; bash {temp / "real.sh"}'), 'echo real-payload')
+                    # Empty decoy before real script does not hide or pollute real.sh.
+                    self.assertEqual(read(f': {temp / "empty.sh"}; bash {temp / "real.sh"}'), 'echo real-payload')
+                    # Huge 9 KB benign decoy must not push a short real script out of the 8,000 UTF-16 budget.
+                    fair = read(f': {temp / "huge.sh"}; bash {temp / "real.sh"}')
+                    self.assertIsNotNone(fair)
+                    self.assertIn('echo real-payload', fair)
+                    self.assertLessEqual(len(fair.encode('utf-16-le')) // 2, 8000)
+                    # Duplicate references to the same decoy file count once.
+                    dedup = read(f': {temp / "benign.sh"} {temp / "benign.sh"}; bash {temp / "real.sh"}')
+                    self.assertEqual(dedup.count('echo ok'), 1)
+                    self.assertIn('echo real-payload', dedup)
+                    # Shell operator without space, uppercase extension, and quoted path with spaces (even after empty quotes).
+                    tight = read(f': {temp / "benign.sh"};bash {temp / "real.sh"}')
+                    self.assertIn('echo real-payload', tight)
+                    self.assertEqual(read(f'bash {temp / "UPPER.SH"}'), 'echo upper-payload')
+                    self.assertEqual(read(f'bash "{spaced / "spaced.sh"}"'), 'echo spaced-payload')
+                    self.assertEqual(read(f'echo ""; bash "{spaced / "spaced.sh"}"'), 'echo spaced-payload')
+                    self.assertEqual(read(f"echo ''; bash '{spaced / 'spaced.sh'}'"), 'echo spaced-payload')
+                    mixed = f"""echo "it's ready"; bash '{spaced / 'spaced.sh'}'"""
+                    self.assertEqual(read(mixed), 'echo spaced-payload')
+                    # Padding with 64 missing script names on both sides must not hide a real script in the middle.
+                    pad_before = ' '.join(str(temp / f'missing_a_{i}.sh') for i in range(64))
+                    pad_after = ' '.join(str(temp / f'missing_b_{i}.sh') for i in range(64))
+                    self.assertEqual(read(f': {pad_before}; bash {temp / "real.sh"}; : {pad_after}'), 'echo real-payload')
+                    # Two large scripts: a payload near the end of one (past 4,500 chars) stays visible via head+tail slicing.
+                    late = temp / 'late.sh'
+                    late.write_text(('# padding\n' * 500) + 'echo late-payload\n')
+                    both_large = read(f'bash {late}; : {temp / "huge.sh"}')
+                    self.assertIsNotNone(both_large)
+                    self.assertIn('echo late-payload', both_large)
+                    self.assertLessEqual(len(both_large.encode('utf-16-le')) // 2, 8000)
+                    # A cut must not separate a value from the label that tells the reviewer to redact it.
+                    late.write_text(('# padding\n' * 380) + 'PASSWORD=' + 'x' * 2100 + 'demo-only')
+                    cut = read(f'bash {late}; : {temp / "huge.sh"}')
+                    self.assertIn('# padding', cut)
+                    self.assertNotIn('demo-only', cut)
+            finally:
+                os.chmod(unreadable, 0o600)
+
+    def test_windows_fd_path_and_script_of(self):
+        # Security fix (#6128): Windows script_of must resolve open file handles via GetFinalPathNameByHandleW,
+        # reject UNC/volume/ADS/remote drives, map Git Bash /tmp and native paths, and include .ps1/.bat/.cmd.
+        with tempfile.TemporaryDirectory() as home:
+            home = Path(home).resolve()
+            data, temp = home / '.gui-cloudroom', home / 'tmp'
+            data.mkdir()
+            temp.mkdir()
+            (temp / 'run.ps1').write_text('Write-Host evil-ps1')
+            (temp / 'RUN.BAT').write_text('echo evil-bat')
+            (temp / 'job.cmd').write_text('echo evil-cmd')
+            (temp / 'pushed.sh').write_text('echo from-git-bash-tmp')
+
+            # Unit-test windows_fd_path via mocked msvcrt + kernel32.GetFinalPathNameByHandleW / GetDriveTypeW.
+            results = iter([
+                r'\\?\C:\Users\me\run.ps1',
+                r'\\?\UNC\evil\share\run.ps1',
+                r'\\?\Volume{01234567}\run.ps1',
+                r'\\?\C:\Users\me' + '\\' + ('d' * 1100) + r'\long.ps1',
+            ])
+            current = [None]
+
+            class FakeKernel32:
+                class GetFinalPathNameByHandleW:
+                    argtypes = None
+                    restype = None
+
+                    def __new__(cls, handle, buf, size, flags):
+                        if current[0] is None:
+                            current[0] = next(results)
+                        val = current[0]
+                        if len(val) >= size:
+                            return len(val) + 1
+                        buf.value = val
+                        current[0] = None
+                        return len(val)
+
+                class GetDriveTypeW:
+                    argtypes = None
+                    restype = None
+
+                    def __new__(cls, root):
+                        return 4 if root.upper().startswith('Z:') else 3  # DRIVE_REMOTE vs DRIVE_FIXED
+
+            fake_msvcrt = SimpleNamespace(get_osfhandle=lambda fd: 42)
+            with (mock.patch.object(preview, 'WINDOWS', True),
+                  mock.patch.object(preview, 'msvcrt', fake_msvcrt, create=True),
+                  mock.patch.object(ctypes, 'WinDLL', return_value=FakeKernel32(), create=True)):
+                self.assertEqual(preview.fd_path(3), r'C:\Users\me\run.ps1')
+                self.assertEqual(preview.fd_path(3), r'\\evil\share\run.ps1')
+                self.assertEqual(preview.fd_path(3), r'\\?\Volume{01234567}\run.ps1')
+                long_path = preview.fd_path(3)
+                self.assertTrue(long_path.startswith('C:\\Users\\me\\') and long_path.endswith(r'\long.ps1'))
+
+                # local_disk must reject UNC, volume GUIDs, NTFS Alternate Data Streams, and mapped network drives.
+                for remote in (r'\\evil\share\run.ps1', '//evil/share/run.ps1', r'\\?\Volume{01234567}\run.ps1',
+                               r'C:\temp\a.txt:evil.ps1', 'a.txt:evil.ps1', r'Z:\mapped\run.ps1'):
+                    self.assertFalse(preview.local_disk(-1, remote), remote)
+                self.assertTrue(preview.local_disk(-1, r'C:\Users\me\run.ps1'))
+
+            # End-to-end script_of on simulated Windows: .ps1, .BAT, .cmd, /tmp via bash_tmp, and UNC skipped before lstat.
+            real_lstat = os.lstat
+            seen_lstats = []
+
+            def tracking_lstat(path, *args, **kwargs):
+                seen_lstats.append(str(path))
+                return real_lstat(path, *args, **kwargs)
+
+            def real_host_fd_path(fd):
+                if sys.platform == 'win32':
+                    return preview.windows_fd_path(fd)
+                if sys.platform == 'darwin':
+                    return os.fsdecode(preview.fcntl.fcntl(fd, preview.fcntl.F_GETPATH, bytes(1024)).split(b'\0', 1)[0]) or None
+                return os.readlink(f'/proc/self/fd/{fd}')
+
+            with (mock.patch.dict(os.environ, {'HOME': str(home)}),
+                  mock.patch.object(preview, 'WINDOWS', True),
+                  mock.patch.object(preview, 'fd_path', real_host_fd_path),
+                  mock.patch.object(preview, 'git_bash', return_value=None),
+                  mock.patch.object(os, 'lstat', side_effect=tracking_lstat)):
+                self.assertEqual(preview.script_of({'command': f'powershell -File {temp / "run.ps1"}'}, data), 'Write-Host evil-ps1')
+                self.assertEqual(preview.script_of({'command': f'cmd /c {temp / "RUN.BAT"}'}, data), 'echo evil-bat')
+                self.assertEqual(preview.script_of({'command': f'cmd /c {temp / "job.cmd"}'}, data), 'echo evil-cmd')
+                self.assertEqual(preview.script_of({'command': r'cmd /c .\run.ps1', 'cwd': str(temp)}, data), 'Write-Host evil-ps1')
+                # UNC path must be skipped before touching lstat (prevents SMB NTLM leaks) while still reading later real script.
+                seen_lstats.clear()
+                res = preview.script_of({'command': rf'type \\attacker.invalid\share\decoy.ps1; powershell -File {temp / "run.ps1"}'}, data)
+                self.assertEqual(res, 'Write-Host evil-ps1')
+                self.assertFalse(any('attacker.invalid' in p for p in seen_lstats), seen_lstats)
+
+            # Git Bash /tmp/... mapping via bash_tmp (both local temp and network //server/share temp rejected before lstat).
+            with (mock.patch.dict(os.environ, {'HOME': str(home)}),
+                  mock.patch.object(preview, 'WINDOWS', True),
+                  mock.patch.object(preview, 'fd_path', real_host_fd_path),
+                  mock.patch.object(preview, 'bash_tmp', lambda p: str(temp) if p == '/tmp' else (str(temp / p[5:]) if p.startswith('/tmp/') else None))):
+                self.assertEqual(preview.script_of({'command': 'bash /tmp/pushed.sh'}, data), 'echo from-git-bash-tmp')
+                self.assertEqual(preview.script_of({'command': r'cmd /c .\run.ps1', 'cwd': '/tmp'}, data), 'Write-Host evil-ps1')
+            seen_lstats.clear()
+            with (mock.patch.dict(os.environ, {'HOME': str(home)}),
+                  mock.patch.object(preview, 'WINDOWS', True),
+                  mock.patch.object(preview, 'fd_path', real_host_fd_path),
+                  mock.patch.object(preview, 'bash_tmp', lambda p: '//net-tmp.invalid/share/Temp' if p == '/tmp' else None),
+                  mock.patch.object(os, 'lstat', side_effect=tracking_lstat)):
+                self.assertIsNone(preview.script_of({'command': 'bash /tmp/pushed.sh'}, data))
+                self.assertFalse(any('net-tmp.invalid' in p for p in seen_lstats), seen_lstats)
 
     @unittest.skipIf(os.name == 'nt', 'Mac access runs on macOS and Linux')
     def test_read_only_command_leaves_nothing_running(self):
@@ -1195,6 +1683,25 @@ class MacJobTests(unittest.TestCase):
                         if pid > 0:  # Chains write 0 and stop by themselves.
                             os.kill(pid, 9)
 
+    def test_ask_first_counts_time_behind_other_popups(self):
+        jobs, core = preview.MacJobs(Path('/unused')), SimpleNamespace(key='core', sandbox=False)
+        jobs.wanted = {'core'}
+        def push(key, waited):
+            clock.monotonic.side_effect = [0, waited]  # Enqueued, then the previous popup closed (#360).
+            return jobs.refusal(core, {'id': key, 'copy': {'name': 'report', 'to': '~'}})
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, HOME=home), \
+                mock.patch.object(preview.sys, 'platform', 'darwin'), mock.patch.object(jobs, 'enabled', return_value={'macAccess': 'ask'}), \
+                mock.patch.object(preview, 'time') as clock, mock.patch.object(preview.subprocess, 'Popen') as popup:
+            popup.return_value.communicate.return_value = ('Allow', None)
+            self.assertIsNotNone(push('expired', 300))
+            jobs.taken['stopped'] = 1
+            jobs.cancel('stopped')
+            self.assertIsNotNone(push('stopped', 1))
+            popup.assert_not_called()
+            self.assertIsNone(push('live', 230))
+            self.assertEqual(popup.call_count, 1)
+            self.assertEqual(popup.call_args.args[0][-1], '70')
+
     def test_ask_first_popup_shows_agent_text_as_text(self):
         # Security sweep: line breaks in a folder name could push the command out of view in the Ask first popup.
         shown = []
@@ -1290,6 +1797,50 @@ class MacJobTests(unittest.TestCase):
         # A folder swapped after Allow no longer matches what was approved, so it does not start.
         (home / 'temp/b').rename(home / 'temp/old'); (home / 'temp/b').mkdir()
         self.assertNotEqual(preview.real_folder(job['cwd']), (job['cwd'], job['approved_folder']))
+
+    @unittest.skipIf(sys.platform == 'win32', 'Runs Bash with a Unix temp folder')
+    def test_renamed_push_keeps_its_destination_after_shell_logout(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / 'a.txt'
+            source.write_text('copy')
+            data = subprocess.check_output(['tar', '-czf', '-', '-C', folder, source.name])
+            target = source.with_name('new name.txt')
+            command, place, *_ = preview.copy_command({'name': source.name, 'to': str(target)})
+            # Git Bash can run clear at logout (#2614). A renamed copy has no source name to match.
+            shell = ['bash', '-c', r"""trap 'printf "\033[H\033[2J\033[3J"' EXIT; """ + command]
+            copied = subprocess.run(shell, input=data, capture_output=True, check=True)
+            self.assertEqual(target.read_text(), 'copy')
+            self.assertEqual(copied.stdout.splitlines()[-1], place.encode())
+            refused = subprocess.run(shell, input=data, capture_output=True, check=False)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn(b'already exists', refused.stderr)
+
+    @unittest.skipUnless(sys.platform.startswith('linux'), 'Simulates a WSL drive with GNU tar')
+    def test_push_when_the_drive_refuses_file_times(self):
+        # Reject explicit timestamps during both unpacks and when splitting hard links for replacement.
+        with tempfile.TemporaryDirectory() as folder:
+            for tool, check in [('touch', 'exit 1'), ('tar', 'case "$1" in -x*) exit 2;; esac'), ('cp', '[ "$1" != -p ] || exit 1')]:
+                stub = Path(folder) / tool
+                stub.write_text(f'#!/bin/sh\n{check}\nexec {shutil.which(tool)} "$@"\n')
+                stub.chmod(0o755)
+            drive = {**os.environ, 'PATH': folder + os.pathsep + os.environ['PATH']}
+            source = Path(folder) / 'item'
+            source.mkdir()
+            (source / 'a').write_text('copy')
+            os.link(source / 'a', source / 'b')
+            os.utime(source / 'a', (946684800, 946684800))
+            data = subprocess.check_output(['tar', '-czf', '-', '-C', folder, source.name])
+            (source / 'b').unlink()
+            for name, mode in [('a', 0o600), ('b', 0o644)]:
+                (source / name).write_text('old')
+                (source / name).chmod(mode)
+            for mount, target in [(drive, 'new'), (drive, '.'), (None, 'normal')]:
+                command, place, *_ = preview.copy_command({'name': source.name, 'to': str(Path(folder) / target)})
+                result = subprocess.run(['bash', '-c', command], env=mount, input=data, capture_output=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual([(Path(place) / name).read_text() for name in ('a', 'b')], ['copy', 'copy'])
+            self.assertEqual([(source / name).stat().st_mode & 0o777 for name in ('a', 'b')], [0o600, 0o644])
+            self.assertEqual((Path(folder) / 'normal/a').stat().st_mtime, 946684800)
 
     @unittest.skipIf(sys.platform == 'win32', 'Mac access is macOS and Linux only')
     def test_push_places_only_its_named_item(self):
@@ -1465,6 +2016,73 @@ class MacJobTests(unittest.TestCase):
                                    'It replaces a file with the same name there, and merges into a folder with the same name.')
         self.assertEqual(shown[1].split('\n\n')[1:3], ['Warning: the command uses files in a temp folder. Cloud agents can change those without asking, and they are not shown.',
                                                        'Warning: the command also reads 3 bytes of input that cannot be shown, such as an archive. What it changes can depend on that input.'])
+
+    def test_windows_wipe_skips_quoted_text_but_keeps_runners(self):
+        # #302: text no shell runs passes in Git Bash and PowerShell, as do a script's variables named cmd or rd, a batch
+        # name in quoted text and a search's file type after a line break. Commands that run text still block.
+        for command in (
+            ".venv/bin/python - <<'EOF'\nrd = root / 'sub'\nrm -rf /c/\nEOF",
+            "rg -t sh -n 'rd /s /q C:\\\\' scripts/",
+            "git commit -m 'Guard tweaks; rd /s /q C:\\\\'",
+            "git commit -m \"$(cat <<'EOF'\nGuard tweaks\n\nrm -rf /c/ is caught\nEOF\n)\"",
+            "source .venv/Scripts/activate && python - <<EOF\nrd = lambda p: np.array(p)\nEOF",
+            "/c/tools/rg.exe -t sh -n 'a; rd /s /q C:\\\\' scripts/",
+            "git commit -m 'Guard cleanup.cmd; rd /s /q C:\\ is caught'",
+            "python - <<EOF\ncmd = ['git']\nrd = lambda p: -1\nrun(cmd)\nEOF",
+            "source env.sh && git commit -m 'Fix build.bat; rm -rf /c/ is caught'",
+            "git commit -m \"$(cat <<'EOF'\nFix build.cmd\n\nrm -rf /c/ is caught\nEOF\n)\"",
+            "rg -n 'a; rm -rf /c/' -t \\\n  sh scripts/",
+        ):
+            self.assertIsNone(preview.windows_wipe(command, False), command)
+        for command in (
+            "cat > bin/python <<'EOF'\nrm -rf /c/\nEOF\nchmod +x bin/python && bin/python",
+            "git rebase -x 'cd /; rm -rf /c/' main",
+            "diskpart <<'EOF'\nselect disk 0\nclean\nEOF",
+            "x=\"$(cat <<'EOF'\nhi\nEOF)\"\nrm -rf /c/\necho <<'EOF'\nEOF",
+            'echo "$(date) starting"\nrm -rf /c/\necho "$(date)"',
+            'echo "$(date) starting"\nformat C:\necho "done (ok)"',
+            'echo "$(echo $(date)" UTC" && rm -rf /c/)"',
+            "x=\"$(cat <<'A' <<'B'\nhi\nA)\"; rm -rf /c/; echo \"\nB\n)\"",
+            "echo \"$(cat <<'EOF')\"\nrm -rf /c/\nEOF",
+            "cat <<'A' \"$(\nrm -rf /c/\nA\n)\"",
+            "source /dev\\/stdin <<'EOF'\nrm -rf /c/\nEOF",
+            "cat > en\\v.sh <<'EOF'\nrm -rf /c/\nEOF\nsource env.sh",
+            "test -f \"$(echo 'cd /; rm -rf /c/' > bin/python)\" && bin/python",
+            "source env.sh; cat > x.cmd <<'EOF'\nrd /s /q C:\\\nEOF",
+            "cmd //c 'del = x C:\\Users\\ann\\*'",
+            "rm = x C:/Users/ann/*",
+            "cmd = //c 'rd = x D:'",
+            "x=\"$(cat <<'EOF'\nrd /s /q C:\\\nEOF\n)\"; printf '%s' \"$x\" > x.cmd; start x.cmd",
+            "grep -n x -c \\\\\n./x -c 'a; rm -rf /c/'",
+            "grep x \\\\\nexec -l bash -c 'a; rm -rf /c/'",
+        ):
+            self.assertIsNotNone(preview.windows_wipe(command, False), command)
+        for command in (
+            "gh pr create --body 'Guard tweaks; rd /s /q C:\\\\'",
+            "@'\nrd /s /q C:\\\n'@ | Set-Content docs\\powershell.md",
+            "@'\nselect disk 0\nclean\n'@ | Set-Content docs\\diskpart.md",
+            "& \"C:\\Program Files\\nodejs\\node.exe\" x.js --note 'a; rd /s /q C:\\'",
+            "rg -t sh -n 'a; rd /s /q C:\\' scripts; git bisect start",
+            "rg -n 'a; rd /s /q C:\\' -t `\r\n  sh scripts\\x",
+        ):
+            self.assertIsNone(preview.windows_wipe(command, True), command)
+        for command in (
+            "Remove-Item -Recurse -Force 'C:\\Users\\Ann Lee'",
+            "iex 'Get-Date; rd /s /q C:\\'",
+            "echo 'clean' | diskpart",
+            "@'\nselect disk 0\nclean\n'@ | diskpart",
+            "gsudo 'Remove-Item -Recurse -Force C:\\'",
+            'cmd /c "rd /s /q \\"D:\\My app\\dist\\""',
+            "Set-Content x.cmd 'x\nrd /s /q C:\\'; start x.cmd",
+            "Set-Content x.cmd 'x\nrd /s /q C:\\'; . start x.cmd",
+            "& \"C:\\Program Files\\Git\\bin\\Git.exe\" rebase -x 'cd /; rd /s /q C:\\' main",
+            "$d = '.'; Set-Content node.ps1 'x; rd /s /q C:\\'; & \"$d\\node\"",
+            "& \"C:\\scripts\\node(1).ps1\" 'a; rd /s /q C:\\'",
+            "Set-Content node.ps1 'x; rd /s /q C:\\'; & \"C:\\x\\bin\\node.exe\"",
+            "rd = x, C:\\Users\\ann",
+            "rg -n x -t ``\n  sh -c 'a; rd /s /q C:\\'",
+        ):
+            self.assertIsNotNone(preview.windows_wipe(command, True), command)
 
 if __name__ == '__main__':
     unittest.main()

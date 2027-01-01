@@ -72,12 +72,13 @@ function classifyApprovalSubject(
 
   if (isClaudeConcreteFileChangeToolName(params.toolName)) {
     const edit = claudeFileEditArgsSchema.safeParse(params.input);
-    if (edit.success && getClaudeFileEditPath(edit.data)) {
+    const path = edit.success ? getClaudeFileEditPath(edit.data) : null;
+    if (path) {
       return {
         itemId: params.itemId,
         kind: "file_change",
         sessionGrant: params.permissions,
-        writeScope: null,
+        writeScope: path,
       };
     }
   }
@@ -137,6 +138,27 @@ function formatSessionGrantDescription(
   return clauses.join("; ");
 }
 
+// They draw nothing or reorder the text around them.
+const HIDDEN_CHARACTER_RE =
+  /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/gu;
+
+/** All that a tool would run, send or touch, for a card that otherwise names only the tool. */
+function describeToolInput(input: Record<string, unknown>): string {
+  const values = Object.values(input);
+  if (values.length === 0) return "";
+  const text =
+    values.length === 1 && typeof values[0] === "string"
+      ? values[0]
+      : // Monitor's or PowerShell's command leads, whatever order the agent wrote.
+        JSON.stringify(
+          "command" in input ? { command: input.command, ...input } : input,
+        );
+  return text.replace(
+    HIDDEN_CHARACTER_RE,
+    (character) => `\\u{${character.codePointAt(0)!.toString(16)}}`,
+  );
+}
+
 export function buildClaudeApprovalInteractionPayload(
   args: ClaudePermissionRequestApprovalParams,
 ): ApprovalPendingInteractionPayload {
@@ -144,11 +166,19 @@ export function buildClaudeApprovalInteractionPayload(
   const label = availableDecisions.includes("allow_for_session")
     ? formatSessionGrantDescription(args)
     : "";
+  const subject = classifyApprovalSubject(args);
+  // The label already names a sandbox network ask's host.
+  const input =
+    subject.kind === "permission_grant" &&
+    args.toolName !== CLAUDE_SANDBOX_NETWORK_TOOL_NAME
+      ? describeToolInput(args.input)
+      : "";
   return {
     availableDecisions,
     kind: "approval",
-    reason: args.reason,
-    subject: classifyApprovalSubject(args),
+    // The input leads, so a long reason can't push it out of view.
+    reason: [input, args.reason].filter(Boolean).join("\n") || null,
+    subject,
     ...(label ? { sessionGrantLabel: label } : {}),
   };
 }

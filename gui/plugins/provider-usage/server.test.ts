@@ -4,8 +4,30 @@ import {
   makeHostResponse,
 } from "@cloudroom/plugin-sdk/testing";
 import plugin from "./server.js";
-import type { UsageSnapshot } from "./usage-schema.js";
+import { buildTrajectory, recordMeasurementTrajectory, type TrajectoryHistory } from "./trajectory.js";
+import type { UsageMachine, UsageSnapshot } from "./usage-schema.js";
 import { usageListMethod, usageFetchMethod } from "./usage-source-contract.js";
+
+it("keeps the weekly pace when a newer reading spans less than 2% of the week", () => {
+  const hour = 3_600_000;
+  const now = Date.parse("2026-12-10T12:00:00Z");
+  const resetsAt = new Date(now + 84 * hour).toISOString();
+  const window = { label: "Weekly", usedPercent: 30, resetsAt, cost: null };
+  const machine: UsageMachine = {
+    id: "host", displayName: "Host", status: "connected", error: null,
+    providers: [{
+      id: "codex", providerId: "codex", displayName: "Codex", accountLabel: null,
+      logoUrl: null, icon: null, strings: { iconTint: null }, signInHint: "", expiredHint: "",
+      usage: { status: "ok", accountEmail: null, planLabel: null, windows: [window] },
+    }],
+  };
+  const history: TrajectoryHistory = {};
+  const pace = () => buildTrajectory(history, [machine], now).series[0]?.paceRatio;
+  recordMeasurementTrajectory(history, "codex", [{ ...window, usedPercent: 22 }], now - 4 * hour);
+  expect(pace()).toBe(2);
+  recordMeasurementTrajectory(history, "codex", [{ ...window, usedPercent: 24 }], now - 3.25 * hour);
+  expect(pace()).toBe(2);
+});
 
 it("lists cheaply, fetches only the selected source/provider, preserves failed measurements, and evicts removed resources", async () => {
   let enabled = true;

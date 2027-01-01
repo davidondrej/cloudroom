@@ -989,6 +989,47 @@ describe("claude-code background task translation", () => {
     }
   });
 
+  it("closes a foreground Bash task when its tool result arrives", () => {
+    const harness = createClaudeDeltaHarness();
+    const context = { threadId: "bb-thread-fg-bash" };
+    const task = {
+      task_id: "bg-1",
+      tool_use_id: "tool-1",
+      task_type: "local_bash",
+      description: "sleep 4",
+    };
+    const session_id = "sess-1";
+    harness.translate(spawningToolUseFor(task), context);
+    harness.translate(
+      {
+        type: "system",
+        subtype: "task_started",
+        is_backgrounded: false,
+        uuid: "uuid-1",
+        session_id,
+        ...task,
+      },
+      context,
+    );
+    const content = [
+      { type: "tool_result", tool_use_id: "tool-1", content: "ok" },
+    ];
+    expect(
+      harness.translate(
+        { type: "user", message: { role: "user", content }, session_id },
+        context,
+      ),
+    ).toContainEqual(
+      expect.objectContaining({
+        type: "item/backgroundTask/completed",
+        item: expect.objectContaining({
+          familyId: "bg-1",
+          status: "completed",
+        }),
+      }),
+    );
+  });
+
   it("completes the turn while a workflow keeps running, leaving the task open", () => {
     const harness = createClaudeDeltaHarness();
     const context = { threadId: "bb-thread-workflow" };

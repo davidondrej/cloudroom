@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, readdirSync, renameSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { existsSync, readdirSync, renameSync, statSync } from "node:fs";
+import { rm, utimes } from "node:fs/promises";
 import { isAbsolute, join, relative } from "node:path";
 import { captureDesktopBrowserPage } from "./desktop-browser-capture.js";
 import {
@@ -10,6 +10,7 @@ import {
   WebContentsView,
   session,
   type BrowserWindowConstructorOptions,
+  type Cookie,
   type FilesystemPermissionRequest,
   type NativeImage,
   type RestoreOptions,
@@ -18,9 +19,11 @@ import {
   type WebPreferences,
 } from "electron";
 import {
+  ROOM_DESKTOP_BROWSER_MAX_SNAPSHOT_DATA_URL_LENGTH,
   ROOM_DESKTOP_BROWSER_MAX_TITLE_LENGTH,
   ROOM_DESKTOP_BROWSER_MAX_URL_LENGTH,
   clampRoomDesktopBrowserViewBounds,
+  roomDesktopPageToolsEventSchema,
   type RoomDesktopBrowserAttachRequest,
   type RoomDesktopBrowserFindInPageRequest,
   type RoomDesktopBrowserFindResult,
@@ -37,12 +40,20 @@ import {
   type RoomDesktopBrowserStopFindInPageRequest,
   type RoomDesktopBrowserViewportBounds,
   type RoomDesktopBrowserViewBounds,
+  type RoomDesktopPageToolsMessage,
+  type RoomDesktopPageToolsState,
+  type RoomDesktopSetPageToolsRequest,
 } from "@cloudroom/desktop-contract";
 import type { AppShortcutInput } from "@cloudroom/domain";
+import { SAVED_BROWSER_PROFILE_PREFIX } from "@cloudroom/host-daemon-contract";
 import type { DesktopBrowserShortcut } from "./desktop-browser-shortcuts.js";
 import {
+  PAGE_TOOLS_EVENT_CHANNEL,
+  PAGE_TOOLS_REFRESH_CHANNEL,
+  PAGE_TOOLS_STATE_CHANNEL,
   ROOM_DESKTOP_BROWSER_FIND_RESULT_CHANNEL,
   ROOM_DESKTOP_BROWSER_OPEN_TAB_CHANNEL,
+  ROOM_DESKTOP_BROWSER_PAGE_TOOLS_CHANNEL,
   ROOM_DESKTOP_BROWSER_FOCUSED_CHANNEL,
   ROOM_DESKTOP_BROWSER_SCOPED_OPEN_TAB_CHANNEL,
   ROOM_DESKTOP_BROWSER_SNAPSHOT_CHANNEL,
@@ -51,6 +62,7 @@ import {
 import {
   evaluatePopupRate,
   isAllowedBrowserUrl,
+  isLoopbackHostname,
 } from "./desktop-browser-policy.js";
 
 const POPUP_RATE_WINDOW_MS = 10_000;
@@ -66,7 +78,7 @@ const POPUP_MAX_HEIGHT = 900;
 
 const RESIZE_SNAPSHOT_HIDE_CAP_MS = 80;
 const RESIZE_SNAPSHOT_JPEG_QUALITY = 70;
-/** A card can stay open over its page for minutes, unlike a resize. */
+/** A card can stay open over its page for minutes, unlike a resize. Drawings go to the agent. */
 const STILL_JPEG_QUALITY = 90;
 const RENDERER_RECOVERY_DELAY_MS = 250;
 const RENDERER_RECOVERY_MAX_ATTEMPTS = 2;
@@ -87,15 +99,6 @@ function clampPopupDimension(
     return fallback;
   }
   return Math.min(max, Math.max(min, Math.round(value)));
-}
-
-function isLoopbackHostname(hostname: string): boolean {
-  return (
-    hostname === "localhost" ||
-    hostname.endsWith(".localhost") ||
-    hostname === "[::1]" ||
-    /^127(?:\.\d{1,3}){3}$/.test(hostname)
-  );
 }
 
 function isAllowedPopupNavigationUrl(url: string): boolean {
@@ -150,6 +153,10 @@ const LEGACY_BROWSER_PARTITION_DIR = "bb-browser";
 const ROOM_BROWSER_PARTITION_DIR = "room-browser";
 const AUTOMATION_PARTITION_PREFIX = "room-browser-auto-";
 const LEGACY_AUTOMATION_PARTITION_PREFIX = "bb-browser-automation-";
+/** One per project. Keeps its logins until nobody used it for 90 days. */
+const SAVED_PARTITION_PREFIX = "room-agent-";
+const SAVED_PARTITION_IDLE_MS = 90 * 86_400_000;
+const SESSION_COOKIE_KEEP_S = 30 * 86_400;
 
 const ERR_ABORTED = -3;
 
@@ -194,6 +201,8 @@ interface BrowserViewEntry {
   visible: boolean;
   hiddenSweeps: number;
   activeFindRequestId: number | null;
+  /** What the page bar shows, and the site it is for. */
+  pageTools: { origin: string | null; state: RoomDesktopPageToolsState } | null;
 }
 
 export type DesktopBrowserHostWebContentsPayload =
@@ -204,7 +213,8 @@ export type DesktopBrowserHostWebContentsPayload =
   | RoomDesktopBrowserScopedOpenTabRequest
   | RoomDesktopBrowserSnapshot
   | RoomDesktopBrowserTabRef
-  | RoomDesktopBrowserFindResult;
+  | RoomDesktopBrowserFindResult
+  | RoomDesktopPageToolsMessage;
 
 export interface DesktopBrowserHostContentBounds {
   height: number;
@@ -240,8 +250,10 @@ export interface CreateDesktopBrowserViewManagerArgs {
   ) => DesktopBrowserShortcut | null;
   focusHostWebContents: (hostWebContentsId: number) => void;
   isLiteMode?: () => boolean;
+  /** Draws the page bar. Without it, pages get none. */
+  pageToolsPreloadPath?: string;
   partition?: string;
-  /** Electron's sessionData path; when set, automation partitions left by earlier runs are deleted. */
+  /** Electron's sessionData path; when set, temporary automation partitions left by earlier runs are deleted. */
   sessionDataPath?: string;
 }
 
@@ -311,6 +323,7 @@ export interface DesktopBrowserViewManager {
   goBack(args: HostScopedTabArgs): void;
   goForward(args: HostScopedTabArgs): void;
   reload(args: HostScopedTabArgs): void;
+  refreshIfChanged(args: HostScopedTabArgs): void;
   stop(args: HostScopedTabArgs): void;
   setBounds(
     args: HostScopedRequestArgs<RoomDesktopBrowserSetBoundsRequest>,
@@ -327,12 +340,52 @@ export interface DesktopBrowserViewManager {
   stopFindInPage(
     args: HostScopedRequestArgs<RoomDesktopBrowserStopFindInPageRequest>,
   ): void;
+  setPageTools(args: HostScopedRequestArgs<RoomDesktopSetPageToolsRequest>): void;
   captureStill(args: HostScopedTabArgs): Promise<string | null>;
   beginWindowResize(hostWindow: DesktopBrowserHostWindow): void;
   endWindowResize(hostWindow: DesktopBrowserHostWindow): void;
   prepareWindowReload(hostWindow: DesktopBrowserHostWindow): void;
   releaseWindow(hostWebContentsId: number): void;
-  destroyAll(): void;
+  /** Settles once every saved login is on disk. */
+  destroyAll(): Promise<void>;
+}
+
+/**
+ * Writes a profile's logins to disk. A cookie without an expiry ends with the app, so it gets 30 days.
+ * A tab opened meanwhile could change a cookie between the read and the write, so its own close saves instead.
+ */
+async function saveLogins(
+  browserSession: Session,
+  inUse: () => boolean,
+): Promise<void> {
+  const cookies = await browserSession.cookies.get({});
+  if (inUse()) return;
+  // A cookie listed twice also belongs to a page embedded in another site, and Electron doesn't say which is which.
+  // Writing either back could replace the real login.
+  const id = ({ name, domain, path }: Cookie) => `${name};${domain};${path}`;
+  const ids = cookies.map(id);
+  await Promise.allSettled(
+    cookies
+      .filter(
+        (cookie) =>
+          cookie.session &&
+          ids.indexOf(id(cookie)) === ids.lastIndexOf(id(cookie)),
+      )
+      .map(({ domain = "", hostOnly, ...cookie }) =>
+        browserSession.cookies.set({
+          ...cookie,
+          ...(hostOnly ? {} : { domain }),
+          url: `${cookie.secure ? "https" : "http"}://${domain.replace(/^\./u, "")}${cookie.path ?? "/"}`,
+          expirationDate: Date.now() / 1000 + SESSION_COOKIE_KEEP_S,
+        }),
+      ),
+  );
+  browserSession.flushStorageData();
+  await browserSession.cookies.flushStore();
+  // Marks it as used, for the 90-day cleanup.
+  const now = new Date();
+  if (browserSession.storagePath)
+    await utimes(browserSession.storagePath, now, now);
 }
 
 function jpegDataUrl(image: NativeImage, quality: number): string {
@@ -482,13 +535,15 @@ export function createDesktopBrowserViewManager(
   args: CreateDesktopBrowserViewManagerArgs,
 ): DesktopBrowserViewManager {
   const partition = args.partition ?? ROOM_BROWSER_PARTITION;
+  const { pageToolsPreloadPath } = args;
   const entries = new Map<string, BrowserViewEntry>();
   const unloadedTabs = new Map<string, UnloadedTab>();
   const automationTabListeners = new Set<() => void>();
   const popupWindows = new Set<BrowserWindow>();
   const resizingHostIds = new Set<number>();
   const hardenedSessions = new Map<string, Session>();
-  // Automation profile ids are random per created tab and never stored, so a partition can't be
+  let loginsSaved: Promise<void> = Promise.resolve();
+  // A temporary automation profile's id is random and never stored, so its partition can't be
   // reopened once its last tab closes or the app restarts. Listed before this run makes any (#1672).
   if (args.sessionDataPath !== undefined) {
     const root = join(args.sessionDataPath, "Partitions");
@@ -504,7 +559,10 @@ export function createDesktopBrowserViewManager(
       stale = readdirSync(root).filter(
         (name) =>
           name.startsWith(AUTOMATION_PARTITION_PREFIX) ||
-          name.startsWith(LEGACY_AUTOMATION_PARTITION_PREFIX),
+          name.startsWith(LEGACY_AUTOMATION_PARTITION_PREFIX) ||
+          (name.startsWith(SAVED_PARTITION_PREFIX) &&
+            Date.now() - statSync(join(root, name)).mtimeMs >
+              SAVED_PARTITION_IDLE_MS),
       );
     } catch {}
     void (async () => {
@@ -616,10 +674,12 @@ export function createDesktopBrowserViewManager(
   }
 
   function partitionForProfile(profile: DesktopBrowserTabProfile): string {
+    if (profile.kind === "personal") return partition;
+    const prefix = profile.id.startsWith(SAVED_BROWSER_PROFILE_PREFIX)
+      ? SAVED_PARTITION_PREFIX
+      : AUTOMATION_PARTITION_PREFIX;
     // 16 hex chars: Windows IndexedDB fails past 260-char paths, and long preview hostnames already use most of them (#1843).
-    return profile.kind === "personal"
-      ? partition
-      : `persist:${AUTOMATION_PARTITION_PREFIX}${createHash("sha256").update(profile.id).digest("hex").slice(0, 16)}`;
+    return `persist:${prefix}${createHash("sha256").update(profile.id).digest("hex").slice(0, 16)}`;
   }
 
   function ensureHardenedSession(tabPartition: string): Session {
@@ -660,6 +720,79 @@ export function createDesktopBrowserViewManager(
       hostWindow,
       ROOM_DESKTOP_BROWSER_STATE_CHANNEL,
       buildBrowserState(tabId, entry),
+    );
+  }
+
+  /** A tab that went to another site keeps the bar off it until the app says so. */
+  function sendPageTools({
+    pageTools,
+    visible,
+    webContents,
+  }: BrowserViewEntry): void {
+    const isItsSite = pageTools?.origin === webOrigin(webContents.getURL());
+    webContents.send(
+      PAGE_TOOLS_STATE_CHANNEL,
+      pageTools && isItsSite ? pageTools.state : null,
+      visible,
+    );
+  }
+
+  function loadAgain({ webContents }: BrowserViewEntry): void {
+    // A normal reload guesses how long a file stays fresh. While you build a site, that shows old CSS.
+    if (isLoopbackHostname(URL.parse(webContents.getURL())?.hostname ?? ""))
+      webContents.reloadIgnoringCache();
+    else webContents.reload();
+  }
+
+  function wirePageTools(
+    hostWindow: DesktopBrowserHostWindow,
+    tabId: string,
+    entry: BrowserViewEntry,
+  ): void {
+    const { webContents } = entry;
+    webContents.on("dom-ready", () => {
+      if (entry.pageTools !== null) sendPageTools(entry);
+    });
+    // Out of sight, an agent may be using it. The page checks again when the user is back.
+    webContents.ipc.on(PAGE_TOOLS_REFRESH_CHANNEL, () => {
+      if (entry.visible) loadAgain(entry);
+    });
+    webContents.ipc.handle(
+      PAGE_TOOLS_EVENT_CHANNEL,
+      async ({ senderFrame }, payload: unknown) => {
+        const { data: event } =
+          roomDesktopPageToolsEventSchema.safeParse(payload);
+        if (
+          event === undefined ||
+          senderFrame === null ||
+          senderFrame.parent !== null ||
+          entry.pageTools === null ||
+          !entry.visible
+        ) {
+          return;
+        }
+        let picture: string | null = null;
+        if (event.type === "drawing" && !event.isEmpty) {
+          const image = await webContents.capturePage();
+          if (image.isEmpty()) return;
+          picture = jpegDataUrl(image, STILL_JPEG_QUALITY);
+          // A page full of photos on a 5K screen.
+          if (picture.length > ROOM_DESKTOP_BROWSER_MAX_SNAPSHOT_DATA_URL_LENGTH)
+            picture = jpegDataUrl(image, RESIZE_SNAPSHOT_JPEG_QUALITY);
+        }
+        send(hostWindow, ROOM_DESKTOP_BROWSER_PAGE_TOOLS_CHANNEL, {
+          tabId,
+          event,
+          picture,
+        });
+        // What the user types next belongs in the message box.
+        if (
+          (event.type === "tag" || picture !== null) &&
+          hostWindow.isFocused?.() === true
+        ) {
+          args.focusHostWebContents(hostWindow.webContents.id);
+        }
+      },
     );
   }
 
@@ -943,7 +1076,10 @@ export function createDesktopBrowserViewManager(
     const view = new WebContentsView({
       webPreferences: {
         ...hardenedWebPreferences(tabPartition),
+        ...(pageToolsPreloadPath ? { preload: pageToolsPreloadPath } : {}),
         backgroundThrottling: args.profile.kind === "personal",
+        // A page that loads again by itself must not take the keyboard from the message box.
+        focusOnNavigation: false,
       },
     });
     const entry: BrowserViewEntry = {
@@ -965,8 +1101,10 @@ export function createDesktopBrowserViewManager(
       visible: false,
       hiddenSweeps: 0,
       activeFindRequestId: null,
+      pageTools: null,
     };
     wireWebContents(args.hostWindow, args.tabId, entry);
+    if (pageToolsPreloadPath) wirePageTools(args.hostWindow, args.tabId, entry);
     let stage: BaseWindow | null = null;
     if (process.platform === "win32" && args.hostWindow.isMinimized?.()) {
       // Windows never paints a view first added to a minimized window, so every screenshot
@@ -1021,18 +1159,23 @@ export function createDesktopBrowserViewManager(
       entry.webContents.close();
     }
     const browserSession = hardenedSessions.get(entry.partition);
+    const inUse = () =>
+      [...entries.values()].some(
+        (other) => other.partition === entry.partition,
+      );
     if (
       entry.profile.kind === "automation" &&
       browserSession !== undefined &&
-      ![...entries.values()].some(
-        (other) => other.partition === entry.partition,
-      )
+      !inUse()
     ) {
-      // Its last tab is gone, so nothing can reopen it: free its disk now (#1672).
-      void Promise.all([
-        browserSession.clearCache(),
-        browserSession.clearStorageData(),
-      ]).catch(() => {});
+      // Its last tab is gone: free its disk now (#1672), but keep a project's logins.
+      void browserSession.clearCache().catch(() => {});
+      if (entry.partition.startsWith(`persist:${SAVED_PARTITION_PREFIX}`)) {
+        const saved = saveLogins(browserSession, inUse).catch(() => {});
+        loginsSaved = loginsSaved.then(() => saved);
+      } else {
+        void browserSession.clearStorageData().catch(() => {});
+      }
     }
     notifyAutomationTabs();
   }
@@ -1167,6 +1310,16 @@ export function createDesktopBrowserViewManager(
     }, 0);
   }
 
+  /** The user goes somewhere: a stopped page gets a new try, and the page gets the keyboard. */
+  function prepareUserLoad(
+    entry: BrowserViewEntry,
+    hostWindow: DesktopBrowserHostWindow,
+  ): void {
+    resetEntryRendererRecovery(entry);
+    applyEntryVisibility(entry, hostWindow);
+    if (entry.visible) focusEntryWithoutNotifying(entry);
+  }
+
   function setEntryVisibility(
     {
       hostWindow,
@@ -1180,6 +1333,7 @@ export function createDesktopBrowserViewManager(
       const wasVisible = entry.visible;
       if (request.visible) entry.hiddenSweeps = 0;
       entry.visible = request.visible;
+      if (entry.pageTools && wasVisible !== entry.visible) sendPageTools(entry);
       applyEntryVisibility(entry, hostWindow);
       scheduleEntryRendererRecovery(entry, hostWindow, request.tabId);
       if (
@@ -1357,16 +1511,14 @@ export function createDesktopBrowserViewManager(
     },
     navigate({ hostWindow, request }) {
       withEntry({ hostWindow, tabId: request.tabId }, (entry) => {
-        resetEntryRendererRecovery(entry);
-        applyEntryVisibility(entry, hostWindow);
+        prepareUserLoad(entry, hostWindow);
         loadIfNeeded(entry, request.url);
       });
     },
     goBack({ hostWindow, tabId }) {
       withEntry({ hostWindow, tabId }, (entry) => {
         if (entry.webContents.navigationHistory.canGoBack()) {
-          resetEntryRendererRecovery(entry);
-          applyEntryVisibility(entry, hostWindow);
+          prepareUserLoad(entry, hostWindow);
           entry.webContents.navigationHistory.goBack();
         }
       });
@@ -1374,18 +1526,32 @@ export function createDesktopBrowserViewManager(
     goForward({ hostWindow, tabId }) {
       withEntry({ hostWindow, tabId }, (entry) => {
         if (entry.webContents.navigationHistory.canGoForward()) {
-          resetEntryRendererRecovery(entry);
-          applyEntryVisibility(entry, hostWindow);
+          prepareUserLoad(entry, hostWindow);
           entry.webContents.navigationHistory.goForward();
         }
       });
     },
     reload({ hostWindow, tabId }) {
       withEntry({ hostWindow, tabId }, (entry) => {
-        resetEntryRendererRecovery(entry);
-        entry.webContents.reload();
-        applyEntryVisibility(entry, hostWindow);
+        prepareUserLoad(entry, hostWindow);
+        loadAgain(entry);
       });
+    },
+    refreshIfChanged({ hostWindow, tabId }) {
+      const entry = entries.get(browserViewKey(hostWindow, tabId));
+      if (!entry || entry.webContents.isDestroyed()) return;
+      const { webContents, lastErrorText, rendererRecoveryState } = entry;
+      if (lastErrorText === null) webContents.send(PAGE_TOOLS_REFRESH_CHANNEL);
+      else if (rendererRecoveryState === "healthy") {
+        // Nothing answered there. Once something does, it shows.
+        webContents.session.fetch(webContents.getURL()).then(
+          () => {
+            if (!webContents.isDestroyed() && entry.lastErrorText !== null)
+              loadAgain(entry);
+          },
+          () => undefined,
+        );
+      }
     },
     stop({ hostWindow, tabId }) {
       withEntry({ hostWindow, tabId }, (entry) => {
@@ -1420,6 +1586,15 @@ export function createDesktopBrowserViewManager(
     },
     setVisibleWithoutFocus({ hostWindow, request }) {
       setEntryVisibility({ hostWindow, request }, false);
+    },
+    setPageTools({ hostWindow, request }) {
+      const entry = entries.get(browserViewKey(hostWindow, request.tabId));
+      if (!entry || entry.webContents.isDestroyed()) return;
+      entry.pageTools = request.state && {
+        origin: webOrigin(entry.webContents.getURL()),
+        state: request.state,
+      };
+      sendPageTools(entry);
     },
     async captureStill({ hostWindow, tabId }) {
       const entry = entries.get(browserViewKey(hostWindow, tabId));
@@ -1500,6 +1675,7 @@ export function createDesktopBrowserViewManager(
       for (const [key, entry] of [...entries.entries()]) {
         disposeEntry(key, entry);
       }
+      return loginsSaved;
     },
   };
 }

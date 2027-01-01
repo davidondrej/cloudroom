@@ -49,6 +49,7 @@ const PLUGIN_MANAGEMENT_ROOTS = [
   "plugin-catalog-search",
   "plugin-safe-mode",
   "human-clicks",
+  "team-skills",
 ] as const;
 
 const THREAD_STORAGE_ENV_ROOTS = [

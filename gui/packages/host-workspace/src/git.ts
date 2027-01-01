@@ -4,11 +4,17 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import {
+  createGitCommandCancelledError,
+  createGitCommandFailedError,
+  createGitRepoQueries,
   credentialArgsWithoutSelector,
-  describeGitFailure,
+  detectActiveGitOperationKind,
   gitSafetyArgs,
   repoConfigSafety,
-  WorkspaceError as ProviderWorkspaceError,
+  WorkspaceError,
+  type GitCommandResult,
+  type GitProcessOptions,
+  type GitRepoKind,
 } from "room-environment-provider-host/git";
 import {
   createGitBranchQueries,
@@ -22,26 +28,19 @@ import {
 } from "@cloudroom/domain";
 import {
   killProcessGroup,
-  pathExists,
   sanitizeInheritedChildProcessEnv,
   supportsProcessGroups,
 } from "@cloudroom/process-utils";
 
+export {
+  WorkspaceError,
+  type GitCommandResult,
+  type GitProcessOptions,
+  type GitRepoKind,
+};
+
 const execFileAsync = promisify(execFile);
 const DEFAULT_BUFFER_BYTES = 16 * 1024 * 1024;
-
-export class WorkspaceError extends Error {
-  readonly code: string;
-  constructor(code: string, message: string, options?: { cause?: unknown }) {
-    super(message, options);
-    this.code = code;
-    this.name = "WorkspaceError";
-  }
-}
-
-export interface GitProcessOptions {
-  shellPath?: string;
-}
 
 export interface RunGitOptions extends GitProcessOptions {
   cwd: string;
@@ -80,29 +79,11 @@ interface BranchRefsWithDefaults {
   remoteBranches: string[];
 }
 
-export interface GitCommandResult {
-  stdout: string;
-  stderr: string;
-  exitCode: number;
-  /** Set when Git never started, such as "spawn git ENOTCONN" (#2972). */
-  launchError?: string;
-}
-
-type ActiveWorkspaceGitOperationKind = Exclude<
-  WorkspaceGitOperation["kind"],
-  "none" | "unknown"
->;
-
 interface PorcelainEntry {
   path: string;
   status: string;
   indexStatus: string;
   worktreeStatus: string;
-}
-
-interface WorkspaceGitOperationMarker {
-  kind: ActiveWorkspaceGitOperationKind;
-  markerNames: string[];
 }
 
 interface ParsedPorcelainPathToken {
@@ -119,13 +100,6 @@ const CONFLICT_PORCELAIN_STATUSES = new Set<string>([
   "AA",
   "UU",
 ]);
-
-const WORKSPACE_GIT_OPERATION_MARKERS: WorkspaceGitOperationMarker[] = [
-  { kind: "rebase", markerNames: ["rebase-merge", "rebase-apply"] },
-  { kind: "merge", markerNames: ["MERGE_HEAD"] },
-  { kind: "cherry-pick", markerNames: ["CHERRY_PICK_HEAD"] },
-  { kind: "revert", markerNames: ["REVERT_HEAD"] },
-];
 
 const GIT_QUOTED_PATH_ESCAPE_BYTES = new Map<string, number>([
   ['"', 34],
@@ -157,15 +131,34 @@ function getExitCode(error: ExecFileException | undefined): number {
   return 1;
 }
 
-function resolveGitProcessEnv(
+// The personal workspace plugin and its older, environment-based layout (#5649).
+function personalWorkspaceCeiling(cwd: string): string | undefined {
+  const parent = path.dirname(path.resolve(cwd));
+  if (
+    parent.endsWith(
+      path.normalize("/plugins/environment-personal-workspace/host-data/workspaces"),
+    ) ||
+    (path.basename(parent) === "personal-workspaces" &&
+      path.basename(cwd).startsWith("env_"))
+  ) {
+    return parent;
+  }
+  return undefined;
+}
+
+export function resolveGitProcessEnv(
+  cwd: string,
   args: ResolveGitProcessEnvArgs,
 ): NodeJS.ProcessEnv {
+  const ceiling = personalWorkspaceCeiling(cwd);
   return {
     ...sanitizeInheritedChildProcessEnv({
       env: process.env,
       ...(args.shellPath !== undefined ? { shellPath: args.shellPath } : {}),
     }),
     ...args.env,
+    // Let Git find a repo created here, never a dotfiles repo above it.
+    ...(ceiling ? { GIT_CEILING_DIRECTORIES: ceiling } : {}),
   };
 }
 
@@ -219,29 +212,6 @@ function createGitCommandTimedOutError(
   );
 }
 
-function createGitCommandCancelledError(
-  args: string[],
-  cause?: unknown,
-): WorkspaceError {
-  return new WorkspaceError(
-    "provision_cancelled",
-    `git ${args.join(" ")} was cancelled`,
-    { cause },
-  );
-}
-
-function createGitCommandFailedError(
-  args: string[],
-  stderr: string,
-  cause?: unknown,
-): WorkspaceError {
-  return new WorkspaceError(
-    "git_command_failed",
-    describeGitFailure(args, stderr),
-    { cause },
-  );
-}
-
 export async function runGit(
   args: string[],
   options: RunGitOptions,
@@ -250,7 +220,7 @@ export async function runGit(
     throw createGitCommandCancelledError(args, options.signal.reason);
   }
   try {
-    let env = resolveGitProcessEnv({
+    let env = resolveGitProcessEnv(options.cwd, {
       env: options.env,
       shellPath: options.shellPath,
     });
@@ -302,8 +272,8 @@ export async function runGit(
       exitCode: 0,
     };
   } catch (error) {
-    if (error instanceof ProviderWorkspaceError) {
-      throw new WorkspaceError(error.code, error.message, { cause: error });
+    if (error instanceof WorkspaceError) {
+      throw error;
     }
     if (options.signal?.aborted) {
       throw createGitCommandCancelledError(args, error);
@@ -342,56 +312,26 @@ export async function runGit(
   }
 }
 
-export async function getAbsoluteGitDir(
-  cwd: string,
-  options: GitProcessOptions = {},
-): Promise<string> {
-  const result = await runGit(["rev-parse", "--absolute-git-dir"], {
-    cwd,
-    ...options,
-  });
-  const gitDir = result.stdout.trim();
-  if (!gitDir) {
-    throw new WorkspaceError(
-      "git_command_failed",
-      `git rev-parse --absolute-git-dir returned no path for ${cwd}`,
-    );
-  }
-  return path.resolve(gitDir);
-}
+const {
+  getAbsoluteGitDir,
+  getGitCommonDir,
+  probeGitRepoKind,
+  detectGitRepoKind,
+  detectGitRepo,
+  detectGitSource,
+  ensureGitRepo,
+  getCurrentBranch,
+} = createGitRepoQueries({ runGit });
 
-export async function getGitCommonDir(
-  cwd: string,
-  options: GitProcessOptions & { signal?: AbortSignal } = {},
-): Promise<string> {
-  const result = await runGit(["rev-parse", "--git-common-dir"], {
-    cwd,
-    ...options,
-  });
-  const commonDir = result.stdout.trim();
-  if (!commonDir) {
-    throw new WorkspaceError(
-      "git_command_failed",
-      `git rev-parse --git-common-dir returned no path for ${cwd}`,
-    );
-  }
-  return path.resolve(cwd, commonDir);
-}
-
-async function findWorkspaceGitOperationMarker(
-  gitDir: string,
-): Promise<WorkspaceGitOperationMarker | undefined> {
-  for (const marker of WORKSPACE_GIT_OPERATION_MARKERS) {
-    for (const markerName of marker.markerNames) {
-      if (await pathExists(path.join(gitDir, markerName))) {
-        return marker;
-      }
-    }
-  }
-  return undefined;
-}
-
-export type GitRepoKind = "work-tree" | "bare" | "none";
+export {
+  getAbsoluteGitDir,
+  getGitCommonDir,
+  detectGitRepoKind,
+  detectGitRepo,
+  detectGitSource,
+  ensureGitRepo,
+  getCurrentBranch,
+};
 
 function fsErrorCode(error: unknown): string | undefined {
   return error instanceof Error &&
@@ -443,6 +383,7 @@ async function describeNonGitPathReason(
     return "Path is not accessible";
   }
   const startDir = await fs.realpath(cwd).catch(() => path.resolve(cwd));
+  const ceiling = personalWorkspaceCeiling(cwd);
   let current = startDir;
   while (true) {
     try {
@@ -460,7 +401,7 @@ async function describeNonGitPathReason(
       }
     }
     const parent = path.dirname(current);
-    if (parent === current) {
+    if (parent === current || ceiling !== undefined) {
       break;
     }
     current = parent;
@@ -472,38 +413,6 @@ async function describeNonGitPathReason(
     return BARE_GIT_REPOSITORY_REASON;
   }
   return PLAIN_NON_GIT_DIRECTORY_REASON;
-}
-
-async function probeGitRepoKind(
-  cwd: string,
-  options: GitTimeoutOptions = {},
-): Promise<{ kind: GitRepoKind; stderr: string; launchError?: string }> {
-  const result = await runGit(
-    ["rev-parse", "--is-inside-work-tree", "--is-bare-repository"],
-    { cwd, ...options, allowFailure: true },
-  );
-  if (result.exitCode !== 0) {
-    return {
-      kind: "none",
-      stderr: result.stderr,
-      launchError: result.launchError,
-    };
-  }
-  const [insideWorkTree, bare] = trimOutput(result.stdout).split(/\r?\n/u);
-  if (insideWorkTree === "true") {
-    return { kind: "work-tree", stderr: "" };
-  }
-  if (bare === "true") {
-    return { kind: "bare", stderr: "" };
-  }
-  return { kind: "none", stderr: result.stderr };
-}
-
-export async function detectGitRepoKind(
-  cwd: string,
-  options: GitTimeoutOptions = {},
-): Promise<GitRepoKind> {
-  return (await probeGitRepoKind(cwd, options)).kind;
 }
 
 export async function inspectGitRepoKind(
@@ -524,13 +433,6 @@ export async function inspectGitRepoKind(
   };
 }
 
-export async function detectGitRepo(
-  cwd: string,
-  options: GitTimeoutOptions = {},
-): Promise<boolean> {
-  return (await detectGitRepoKind(cwd, options)) === "work-tree";
-}
-
 export async function detectLinkedWorktree(
   cwd: string,
   options: GitTimeoutOptions = {},
@@ -544,27 +446,6 @@ export async function detectLinkedWorktree(
     return false;
   }
   return gitDirResult.stdout.trim().includes("/worktrees/");
-}
-
-export async function detectGitSource(
-  cwd: string,
-  options: GitTimeoutOptions = {},
-): Promise<boolean> {
-  return (await detectGitRepoKind(cwd, options)) !== "none";
-}
-
-export async function ensureGitRepo(
-  cwd: string,
-  options: GitTimeoutOptions = {},
-): Promise<void> {
-  if (await detectGitSource(cwd, options)) {
-    return;
-  }
-
-  throw new WorkspaceError(
-    "not_git_repo",
-    `Path is not a git repository: ${cwd}`,
-  );
 }
 
 async function readHeadSha(
@@ -582,27 +463,6 @@ async function readHeadSha(
 
   const sha = trimOutput(result.stdout);
   return sha || null;
-}
-
-export async function getCurrentBranch(
-  cwd: string,
-  options: GitTimeoutOptions = {},
-): Promise<string | undefined> {
-  if (!(await detectGitRepo(cwd, options))) {
-    return undefined;
-  }
-
-  const result = await runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], {
-    cwd,
-    ...options,
-    allowFailure: true,
-  });
-  if (result.exitCode !== 0) {
-    return undefined;
-  }
-
-  const branchName = trimOutput(result.stdout);
-  return branchName || undefined;
 }
 
 export async function getCheckoutRef(
@@ -772,28 +632,46 @@ function hasPorcelainConflict(entries: PorcelainEntry[]): boolean {
   );
 }
 
-function buildActiveWorkspaceGitOperation(
-  kind: ActiveWorkspaceGitOperationKind,
-  hasConflicts: boolean,
-): WorkspaceGitOperation {
-  switch (kind) {
-    case "merge":
-      return { kind: "merge", hasConflicts };
-    case "rebase":
-      return { kind: "rebase", hasConflicts };
-    case "cherry-pick":
-      return { kind: "cherry-pick", hasConflicts };
-    case "revert":
-      return { kind: "revert", hasConflicts };
-  }
-}
-
 export async function getWorkspaceGitOperation(
   cwd: string,
   options: GitProcessOptions = {},
 ): Promise<WorkspaceGitOperation> {
   return (await readWorkspaceGitState(cwd, options)).operation;
 }
+
+function createTrackedStatusReader() {
+  const active = new Map<string, { started: number; scan: Promise<GitCommandResult> }>();
+  return (cwd: string, options: GitProcessOptions) => {
+    // Linked worktrees share a Git common directory, but each has its own status.
+    const key = JSON.stringify([cwd, options.shellPath]);
+    const pending = active.get(key);
+    // The host RPC retries at 15s, after up to 5s spent refreshing refs. Let that
+    // retry start a new scan while the first can still return a late success.
+    const started = performance.now();
+    if (pending && started - pending.started < 10_000) return pending.scan;
+
+    const signal = AbortSignal.timeout(30_000);
+    const scan = runGit(
+      [
+        "--no-optional-locks",
+        "status",
+        "--porcelain=v1",
+        "--untracked-files=no",
+        "--ignore-submodules=dirty",
+      ],
+      { cwd, ...options, signal },
+    ).catch((error: unknown) => {
+      if (signal.aborted) throw new WorkspaceError("git_command_timeout", "Git status timed out.", { cause: error });
+      throw error;
+    }).finally(() => {
+      if (active.get(key)?.scan === scan) active.delete(key);
+    });
+    active.set(key, { started, scan });
+    return scan;
+  };
+}
+
+const readTrackedStatus = createTrackedStatusReader();
 
 export async function readWorkspaceGitState(
   cwd: string,
@@ -806,25 +684,16 @@ export async function readWorkspaceGitState(
 
   const [gitDir, status] = await Promise.all([
     getAbsoluteGitDir(cwd, options),
-    runGit(
-      [
-        "--no-optional-locks",
-        "status",
-        "--porcelain=v1",
-        "--untracked-files=no",
-        "--ignore-submodules=dirty",
-      ],
-      { cwd, ...options },
-    ),
+    readTrackedStatus(cwd, options),
   ]);
   const hasConflicts = hasPorcelainConflict(
     parsePorcelainEntries(status.stdout),
   );
-  const marker = await findWorkspaceGitOperationMarker(gitDir);
+  const operationKind = await detectActiveGitOperationKind(gitDir);
   return {
     hasUncommittedChanges: status.stdout.trim().length > 0,
-    operation: marker
-      ? buildActiveWorkspaceGitOperation(marker.kind, hasConflicts)
+    operation: operationKind
+      ? { kind: operationKind, hasConflicts }
       : { kind: "none" },
   };
 }
@@ -852,7 +721,7 @@ async function fetchRemoteBranchesNonInteractively(
   cwd: string,
   options: GitTimeoutOptions,
 ): Promise<FetchRemoteBranchesResult> {
-  let env = resolveGitProcessEnv({
+  let env = resolveGitProcessEnv(cwd, {
     shellPath: options.shellPath,
     env: {
       GIT_TERMINAL_PROMPT: "0",
@@ -1033,7 +902,7 @@ export async function readGitBlob(
   const args = [...gitSafetyArgs(), "cat-file", "blob", target];
   // A partial clone fetches a missing blob, with no transport program the checkout picks (#3721).
   const { env } = await repoConfigSafety(cwd, {
-    env: resolveGitProcessEnv({ env: undefined, shellPath: options.shellPath }),
+    env: resolveGitProcessEnv(cwd, { env: undefined, shellPath: options.shellPath }),
   });
   try {
     const result = await execFileAsync("git", args, {

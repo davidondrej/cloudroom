@@ -69,16 +69,21 @@ export interface CloudroomStatus {
   cloudPaused?: boolean;
   /** The account's plan (free, pro, super, ultra) from the website's mode check; null while billing is off or unknown. */
   plan?: string | null;
-  /** The unpaid plan while the account is temporarily on Free. Older servers omit this. */
+  /** The plan whose renewal payment failed. Older servers omit this. */
   failedRenewal?: "pro" | "super" | "ultra" | "business" | "subscription" | null;
+  /** That plan stays on until then. Null once the account is temporarily on Free. Older servers omit this. */
+  graceUntil?: string | null;
   /** The account's Cloud Credits this credit period and when they refill (`resetsAt`, ADR 20261108-142517): Free's sidebar
    *  card, paid plans' meter from 75%. Null while billing is off or in the cloud queue; null credits while metering is stale. */
   planUsage?: { plan: string; credits: number | null; creditsLimit: number; resetsAt?: string | null; extraCredits?: number; extraCreditsTotal?: number; callEligible?: boolean; threadsLeft?: number | null; threadsHourLeft?: number | null } | null;
+  /** The built-in agent's models this account can't use without a plan or extra credits, such as `gpt-6.3-astra`. Older servers omit this. */
+  lockedModels?: string[];
   /** Thread families burning Cloud Credits fast, by top thread: credits in the last hour, and how many subagents used most
-   *  of them (0: the thread itself). The sidebar shows a red line under each (docs/scopes/credit-burn.md). */
+   *  of them (0: the thread itself). The sidebar shows a red line under each while it works (docs/scopes/credit-burn.md). */
   burning?: Record<string, { credits: number; subagents: number }>;
-  /** The switch in Settings → General → DeepAPI. Null hides it. */
-  deepapi?: { enabled: boolean } | null;
+  /** The switch and the daily cap in Settings → General → DeepAPI. Null hides them. `capPercent`: how much of the plan's
+   *  monthly credits DeepAPI may use a day, 0 for no cap. Older websites omit it. */
+  deepapi?: { enabled: boolean; capPercent?: number } | null;
   /** Set when another computer owns this account's Cloud skills, so this computer can show a one-time notice. */
   skillsOwnedBy?: CloudSkillsSource | null;
 }
@@ -93,6 +98,8 @@ export interface CloudroomCodexAuth {
   user_code: string | null;
   /** Claude and Codex: when Cloudroom started installing the missing CLI for this sign-in, in ms since 1970. */
   installing_since?: number | null;
+  /** Claude on Windows: how much of that install is downloaded. */
+  install_download?: { done_mb: number; total_mb: number } | null;
 }
 
 export interface CloudroomGithubAuth extends CloudroomCodexAuth {
@@ -139,6 +146,9 @@ export interface CloudEnvironmentSummary {
   mcpCount: number;
   hasSetup: boolean;
 }
+
+/** `to`: the teammates who get the key, by email. `add` and `drop`: who gets it now, and who no longer does. */
+export type TeamKeyRequest = { op: "save"; name: string; value: string; to: string[] } | { op: "share"; id: string; add: string[]; drop: string[] } | { op: "remove" | "copy"; id: string };
 
 /** One connected GitHub account stored for Cloud environments (tokens never returned). */
 export interface CloudGithubAccountSummary {
@@ -337,6 +347,8 @@ export interface CloudAutomation {
   prompt: string;
   cron: string | null;
   timezone: string;
+  /** Moves with the user's time zone. Only the Loops plugin knows, on the computer that set it (`timezone: "mine"`). */
+  my_time?: true;
   run_at: string | null;
   enabled: boolean;
   next_run_at: string | null;
@@ -495,7 +507,7 @@ export type CodexAccountsInput =
   | { action: "list" | "start" }
   | { action: "poll"; sessionId: string }
   | { action: "use"; id: string | null }
-  | { action: "remove"; id: string }
+  | { action: "remove" | "check"; id: string }
   | { action: "rename"; id: string; name: string }
   | { action: "move"; id: string; direction: "up" | "down" };
 export interface CodexAccountView { id: string; name: string | null; email: string | null; plan: string | null; inUse: boolean; error: string | null; credits?: { detail: string | null } | null; windows: { label: string; usedPercent: number; resetsAt: number | null }[] }
@@ -584,11 +596,19 @@ export interface CloudroomArea {
   acceptGpuOffer(input: { threadId: string; itemId: string }): Promise<{ ok: boolean }>;
   /** The question under a finished Cloud thread that did a job worth repeating, like "Do this every day at 9:00", or the user's answer to it (docs/scopes/loops.md). */
   loopOffer(input: { threadId: string; action?: "accepted" | "dismissed" }, signal?: AbortSignal): Promise<{ offer: { say: string } | null }>;
-  /** The user's click on "Out of memory · Double it", or on its ✕ (docs/scopes/sandboxes.md). Refused for an agent. */
+  /** The user's click on "Out of memory | Click to double", or on its ✕ (docs/scopes/sandboxes.md). Refused for an agent. */
   answerMemoryOffer(input: { threadId: string; action: "accepted" | "dismissed" }): Promise<{ ok: boolean }>;
+  /** Whether the command a Cloud thread runs waits on a full CPU: `cpus` a click gives, or when to ask again. Neither: not for this command. */
+  cpuOffer(input: { threadId: string }, signal?: AbortSignal): Promise<{ cpus?: number; againMs?: number }>;
+  /** The user's click on "CPU maxed out | Click to double", or on its ✕. Refused for an agent. */
+  answerCpuOffer(input: { threadId: string; action: "accepted" | "dismissed" }): Promise<{ ok: boolean }>;
+  /** What "Add 32 GB" on a low Cloud disk may offer, or null. With `accept`, the user's click on it (docs/scopes/sandboxes.md). Refused for an agent. */
+  moreDisk(input: { threadId: string; accept?: MoreDisk }, signal?: AbortSignal): Promise<{ offer: MoreDisk | null }>;
   refusalCheck(input: { userMessage: string; agentReply: string }, signal?: AbortSignal): Promise<{ refused: boolean }>;
   promptSuggestion(input: { threadId: string }, signal?: AbortSignal): Promise<{ suggestion: string | null }>;
   promptSuggestionModel(signal?: AbortSignal): Promise<{ model: string | null }>;
+  /** Names for a shared port's link, from what runs there (docs/scopes/mobile.md#link-names). `named`: the names this host has, with the port each opens now. Without `pick`, only which app it is. */
+  linkName(input: { hostId: string; port: number; named: { name: string; port: number | null; app: LinkedApp }[]; pick: boolean }): Promise<LinkName>;
   promptSuggestionEvent(input: { threadId: string; action: "shown" | "accepted" }): Promise<{ ok: boolean }>;
   /** A skill to save, when this thread just finished a job the user keeps repeating (docs/scopes/skill-suggestions.md). */
   skillSuggestion(input: { threadId: string }, signal?: AbortSignal): Promise<{ suggestion: { name: string; what: string; count: number; prompt: string } | null }>;
@@ -621,7 +641,7 @@ export interface CloudroomArea {
   hermesSignIn(provider: string, apiKey?: string): Promise<void>;
   /** Whether DeepAPI is paid from the account's Cloud Credits (Settings → General → DeepAPI). */
   requestDeepapiConsent(thread: string, id: string, signal?: AbortSignal): Promise<{ approved: boolean }>;
-  setDeepapi(enabled: boolean): Promise<void>;
+  setDeepapi(change: { enabled?: boolean; capPercent?: number; replace?: true }): Promise<void>;
   environment(signal?: AbortSignal, envId?: string | null): Promise<CloudEnvironment>;
   updateEnvironment(change: CloudEnvironmentChange): Promise<CloudEnvironment>;
   autoDelete(signal?: AbortSignal): Promise<AutoDeleteSetting>;
@@ -638,6 +658,8 @@ export interface CloudroomArea {
   org(input: { action: string } & Record<string, unknown>): Promise<unknown>;
   /** Needs the user's own click in the app. */
   answerTeamScript(input: { id: string; approve: boolean }): Promise<unknown>;
+  /** Team API keys (docs/scopes/organizations.md#api-keys). Needs the user's own click in the app. `copy` answers the key. */
+  teamKey(input: TeamKeyRequest): Promise<unknown>;
   /** Connectors (docs/scopes/connectors.md): cloud-native MCP auth & tool gateway. */
   connectors(input: { action: string } & Record<string, unknown>, signal?: AbortSignal): Promise<unknown>;
   /** Shared projects (docs/scopes/shared-projects.md): passes one request to the website's `/api/desktop/project-shares`, signed in as this account. */
@@ -710,6 +732,10 @@ export interface CloudroomArea {
   retryHermes(threadId: string): Promise<void>;
   /** Clears package caches and Git-ignored dependency and build folders on a Cloud thread's sandbox, even while a full disk pauses its agent. */
   clearDisk(threadId: string): Promise<{ freedBytes: number }>;
+  /** Merges a Cloud subagent's edits into its parent's folder on this computer. `message` says how it went. */
+  takeEdits(threadId: string): Promise<{ message: string }>;
+  /** The biggest folders on a Cloud thread's disk, and what `clearDisk` would free. Works while a full disk pauses its agent. */
+  diskUse(threadId: string, signal?: AbortSignal): Promise<{ folders: { path: string; bytes: number; cache: boolean }[]; cacheBytes: number }>;
   /** Copies a Cloud thread's project into its folder again after the copy failed. */
   retryCopy(threadId: string): Promise<{ status?: "cloning" | "copied" | "folder_not_empty" }>;
   /** During an outage, continues a Cloud thread from its older copy instead of waiting; newer work is lost. */
@@ -891,12 +917,21 @@ export interface ThreadSite {
 export interface HostedSite {
   slug: string;
   url: string;
+  target?: "r2" | "metal";
+  tier?: string;
+  sleepMinutes?: number;
+  runtime?: string;
   visibility: "public" | "private";
   status: "active" | "grace" | "paused" | "killed";
   /** 0 until its first upload finishes. */
   deployBytes: number;
   updatedAt: string;
 }
+
+/** What tells a shared port's app from others: the folder its server runs in, null when unknown, and its page's title. */
+export interface LinkedApp { folder: string | null; title: string }
+/** What a shared port's link may be called, best first, or the name its app already has. `app` is null while no server runs there. */
+export interface LinkName { app: LinkedApp | null; keep: string | null; names: string[] }
 
 /** A thread's site, for the built-in browser's Publish button. */
 export interface ThreadPublish {
@@ -906,11 +941,16 @@ export interface ThreadPublish {
   error: { code: string; message: string; output?: string; folder?: string } | null;
   /** `local`: it calls a server on the user's computer, which its visitors can't reach. `folder`: where it comes from, the `file:` address of one HTML file. */
   site: Pick<HostedSite, "slug" | "url" | "visibility" | "status"> & { updatedAt: number; local: boolean; folder?: string | null } | null;
+  /** How many sites this computer's threads have online. */
+  sites: number;
   /** A message was sent since the site's code, so an update may be due. */
   behind: boolean;
   /** What the card's form starts with: what the running or failed publish was asked for, else an address to offer. */
   form: { slug: string; public?: boolean };
 }
+
+/** `add_gb` more disk for a Cloud thread, the size that makes, and what that part costs, awake or asleep. */
+export type MoreDisk = { add_gb: number; disk_gb: number; credits_per_day: number };
 
 /** A thread's file and its copy in cloud storage, for the file preview's Save card. */
 export interface ThreadFileSave {
@@ -949,7 +989,7 @@ export interface RoomImportResult {
 }
 
 export interface NativeSession {
-  harness: "claude-code" | "codex" | "pi" | "acp-hermes-agent" | "acp-antigravity" | "acp-opencode" | "acp-cursor" | "t3code" | "conductor";
+  harness: "claude-code" | "codex" | "pi" | "acp-hermes-agent" | "acp-antigravity" | "acp-opencode" | "acp-cursor" | "acp-grok" | "t3code" | "conductor";
   id: string;
   title: string;
   cwd: string;
@@ -1016,9 +1056,13 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     acceptGpuOffer: (input) => transport.readJson(request("/gpu-offer/accept", input)) as Promise<{ ok: boolean }>,
     loopOffer: (input, signal) => transport.readJson(request("/loop-offer", input, signal)) as Promise<{ offer: { say: string } | null }>,
     answerMemoryOffer: (input) => transport.readJson(request("/memory-offer", input)) as Promise<{ ok: boolean }>,
+    cpuOffer: (input, signal) => transport.readJson(request("/cpu-offer", input, signal)) as Promise<{ cpus?: number; againMs?: number }>,
+    answerCpuOffer: (input) => transport.readJson(request("/cpu-offer/answer", input)) as Promise<{ ok: boolean }>,
+    moreDisk: (input, signal) => transport.readJson(request("/more-disk", input, signal)) as Promise<{ offer: MoreDisk | null }>,
     refusalCheck: (input, signal) => transport.readJson(request("/refusal-check", input, signal)) as Promise<{ refused: boolean }>,
     promptSuggestion: (input, signal) => transport.readJson(request("/prompt-suggestion", input, signal)) as Promise<{ suggestion: string | null }>,
     promptSuggestionModel: (signal) => transport.readJson(request("/prompt-suggestion/model", undefined, signal)) as Promise<{ model: string | null }>,
+    linkName: (input) => transport.readJson(request("/link-name", input)) as Promise<LinkName>,
     promptSuggestionEvent: (input) => transport.readJson(request("/prompt-suggestion/event", input)) as Promise<{ ok: boolean }>,
     skillSuggestion: (input, signal) => transport.readJson(request("/skill-suggestion", input, signal)) as Promise<{ suggestion: { name: string; what: string; count: number; prompt: string } | null }>,
     skillSuggestionEvent: (input) => transport.readJson(request("/skill-suggestion/event", input)) as Promise<{ ok: boolean }>,
@@ -1046,7 +1090,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     hermesSignIn: (provider, apiKey) => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/mac/hermes-login`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ provider, apiKey }) })),
     copyLoginsNow: () => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/mac/logins`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })),
     requestDeepapiConsent: (thread, id, signal) => transport.readJson(request("/deepapi-consent", { thread, id }, signal)) as Promise<{ approved: boolean }>,
-    setDeepapi: (enabled) => transport.readVoid(request("/deepapi", { enabled })),
+    setDeepapi: (change) => transport.readVoid(request("/deepapi", change)),
     environment: (signal, envId) => transport.readJson(request(envId ? `/environment?envId=${encodeURIComponent(envId)}` : "/environment", undefined, signal)) as Promise<CloudEnvironment>,
     updateEnvironment: (change) => transport.readJson(request("/environment", change)) as Promise<CloudEnvironment>,
     autoDelete: (signal) => transport.readJson(request("/auto-delete", undefined, signal)) as Promise<AutoDeleteSetting>,
@@ -1057,6 +1101,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     snippets: (input) => transport.readJson(request("/snippets", input)),
     org: (input) => transport.readJson(request("/org", input)),
     answerTeamScript: (input) => transport.readJson(request("/team-script", input)),
+    teamKey: (input) => transport.readJson(request("/team-key", input)),
     connectors: (input, signal) => transport.readJson(request("/connectors", input, signal)),
     projectShares: (input) => transport.readJson(request("/project-shares", input)),
     director: (input) => transport.readJson(request("/director", input)),
@@ -1178,7 +1223,9 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     connectRegister: () => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/connect`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })) as Promise<CloudroomConnectRegistration>,
     retryStart: (threadId) => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/retry-start`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })),
     retryHermes: (threadId) => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/retry-hermes`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })),
+    takeEdits: (threadId) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/take`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })) as Promise<{ message: string }>,
     clearDisk: (threadId) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/clear-disk`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })) as Promise<{ freedBytes: number }>,
+    diskUse: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/disk-use`, { signal })) as Promise<{ folders: { path: string; bytes: number; cache: boolean }[]; cacheBytes: number }>,
     setupExport: () => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/setup/export`)) as Promise<Record<string, unknown>>,
     setupShare: (input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/setup/share`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) })) as Promise<{ share: SetupShareLink | null }>,
     setupPreview: (input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/setup/preview`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) })) as Promise<SetupApplySummary>,

@@ -238,6 +238,35 @@ describe("local API server", () => {
     expect(openInTarget).toHaveBeenCalledTimes(1);
   });
 
+  it("checks the Host even when local API reads have no Origin", async () => {
+    server = await startLocalApiServer({
+      dataDir: await tempDataDir(),
+      hostId: "host-1",
+      localApiConfig: createLocalApiConfig(),
+      serverUrl: "http://server.test",
+      serverPort: 3334,
+      getConnected: () => true,
+      listWorkspaceOpenTargets: async () => [],
+    });
+    const { port } = server;
+    for (const route of ["/status", "/workspace-open-targets"]) {
+      const get = (host: string) =>
+        new Promise<number | undefined>((resolve, reject) => {
+          const headers = { host: `${host}:${port}` };
+          const request = http.get(
+            { port, path: route, headers },
+            (response) => {
+              response.resume();
+              resolve(response.statusCode);
+            },
+          );
+          request.once("error", reject);
+        });
+      expect.soft(await get("127.0.0.1"), route).toBe(200);
+      expect.soft(await get("rebind.example"), route).toBe(403);
+    }
+  });
+
   it("serves host identity and status over localhost", async () => {
     server = await startLocalApiServer({
       dataDir: await tempDataDir(),

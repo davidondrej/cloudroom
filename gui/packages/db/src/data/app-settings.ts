@@ -5,6 +5,7 @@ import {
   defaultAppSettings,
   type AppKeybindingOverrides,
   type AppSettings,
+  type McpScope,
 } from "@cloudroom/domain";
 import type { DbConnection, DbQueryConnection } from "../connection.js";
 import { appSettingsValues } from "../schema.js";
@@ -13,6 +14,7 @@ const settingKeySchema = appSettingsSchema.keyof();
 const settingKeys = settingKeySchema.options;
 
 const STORE_KEYS = {
+  autoUpdateOnByDefault: "autoUpdateOnByDefault",
   keybindings: "keybindingOverrides",
   legacyDiagnostics: "showUnhandledProviderEvents",
   pluginSafeMode: "pluginSafeMode",
@@ -119,6 +121,22 @@ export function setAppSettings(db: DbConnection, settings: AppSettings): void {
   });
 }
 
+/**
+ * Auto-update is on by default for Claude Code (ADR 20261230-055500). Runs once per computer, so turning it off later
+ * sticks. Off was only the old default until then, also beside another agent that is on.
+ */
+export function turnOnAutoUpdateOnce(db: DbConnection): void {
+  if (readSingleSetting(db, STORE_KEYS.autoUpdateOnByDefault) === true) return;
+  const now = Date.now();
+  db.transaction((tx) => {
+    const on = getAppSettings(tx).providerAutoUpdate;
+    if (!on.includes("claude-code")) {
+      upsertSettingValue(tx, "providerAutoUpdate", [...on, "claude-code"], now);
+    }
+    upsertSettingValue(tx, STORE_KEYS.autoUpdateOnByDefault, true, now);
+  });
+}
+
 export function getAppKeybindingOverrides(
   db: DbConnection,
 ): AppKeybindingOverrides {
@@ -160,4 +178,22 @@ export function setProjectSummaries(
   summaries: ProjectSummaries,
 ): void {
   upsertSettingValue(db, STORE_KEYS.projectSummaries, summaries, Date.now());
+}
+
+/** A project's or thread's MCP servers. Null: a thread follows its project, and a project allows all. */
+export function getMcpScope(
+  db: DbQueryConnection,
+  ownerId: string,
+): McpScope | null {
+  return (readSingleSetting(db, `mcpScope:${ownerId}`) ?? null) as McpScope | null;
+}
+
+export function setMcpScope(
+  db: DbQueryConnection,
+  ownerId: string,
+  scope: McpScope | null,
+): void {
+  const key = `mcpScope:${ownerId}`;
+  if (scope) upsertSettingValue(db, key, scope, Date.now());
+  else db.delete(appSettingsValues).where(eq(appSettingsValues.key, key)).run();
 }

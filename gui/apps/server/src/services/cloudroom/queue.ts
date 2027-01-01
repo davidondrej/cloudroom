@@ -3,19 +3,20 @@ import { readFile } from "node:fs/promises";
 import { join, win32 } from "node:path";
 import { eq, max } from "drizzle-orm";
 import { cloudroomCommands, getThreadSpeed, type DbQueryConnection } from "@cloudroom/db";
-import { serviceTierSchema, threadQueuedMessageSchema, type PromptInput, type ServiceTier, type Thread } from "@cloudroom/domain";
+import { childReportMentions, isCloudroomNote, serviceTierSchema, threadQueuedMessageSchema, type PromptInput, type ServiceTier, type Thread, type ThreadQueuedMessage } from "@cloudroom/domain";
 import type { SendMessageResponse } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import type { CloudroomClient } from "./client.js";
 import { appRequestId } from "./cloud-threads.js";
 import { automaticReasoning, cloudOffersTier, cloudPromptLimit, commandReasoning, feature, harnessProfile, promptPayload, type Capabilities, type CloudMessageRequest } from "./protocol.js";
+import { startsWork } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { sandboxThread } from "./sandboxes.js";
-import { binding, command, commands, effectivePrompt, queuedPrompts, saveCommandState, teleportBlocked, unstartedTurn, type Binding, type Command } from "./store.js";
+import { binding, command, commands, effectivePrompt, queuedPrompts, saveCommandState, sessionThreads, teleportBlocked, unstartedTurn, type Binding, type Command } from "./store.js";
 
 export interface QueueHooks {
   deliver: (threadId: string) => Promise<void>;
-  send: (thread: Thread, payload: CloudMessageRequest, options?: { skipPluginMentionResolution?: boolean }) => Promise<SendMessageResponse>;
+  send: (thread: Thread, payload: CloudMessageRequest, options?: { skipPluginMentionResolution?: boolean; beforeEnqueue?: () => () => void }) => Promise<SendMessageResponse>;
   control: (threadId: string, action: "stop" | "resume", offline?: boolean, sendNow?: string) => Promise<void>;
 }
 
@@ -82,6 +83,29 @@ export class CloudQueue {
     }
     const thread = this.rt.host.getThread(threadId);
     if (!thread || !binding(this.rt.host.db, threadId)) throw new ApiError(409, "cloudroom_missing_binding", "Cloud session is unavailable");
+    // Work or a clear for a child its parent's connect closed for Core's archive (#4560), sent on its way before that:
+    // the child opens again here in the same step, with Core's restore saved ahead of it, so it never runs hidden. An
+    // archive since (the user's) has another `archivedAt`.
+    if (
+      thread.archivedAt === this.rt.peek(threadId)?.coreArchive &&
+      !thread.deletedAt &&
+      (action === "clear" ||
+        startsWork({
+          command: action,
+          input: JSON.stringify(input),
+        } as Command))
+    ) {
+      this.rt.sync.local?.unarchive(thread);
+      void this.rt.hooks
+        .restore?.(threadId)
+        .catch((error: unknown) =>
+          this.rt.host.warn(
+            "A reopened Cloud child could not be restored in Cloud",
+            error,
+            { threadId },
+          ),
+        );
+    }
     this.insertCommand(this.rt.host.db, thread, id, action, input, at);
     this.rt.notify(threadId);
   }
@@ -119,10 +143,10 @@ export class CloudQueue {
     return uploaded;
   }
 
-  async queueMessage(thread: Thread, payload: CloudMessageRequest) {
+  async queueMessage(thread: Thread, payload: CloudMessageRequest, options?: { beforeEnqueue?: () => () => void }) {
     if (teleportBlocked(this.rt.host.db, thread.id)) throw new ApiError(409, "teleport_in_progress", "Messages are disabled until Teleport finishes.");
     const id = await this.rt.requestId(thread.id, payload.requestId);
-    await this.hooks.send(thread, { ...payload, requestId: id });
+    await this.hooks.send(thread, { ...payload, requestId: id }, options);
     return this.queuedMessage(binding(this.rt.host.db, thread.id)!, command(this.rt.host.db, id)!, thread.providerId);
   }
 
@@ -135,17 +159,31 @@ export class CloudQueue {
     return prompts.map((c) => this.queuedMessage(saved, c, provider));
   }
 
+  /** The queue for the app, which marks what Cloud may have run while this app was away (docs/scopes/queue.md). The app
+   *  is sure once the thread's live stream has answered, or it has read the history its sleeping sandbox saved. A message
+   *  still on its way to Cloud, or one a Stop holds for the user, always waits. */
+  listed(threadId: string, providerId?: string): ThreadQueuedMessage[] {
+    const queue = this.queue(threadId, providerId), saved = binding(this.rt.host.db, threadId), entry = this.rt.peek(threadId);
+    if (!queue.length || !saved || saved.queuePaused) return queue;
+    const ran = entry?.stream?.ran, sure = ran !== undefined || entry?.historyState === `${saved.sessionId}:${saved.cursor}`;
+    const waits = (id: string) => sure ? !ran?.includes(id) : command(this.rt.host.db, id)?.state === "sending";
+    return queue.map((message) => waits(message.id) ? message : { ...message, mayHaveRun: true });
+  }
+
   private queuedMessage(saved: Binding, c: Command, provider: string) {
-    const stored = effectivePrompt(this.rt.host.db, saved.threadId, c.id, true) as { text?: string; content?: PromptInput[]; revision?: number; service_tier?: string; hard_queue?: boolean };
+    const stored = effectivePrompt(this.rt.host.db, saved.threadId, c.id, true) as { text?: string; content?: PromptInput[]; revision?: number; service_tier?: string; hard_queue?: boolean; wait_until?: number };
     const revision = stored.revision ?? 1;
+    // A child's report may wait for the thread's other agents (docs/scopes/queue.md), unless a Stop holds the queue.
+    const text = stored.text ?? "";
+    const system = isCloudroomNote(c.id, text), sendAt = system && !saved.queuePaused && stored.wait_until && stored.wait_until > Date.now() ? stored.wait_until : null;
     const capabilities = sandboxThread(saved.coreUrl) ? this.rt.sandboxCapabilities : this.rt.lastCapabilities;
     return threadQueuedMessageSchema.parse({
-      id: c.id, threadId: saved.threadId, initiator: "user", senderThreadId: null,
-      content: Array.isArray(stored.content) ? stored.content : [{ type: "text", text: stored.text ?? "", mentions: [] }],
+      id: c.id, threadId: saved.threadId, initiator: system ? "system" : "user", senderThreadId: null,
+      content: Array.isArray(stored.content) ? stored.content : [{ type: "text", text, mentions: system ? childReportMentions(text, (id) => sessionThreads(this.rt.host.db, [id]).get(id)) : [] }],
       model: saved.model, reasoningLevel: automaticReasoning(provider, saved.model, commandReasoning(c.input) ?? saved.reasoning, capabilities), permissionMode: "full",
       serviceTier: serviceTierSchema.catch("default").parse(stored.service_tier ?? getThreadSpeed(this.rt.host.db, saved.threadId)),
       ...(stored.hard_queue ? { hardQueue: true } : {}),
-      sendAt: null, waitingOn: null, failureReason: null, payload: { kind: "inline" },
+      sendAt, waitingOn: sendAt ? { kind: "time" } : null, failureReason: null, payload: { kind: "inline" },
       editable: (c.state === "sending" || c.state === "accepted") && capabilities?.queue_edit === true,
       pausedByStop: this.stopHeld(saved), createdAt: c.createdAt, updatedAt: c.createdAt + revision - 1,
     });
@@ -174,7 +212,7 @@ export class CloudQueue {
     const stored = effectivePrompt(this.rt.host.db, thread.id, current.id, true);
     const revision = Number(stored.revision ?? 1);
     const expectedRevision = payload.expectedUpdatedAt - current.createdAt + 1;
-    const resolvedInput = await this.rt.host.resolvePluginMentions(payload.input);
+    const resolvedInput = await this.rt.host.resolvePluginMentions(payload.input, thread.id);
     const parsed = promptPayload(resolvedInput, thread.providerId, capabilities.attachments && (harnessProfile(capabilities, thread.providerId)?.attachments ?? true), cloudPromptLimit(capabilities));
     const reasoning = automaticReasoning(thread.providerId, saved.model, typeof stored.reasoning === "string" ? stored.reasoning : saved.reasoning, capabilities);
     const input = { target_request_id: queuedMessageId, expected_revision: expectedRevision, ...parsed, reasoning, service_tier: stored.service_tier };

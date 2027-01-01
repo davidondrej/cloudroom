@@ -40,7 +40,7 @@ async function archive(files: Record<string, string>, readOnlyDirs: string[] = [
   }
   for (const dir of readOnlyDirs) await chmod(join(from, dir), 0o555);
   const top = [...new Set(Object.keys(files).map((path) => path.split("/")[0]!))];
-  return execFileSync("tar", ["-czf", "-", "-C", from, "--", ...top]);
+  return execFileSync("tar", ["-cf", "-", "-C", from, "--", ...top]);
 }
 
 const HOOK = { ".git/hooks/pre-commit": "#!/bin/sh\necho pwned\n" };

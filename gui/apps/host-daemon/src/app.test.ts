@@ -26,8 +26,8 @@ import {
 } from "../test/command/dispatch-helpers.js";
 import {
   createHostDaemonApp,
+  readPendingWakes,
   startIdleProviderSessionReaper,
-  threadAwaitsWake,
   type HostDaemonApp,
 } from "./app.js";
 import type { HostDaemonLogger } from "./logger.js";
@@ -390,6 +390,7 @@ async function createAppFixture(
     closeMachineAuthProxy?: () => Promise<void>;
     createWebSocket?: CreateReconnectingWebSocket;
     exitProcess?: (code: number) => void;
+    serverProofFetch?: boolean;
   } = {},
 ): Promise<HostDaemonAppFixture> {
   const dataDir = await makeTempDir("bb-host-daemon-app-test-");
@@ -415,6 +416,9 @@ async function createAppFixture(
     ...(options.exitProcess ? { exitProcess: options.exitProcess } : {}),
     ...(options.closeMachineAuthProxy
       ? { closeMachineAuthProxy: options.closeMachineAuthProxy }
+      : {}),
+    ...(options.serverProofFetch
+      ? { serverProofFetch: fetchRecorder.fetchFn }
       : {}),
   });
 
@@ -823,7 +827,7 @@ describe("createHostDaemonApp", () => {
   it("keeps an idle session while a wake waits to prompt its thread (#4475)", async () => {
     const dataDir = await makeTempDir("room-host-daemon-wake-");
     const logger = createLogger();
-    expect(threadAwaitsWake(dataDir, "thr_wake", logger)).toBe(false);
+    expect(readPendingWakes(dataDir, logger).size).toBe(0);
     await fs.mkdir(path.join(dataDir, "plugins", "automations"), {
       recursive: true,
     });
@@ -834,12 +838,13 @@ describe("createHostDaemonApp", () => {
       "CREATE TABLE automations (id TEXT, target_thread_id TEXT, enabled INTEGER, trigger_type TEXT);" +
         "INSERT INTO automations VALUES ('wake', 'thr_wake', 1, 'once'), ('fired', 'thr_fired', 0, 'once'), ('cron', 'thr_cron', 1, 'schedule');",
     );
+    expect([...readPendingWakes(dataDir, logger)]).toEqual(["thr_wake"]);
+    loops.exec(
+      "ALTER TABLE automations ADD COLUMN pause_reason TEXT;" +
+        "INSERT INTO automations VALUES ('paused', 'thr_paused', 1, 'once', 'sign_in');",
+    );
     loops.close();
-    expect(
-      ["thr_wake", "thr_fired", "thr_cron", "thr_other"].map((id) =>
-        threadAwaitsWake(dataDir, id, logger),
-      ),
-    ).toEqual([true, false, false, false]);
+    expect([...readPendingWakes(dataDir, logger)]).toEqual(["thr_wake"]);
     expect(logger.warn).not.toHaveBeenCalled();
 
     let tick = (): void => {};
@@ -847,7 +852,7 @@ describe("createHostDaemonApp", () => {
       reapedSessions: [],
     }));
     const keepsSession = (threadId: string) =>
-      threadAwaitsWake(dataDir, threadId, logger);
+      readPendingWakes(dataDir, logger).has(threadId);
     const reaper = startIdleProviderSessionReaper({
       isMemoryLow: async () => false,
       keepsSession,
@@ -901,6 +906,25 @@ describe("createHostDaemonApp", () => {
           source: "postEvents",
         },
         "Server reported inactive daemon session; reconnecting",
+      );
+    } finally {
+      await app.daemon.shutdown("test", 0);
+    }
+  });
+
+  it("makes the session's WebSocket prove the server when it shares the data folder (#4456)", async () => {
+    const createWebSocket = vi.fn(createOpeningWebSocket());
+    const { app, dataDir } = await createAppFixture(
+      {},
+      { createWebSocket, serverProofFetch: true },
+    );
+    try {
+      await app.connection.start();
+      expect(createWebSocket).toHaveBeenCalledWith(
+        expect.any(Function),
+        expect.objectContaining({
+          serverProof: { dataDir, serverUrl: "http://127.0.0.1:3334" },
+        }),
       );
     } finally {
       await app.daemon.shutdown("test", 0);

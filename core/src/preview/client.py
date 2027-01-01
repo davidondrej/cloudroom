@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import plistlib
 import random
+import re
 import select
 import shlex
 import shutil
@@ -38,6 +39,7 @@ WINDOWS = sys.platform == 'win32'
 if WINDOWS:
     import msvcrt
 else:
+    msvcrt = None
     import fcntl
     import pwd
 # Windows files have no owner IDs or mode bits; the user's profile folder ACL keeps this folder private there.
@@ -157,7 +159,10 @@ _WIN_PROTECTED = set()
 WINDOWS_PROTECTED_FILES = ('cloudroom.json', 'auth-secret', 'auth.json', 'config.json', 'env.json', 'machine-environment-key',
                            'desktop-browser-broker.json', 'cloudroom-codex-accounts.json', 'thread-shares.json',
                            *(f'{db}.db{end}' for db in ('cloudroom', 'bb', 'search') for end in ('', '-wal', '-shm', '-journal')))
-WINDOWS_PROTECTED_FOLDERS = ('history', 'cache', 'search', 'chat-file-copies', 'cloudroom-sync', 'caller-proofs', 'pi-bridge-sessions',
+# A plugin's own database and SQLite's files beside it: Loops' holds its scripts' API keys.
+WINDOWS_PLUGIN_DATABASE = tuple(f'data.db{end}' for end in ('', '-wal', '-shm', '-journal'))
+WINDOWS_PROTECTED_FOLDERS = ('history', 'cache', 'search', 'chat-file-copies', 'worktree-notes', 'cloudroom-sync', 'caller-proofs', 'pi-bridge-sessions',
+                             'claude-unsaved-sessions',
                              'plugins/snapshots', 'plugins/accounts/secrets', 'plugins/accounts/antigravity',
                              # Pi-based providers' homes, with their inference tokens (PI_HOME_PLUGINS there).
                              *(f'plugins/{plugin}/bridge-data/pi-home' for plugin in ('provider-cloudroom-agent', 'provider-uncensored')))
@@ -304,11 +309,12 @@ def windows_children(path):
 
 def windows_private_paths(folder):
     """A data folder's WINDOWS_PROTECTED_FILES and _FOLDERS, a Dev build's desktop profile (`desktop`,
-    run-electron-dev.mjs), plus those privateDataPaths() finds by name: each plugin's secrets and Pi home, added Claude
-    accounts' logins, Antigravity sign-ins and backups, and preview folders (parked ones too)."""
+    run-electron-dev.mjs), plus those privateDataPaths() finds by name: each plugin's secrets, database and Pi home, added
+    Claude accounts' logins, Antigravity sign-ins and backups, and preview folders (parked ones too)."""
     accounts = folder / 'plugins' / 'accounts'
     return [*(folder / name for name in (*WINDOWS_PROTECTED_FILES, *WINDOWS_PROTECTED_FOLDERS)), folder / 'desktop',
-            *(plugin / sub for plugin in windows_children(folder / 'plugins') for sub in ('secrets', 'bridge-data/pi-home')),
+            *(plugin / sub for plugin in windows_children(folder / 'plugins')
+              for sub in ('secrets', 'bridge-data/pi-home', *WINDOWS_PLUGIN_DATABASE)),
             *(profile / '.credentials.json' for profile in windows_children(accounts / 'profiles')),
             *(path for path in windows_children(accounts) if path.name.startswith('antigravity-')),
             *(path for path in windows_children(folder) if path.name.startswith('cloudroom-preview'))]
@@ -324,7 +330,7 @@ def windows_protect_data(data):
     deleted and made again, like a plugin's restored secrets, is a new folder), files each time: one made before its
     folder's label has none. A private path that can't be labeled stops the job (PermissionError), as Windows may still
     open it by name; so do the desktop app's profile (desktop_profiles) and the user's own keys (USER_KEYS); other
-    computers' machine installs are best effort.
+    computers' machine installs and ~/.bb/pi-bridge-sessions are best effort.
     browser-harness's runtime folder holds its daemons' tokens, and the `cloudroom` CLI's config folder its Compute API key
     (cli_folder): each is made first too, and one missing stops the job, since a daemon or a login could make it later
     without the label. Then browser-harness's daemons from before its folder was hidden stop, and those in the folder
@@ -342,14 +348,13 @@ def windows_protect_data(data):
             with contextlib.suppress(OSError):  # One this helper can't make, Cloudroom can't make either.
                 (folder / name).mkdir(parents=True, exist_ok=True)
         accounts = folder / 'plugins' / 'accounts'
-        labels += [(folder, WINDOWS_NEW_FILES_HIDDEN, False, True),
+        # A plugin's folder too, once it has a database: SQLite makes the files beside it again.
+        databases = [path for path in windows_children(folder / 'plugins') if os.path.isfile(path / 'data.db')]
+        labels += [*((path, WINDOWS_NEW_FILES_HIDDEN, False, True) for path in (folder, *databases)),
                    *((path, WINDOWS_NEW_ITEMS_HIDDEN, False, True) for path in (accounts, accounts / 'profiles',
                                                                                  *windows_children(accounts / 'profiles'))),
                    *((path, WINDOWS_HIDDEN, True, True) for path in windows_private_paths(folder))]
-    legacy_sessions = [path for path in real_paths([Path.home() / '.bb' / 'pi-bridge-sessions'])
-                       if not any(folder == path or path in folder.parents for folder in folders)]
-    for path, label, propagate, required in [*labels, *((machine, WINDOWS_HIDDEN, True, machine in must) for machine in machines),
-                                             *((path, WINDOWS_HIDDEN, True, False) for path in legacy_sessions)]:
+    for path, label, propagate, required in [*labels, *((machine, WINDOWS_HIDDEN, True, machine in must) for machine in machines)]:
         try:
             info = path.stat()
             key = (os.path.normcase(str(path)), info.st_ino, label)
@@ -624,6 +629,11 @@ def set_keepalive(stream):
             sock.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 15_000, 5_000))
 
 
+# Git Bash find -exec and its xargs children need room for file names even with a large login environment (#6080).
+# Keep Git's tools and the same /tmp mapping, including a read-only job's private temp folder.
+WINDOWS_FIND = '/usr/bin/env -i PATH=/usr/bin LC_ALL=C.UTF-8 TMP="$TMP" TEMP="$TEMP" TMPDIR="$TMPDIR" /usr/bin/find'
+
+
 def sweep_windows_copies():
     """Removes Core's copy staging (/tmp/cloudroom.*, /tmp/cloudroom-copy-*) over a day old: a `room-cli mac` copy whose
     CLI was stopped never asks for its cleanup, and Git Bash's /tmp is the user's temp folder, which Windows keeps (#958)."""
@@ -632,7 +642,7 @@ def sweep_windows_copies():
         if not bash:
             return
         # Explicit /usr/bin paths: non-login bash.exe doesn't add /usr/bin to PATH, so bare `find` hits System32\find.exe.
-        subprocess.run([bash, '-c', "/usr/bin/find /tmp -maxdepth 1 -type d \\( -name 'cloudroom.*' -o -name 'cloudroom-copy-*' \\) -mmin +1440 "
+        subprocess.run([bash, '-c', f"{WINDOWS_FIND} /tmp -maxdepth 1 -type d \\( -name 'cloudroom.*' -o -name 'cloudroom-copy-*' \\) -mmin +1440 "
                         "-exec /usr/bin/rm -rf {} +"], stdin=subprocess.DEVNULL, capture_output=True, timeout=300, creationflags=NO_WINDOW)
 
 
@@ -882,7 +892,8 @@ def issuer(url):
             context.check_hostname, context.verify_mode = False, ssl.CERT_NONE  # Only to read who signed it, never to send data.
             with socket.create_connection(key, timeout=3) as raw, context.wrap_socket(raw, server_hostname=key[0]) as tls:
                 der = tls.getpeercert(binary_form=True)
-            out = subprocess.run(['openssl', 'x509', '-inform', 'DER', '-noout', '-issuer'], input=der, capture_output=True, timeout=3).stdout
+            out = subprocess.run(['openssl', 'x509', '-inform', 'DER', '-noout', '-issuer'],
+                                 input=der, capture_output=True, timeout=3, creationflags=NO_WINDOW).stdout
             ISSUERS[key] = 'direct ' + out.decode(errors='replace').strip()[:90] if out.strip() else 'issuer unknown'
     return ISSUERS[key]
 
@@ -923,7 +934,7 @@ def listen(folder):
             continue
         delay = min(delay * 2, 600)
         try:
-            status, remote, _ = upgrade(url, {'Authorization': 'Basic ' + base64.b64encode(':'.join(key).encode()).decode(),
+            status, remote, *_ = upgrade(url, {'Authorization': 'Basic ' + base64.b64encode(':'.join(key).encode()).decode(),
                                               'Sec-WebSocket-Version': 13, 'Sec-WebSocket-Key': base64.b64encode(os.urandom(16)).decode()})
             with remote:
                 remote.settimeout(QUIET_SECONDS)
@@ -1024,16 +1035,16 @@ def own_threads(config, awake):
 
 
 class Upstream(http.client.HTTPConnection):
-    def __init__(self, path):
+    def __init__(self, path, attempt=None):
         super().__init__('localhost', timeout=10)
-        self.path = path
+        self.path, self.attempt = path, attempt  # The readiness probe's own record goes around the listener (#3896).
 
     def connect(self):
-        if WINDOWS:
+        if WINDOWS or self.attempt:
             relay = RELAYS.get(self.path)
             if relay is None:
                 raise ConnectionRefusedError('Preview tunnel closed')
-            self.sock = relay.client()
+            self.sock = relay.client(self.attempt)
             self.sock.settimeout(self.timeout)
         else:
             self.sock = socket.socket(socket.AF_UNIX)
@@ -1114,7 +1125,9 @@ class Proxy(http.server.BaseHTTPRequestHandler):
         if websocket and origin != 'http://' + expected:
             self.send_error(403, 'WebSocket origin is required'); return
         connection_headers = {v.strip().lower() for v in self.headers.get('Connection', '').split(',')}
-        upstream, self.upstream = self.upstream or Upstream(self.server.tunnel.socket_path), None
+        probe = self.server.tunnel.probe  # Only the readiness probe's own connection fills its record (#3896).
+        attempt = probe[1] if probe and probe[0] == self.client_address else None
+        upstream, self.upstream = self.upstream or Upstream(self.server.tunnel.socket_path, attempt), None
         reused = upstream.sock is not None
         if reused:
             upstream.sock.settimeout(upstream.timeout)
@@ -1222,6 +1235,7 @@ class Server6(Server):
 
 
 # Windows' Python has no Unix sockets, so there each relay is found by its tunnel's socket path and hands out socket pairs.
+# Elsewhere only the readiness probe takes one (#3896).
 RELAYS = {}
 
 
@@ -1231,7 +1245,8 @@ def reachable(path):
 
 
 def upgrade(url, headers, protocol='websocket'):
-    """Asks `url` to switch protocols: the answer's status, the open socket, and any bytes already read past the headers."""
+    """Asks `url` to switch protocols: the answer's status, the open socket, any bytes already read past the headers, and
+    the answer's head."""
     url = urllib.parse.urlsplit(url)
     remote = socket.create_connection((url.hostname, url.port or (443 if url.scheme == 'https' else 80)), timeout=10)
     if url.scheme == 'https':
@@ -1245,7 +1260,22 @@ def upgrade(url, headers, protocol='websocket'):
             raise OSError('Preview tunnel closed')
         head += chunk
     head, rest = head.split(b'\r\n\r\n', 1)
-    return b''.join(head.split(b'\r\n', 1)[0].split()[1:2]), remote, rest
+    return b''.join(head.split(b'\r\n', 1)[0].split()[1:2]), remote, rest, head
+
+
+def frame(opcode, data):
+    """One WebSocket frame from this helper, masked as RFC 6455 asks of every client."""
+    size, mask = len(data), os.urandom(4)
+    length = bytes([0x80 | size]) if size < 126 else b'\xfe' + size.to_bytes(2, 'big') if size < 65536 else b'\xff' + size.to_bytes(8, 'big')
+    masked = (int.from_bytes(data, 'big') ^ int.from_bytes((mask * (size // 4 + 1))[:size], 'big')).to_bytes(size, 'big')
+    return bytes([0x80 | opcode]) + length + mask + masked
+
+
+class Attempt:
+    """One tunnel attempt (#3896): whether an answer came back and where it stopped. Nothing back: turned away, as by the
+    relay in front of a VPS (#1798), failed, or no app answer yet, as through a stalled sandbox (#2016). Core's 409 is an
+    answer: nothing listens on the port. Only the readiness probe's own attempt reaches the status, never a browser's."""
+    answered, stage = False, None
 
 
 class Relay:
@@ -1254,17 +1284,24 @@ class Relay:
     def __init__(self, core, port, device, path):
         self.core, self.port, self.device, self.stopped = core, port, device, False
         self.down = False  # Core found nothing listening on the port, as after a sleep.
-        # Nothing came back through the last tunnel attempt: turned away, as by the relay in front of a VPS (#1798), failed,
-        # or no app answer yet, as through a stalled sandbox (#2016). Core's 409 is an answer: nothing listens on the port.
-        self.refused = False
+        self.names = ('websocket', 'frames', 'cloudroom-tunnel')  # What to ask for, the one that opened last first.
         self.stderr = io.BytesIO()
         self.path, self.listener = path, None
-        if WINDOWS:
-            RELAYS[path] = self
-            return
-        self.listener = socket.socket(socket.AF_UNIX)
-        self.listener.bind(str(path)); os.chmod(path, 0o600); self.listener.listen(32)
-        threading.Thread(target=self.serve, daemon=True).start()
+        if not WINDOWS:
+            self.listener = socket.socket(socket.AF_UNIX)
+            try:
+                self.listener.bind(str(path)); os.chmod(path, 0o600); self.listener.listen(32)
+                self.serving = threading.Thread(target=self.serve, daemon=True)
+                self.serving.start()
+            except BaseException:
+                self.listener.close()  # A path too long for a Unix socket, say: nothing stays open.
+                raise
+        RELAYS[path] = self  # Only once its setup worked.
+
+    def listening(self):
+        """Browsers' connections still get in: on Windows through client(), elsewhere through the listener, which the
+        readiness probe goes around (#3896)."""
+        return WINDOWS or self.listener.fileno() != -1 and self.serving.is_alive()
 
     def serve(self):
         while not self.stopped:
@@ -1277,42 +1314,72 @@ class Relay:
                 continue
             threading.Thread(target=self.pipe, args=(client,), daemon=True).start()
 
-    def client(self):
+    def client(self, attempt=None):
         local, relayed = socket.socketpair()
-        threading.Thread(target=self.pipe, args=(relayed,), daemon=True).start()
+        threading.Thread(target=self.pipe, args=(relayed, attempt), daemon=True).start()
         return local
 
-    def open(self):
-        self.down, self.refused = False, True  # Only this attempt's answer counts, never an older one's.
+    def open(self, attempt):
+        self.down = False  # Only this attempt's answer counts, never an older one's.
         # Some sandbox proxies relay bytes only after a WebSocket handshake; cores before 0.1.35 know only cloudroom-tunnel.
-        try:
-            return self.connect('websocket')
-        except PermissionError:
-            return self.connect('cloudroom-tunnel')
+        # The relay in front of a user's VPS carries only real WebSocket messages and refuses both (#1798): `frames` makes a
+        # real handshake, and a Core that answers it sends the same bytes in WebSocket frames. A 400 tries the next name.
+        names = self.names
+        for name in names:
+            try:
+                opened = self.connect(name, attempt)
+            except PermissionError:
+                if name == names[-1]:
+                    raise
+                continue
+            self.names = (name, *(other for other in names if other != name))
+            return opened
 
-    def connect(self, protocol):
-        status, remote, rest = upgrade(f'{self.core.url}/v1/previews/{self.port}/tunnel?device={self.device}', self.core.headers, protocol)
-        self.refused = status != b'409'
+    def connect(self, name, attempt):
+        key = base64.b64encode(os.urandom(16)).decode() if name == 'frames' else None
+        handshake = {'Sec-WebSocket-Version': 13, 'Sec-WebSocket-Key': key} if key else {}
+        attempt.stage = 'the tunnel request got no answer within 10 s'
+        try:
+            status, remote, rest, head = upgrade(f'{self.core.url}/v1/previews/{self.port}/tunnel?device={self.device}',
+                                                 {**self.core.headers, **handshake}, 'websocket' if key else name)
+        except OSError as error:
+            if not isinstance(error, TimeoutError):
+                attempt.stage = 'the tunnel request failed before any answer'
+            raise
+        attempt.answered = status == b'409'
+        attempt.stage = f'the tunnel request got HTTP {status.decode()}' if status.isdigit() and len(status) == 3 else 'the tunnel request got no HTTP answer'
         if status == b'400':
             remote.close()
             raise PermissionError('Preview tunnel protocol refused')
         self.down = status == b'409'
         if status != b'101':
             raise OSError('Preview tunnel refused')
+        # A Core that knows frames answers the handshake; an older one opens the raw tunnel without a word.
+        accept = next((line.split(b':', 1)[1].strip() for line in head.split(b'\r\n')[1:] if line.lower().startswith(b'sec-websocket-accept:')), None)
+        if key and accept not in (None, base64.b64encode(hashlib.sha1((key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').encode()).digest())):
+            remote.close()
+            attempt.stage = 'the tunnel request got a wrong WebSocket answer'
+            raise OSError(attempt.stage)
+        attempt.stage = 'the tunnel opened, but nothing came back within 10 s'
         remote.settimeout(None)
-        return remote, rest
+        return remote, rest, bool(key and accept)
 
-    def pipe(self, client):
+    def pipe(self, client, attempt=None):
+        attempt = attempt or Attempt()
         try:
-            remote, rest = self.open()
+            remote, rest, framed = self.open(attempt)
         except OSError:
             client.close(); return
+        if framed:
+            return self.frames(client, remote, rest, attempt)
         def copy(source, target):
             with contextlib.suppress(OSError):
                 while data := source.recv(65536):
                     if source is remote:
-                        self.refused = False  # The app's answer came back through the tunnel.
+                        attempt.answered = True  # The app's answer came back through the tunnel.
                     target.sendall(data)
+            if source is remote and not attempt.answered:
+                attempt.stage = 'the tunnel closed before the app answered'
             with contextlib.suppress(OSError):
                 target.shutdown(socket.SHUT_WR)
         with contextlib.suppress(OSError):
@@ -1321,6 +1388,48 @@ class Relay:
         back = threading.Thread(target=copy, args=(remote, client), daemon=True)
         back.start(); copy(client, remote); back.join()
         client.close(); remote.close()
+
+    def frames(self, client, remote, rest, attempt):
+        """`pipe` behind a relay that carries only WebSocket messages (#1798): the same bytes, in binary frames. Core
+        sends at most 64 KiB a message; a bigger or masked one is a broken relay and ends the tunnel. Nothing on this path
+        pings, so pings get no answer. Either side's close ends both: the relay passes no half-close on."""
+        def back():
+            buffer, closed = bytearray(rest), 'the tunnel closed before the app answered'
+            def take(size):
+                while len(buffer) < size:
+                    if not (data := remote.recv(65536)):
+                        raise OSError('Preview tunnel closed')
+                    buffer.extend(data)
+                taken = bytes(buffer[:size]); del buffer[:size]
+                return taken
+            with contextlib.suppress(OSError):
+                while True:
+                    first, second = take(2)
+                    size = int.from_bytes(take({126: 2, 127: 8}[second & 127]), 'big') if second & 127 > 125 else second & 127
+                    if second & 128 or size > 1 << 20:
+                        break
+                    data, opcode = take(size), first & 15
+                    if opcode == 8:
+                        code = int.from_bytes(data[:2], 'big')
+                        if 4100 <= code < 4600:  # Core's refusal: 4000 + the HTTP status, 4409 when nothing listens.
+                            attempt.answered, self.down, closed = code == 4409, code == 4409, f'the tunnel request got HTTP {code - 4000}'
+                        break
+                    if opcode < 3 and data:
+                        attempt.answered = True  # The app's answer came back through the tunnel.
+                        client.sendall(data)
+            if not attempt.answered:
+                attempt.stage = closed
+            with contextlib.suppress(OSError):
+                client.shutdown(socket.SHUT_WR)
+        thread = threading.Thread(target=back, daemon=True)
+        thread.start()
+        with contextlib.suppress(OSError):
+            while data := client.recv(65536):
+                remote.sendall(frame(2, data))
+            remote.sendall(frame(8, (1000).to_bytes(2, 'big')))
+        with contextlib.suppress(OSError):
+            remote.shutdown(socket.SHUT_RDWR)  # Ends `back` too.
+        thread.join(); client.close(); remote.close()
 
     def poll(self):
         return 0 if self.stopped else None
@@ -1338,7 +1447,7 @@ class Relay:
 
 class Tunnel:
     def __init__(self, folder, core, port, generation, device, metadata, allow_private, local_port):
-        self.closed = False
+        self.closed, self.probe = False, None
         self.connections = set()
         self.connections_lock = threading.Lock()
         self.endpoint, self.core = metadata, core
@@ -1413,17 +1522,27 @@ class Tunnel:
             raise
 
     def healthy(self):
-        if self.process.poll() is not None or not reachable(self.socket_path):
-            return False
-        try:
-            for server in self.servers:  # Each loopback the browser may use.
-                with contextlib.closing(http.client.HTTPConnection(server.server_address[0], self.server.server_port, timeout=10)) as connection:
-                    connection.request('HEAD', '/', headers={'Host': self.server.authority})
-                    if connection.getresponse().getheader('X-Cloudroom-Preview') != self.generation:
-                        return False
-            return True
-        except (OSError, http.client.HTTPException):
-            return False
+        """Whether the browser-facing proxy answers on every loopback for this generation, and what the probe's own tunnel
+        attempt got (#3896): None once an answer came back, else where it stopped ('' if nowhere yet)."""
+        attempt, ready = Attempt(), False
+        if self.process.poll() is None and reachable(self.socket_path) and (not self.relay or self.process.listening()):
+            with contextlib.suppress(OSError, http.client.HTTPException):
+                for server in self.servers:  # Each loopback the browser may use.
+                    attempt = Attempt()
+                    connection = http.client.HTTPConnection(server.server_address[0], self.server.server_port, timeout=10)
+                    try:
+                        connection.connect()
+                        if self.relay:
+                            self.probe = connection.sock.getsockname(), attempt
+                        connection.request('HEAD', '/', headers={'Host': self.server.authority})
+                        if connection.getresponse().getheader('X-Cloudroom-Preview') != self.generation:
+                            break
+                    finally:
+                        self.probe = None  # Before the connection closes, so a later one on its port never matches.
+                        connection.close()
+                else:
+                    ready = True
+        return ready, None if ready or attempt.answered else attempt.stage or ''
 
     def close(self):
         self.closed = True
@@ -1449,7 +1568,8 @@ def identity(folder):
     if not key.exists() and not public.exists():
         # Windows 10 and 11 include OpenSSH's ssh-keygen on PATH.
         try:
-            subprocess.run(['ssh-keygen' if WINDOWS else '/usr/bin/ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)], check=True, capture_output=True)
+            subprocess.run(['ssh-keygen' if WINDOWS else '/usr/bin/ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-f', str(key)],
+                           check=True, capture_output=True, creationflags=NO_WINDOW)
         except FileNotFoundError:
             if not WINDOWS:
                 raise
@@ -1563,8 +1683,8 @@ def hidden_folders(data):
     build's), whose tools stay readable (READ_ONLY_TOOLS). Then those nothing reopens: each machine install here for
     another Mac (~/.cloudroom-machines and legacy ~/.bb-machines), which holds that Mac's relay key, the desktop app's
     profile on each release channel (DESKTOP_APPS), the `cloudroom` CLI's config folder with its Compute API key
-    (cli_folder), and the user's own USER_KEYS. Any of them can be a link. Older installs could use another folder; their
-    LaunchAgent names it."""
+    (cli_folder), Pi, Cloudroom Agent and Uncensored chats from before 2026-12-01 (~/.bb/pi-bridge-sessions), and the
+    user's own USER_KEYS. Any of them can be a link. Older installs could use another folder; their LaunchAgent names it."""
     home = Path.home()
     roots = [home / '.cloudroom-machines', home / '.bb-machines']
     machines = list(roots)
@@ -1581,8 +1701,11 @@ def hidden_folders(data):
                         folder = Path(raw)
                         if folder.is_absolute():
                             machines.append(folder)
-    return (real_paths([data, home / '.gui-cloudroom', home / '.gui-cloudroom-dev']),
-            real_paths([*machines, *desktop_profiles(), cli_folder(), *(home / name for name in USER_KEYS)]))
+    folders = real_paths([data, home / '.gui-cloudroom', home / '.gui-cloudroom-dev'])
+    # Not if they link to a data folder, or to one above it: its tools and worktrees stay readable.
+    chats = [path for path in real_paths([home / '.bb' / 'pi-bridge-sessions'])
+             if not any(folder == path or path in folder.parents for folder in folders)]
+    return folders, real_paths([*machines, *desktop_profiles(), cli_folder(), *chats, *(home / name for name in USER_KEYS)])
 
 
 def read_only(data, temp, *marks):
@@ -1683,7 +1806,7 @@ def end(mark, allowed=None, seconds=5):
 
 ASK = '''on run argv
 activate
-display dialog (item 1 of argv) with title "Cloudroom" buttons {"Allow", "Allow for this sandbox", "Deny"} default button "Deny" cancel button "Deny" with icon caution giving up after 300
+display dialog (item 1 of argv) with title "Cloudroom" buttons {"Allow", "Allow for this sandbox", "Deny"} default button "Deny" cancel button "Deny" with icon caution giving up after (item 2 of argv as integer)
 return button returned of result
 end run'''
 
@@ -1698,7 +1821,7 @@ WINDOWS_ASK = (
     "$script:ans='Deny';"
     "foreach($l in 'Deny','Allow for this sandbox','Allow'){$btn=New-Object Windows.Forms.Button -Property @{Text=$l;AutoSize=$true};"
     "$btn.Add_Click({$script:ans=$this.Text;$f.Close()});$p.Controls.Add($btn);if($l -eq 'Deny'){$f.AcceptButton=$btn;$f.CancelButton=$btn}};"
-    "$tm=New-Object Windows.Forms.Timer -Property @{Interval=300000};$tm.Add_Tick({$tm.Stop();$f.Close()});$tm.Start();"
+    "$tm=New-Object Windows.Forms.Timer -Property @{Interval=%d};$tm.Add_Tick({$tm.Stop();$f.Close()});$tm.Start();"
     "$f.Controls.Add($b);$f.Controls.Add($p);$f.Add_Shown({$f.Activate();$f.AcceptButton.Focus()});[void]$f.ShowDialog();$tm.Dispose();"
     "[Console]::Out.WriteLine($script:ans)"
 )
@@ -1839,15 +1962,51 @@ def saved_level(config):
 # kept as fixed-size hashes, at most 4,096 of them, so a sandbox's many long commands can't fill memory.
 REVIEWS = {'sent': {}, 'lock': threading.Lock(), 'slots': threading.BoundedSemaphore(4), 'read': threading.Lock()}
 SCRIPT_TYPES = ('.sh', '.bash', '.zsh', '.py', '.js', '.mjs', '.cjs', '.ts', '.rb', '.pl')
+WINDOWS_SCRIPT_TYPES = ('.ps1', '.bat', '.cmd')
+SCRIPT_LIMIT = 8000
+SCRIPT_SEP = '\n\n---\n\n'
+SCRIPT_CUT = '\n...\n'
+SCRIPT_MAX_FILES = 32
+_SCRIPT_SPLIT = re.compile(r'[\s;&|<>]+')
+# Reconsider the closing quote as an opener. An apostrophe in "it's" can pair with a later path's opening quote.
+_SCRIPT_DQUOTED = re.compile(r'"([^"\r\n]+)(?=")')
+_SCRIPT_SQUOTED = re.compile(r"'([^'\r\n]+)(?=')")
 
 
 REMOTE = ('/Volumes/', '/Network/')
 
 
+def windows_remote(path):
+    """Windows: whether a path is UNC (//server/...), a device/volume path (\\?\\..., \\.\\...), an NTFS Alternate Data
+    Stream (: after the drive), or a mapped network drive (GetDriveTypeW not removable, fixed, or RAM)."""
+    text = str(path).replace('\\', '/')
+    if text.startswith('//') or text.startswith('/?/'):
+        return True
+    drive = len(text) >= 2 and text[0].isascii() and text[0].isalpha() and text[1] == ':'
+    if ':' in (text[2:] if drive else text):
+        return True
+    if drive:
+        import ctypes
+        if hasattr(ctypes, 'WinDLL'):
+            from ctypes import wintypes as w
+            k = ctypes.WinDLL('kernel32', use_last_error=True)
+            k.GetDriveTypeW.argtypes = (w.LPCWSTR,)
+            k.GetDriveTypeW.restype = w.UINT
+            return k.GetDriveTypeW(text[0] + ':\\') not in (2, 3, 6)
+    return False
+
+
 def local_disk(fd, real):
     """macOS: whether an open file is on a local disk (fstatfs's MNT_LOCAL), not a network one that can block for long.
-    f_flags sits at byte 64 of struct statfs; Intel Macs name the 64-bit call fstatfs$INODE64. Elsewhere, whether its
-    real path is outside REMOTE."""
+    f_flags sits at byte 64 of struct statfs; Intel Macs name the 64-bit call fstatfs$INODE64. Windows: not a UNC,
+    device/volume, ADS, or network drive. Elsewhere: whether its real path is outside REMOTE."""
+    if WINDOWS:
+        if windows_remote(real):
+            return False
+        if sys.platform == 'win32':
+            text = str(real).replace('\\', '/')
+            return len(text) >= 3 and text[0].isascii() and text[0].isalpha() and text[1:3] == ':/'
+        return True
     if sys.platform != 'darwin':
         return not real.startswith(REMOTE)
     import ctypes
@@ -1859,43 +2018,202 @@ def local_disk(fd, real):
     return bool(int.from_bytes(found.raw[64:68], sys.byteorder) & 0x1000)
 
 
+def _utf16_len(text):
+    return len(text.encode('utf-16-le')) // 2
+
+
+def _clip_utf16(text, limit):
+    if _utf16_len(text) <= limit:
+        return text
+    out, used = [], 0
+    for ch in text:
+        width = 2 if ord(ch) > 0xFFFF else 1
+        if used + width > limit:
+            break
+        out.append(ch)
+        used += width
+    return ''.join(out)
+
+
+def _clip_utf16_ends(text, limit):
+    if _utf16_len(text) <= limit:
+        return text
+    cut_len = _utf16_len(SCRIPT_CUT)
+    if limit <= cut_len * 2:
+        return _clip_utf16(text, limit)
+    head_limit = (limit - cut_len) // 2
+    tail_limit = limit - cut_len - head_limit
+    used, start = 0, len(text)
+    for idx in range(len(text) - 1, -1, -1):
+        width = 2 if ord(text[idx]) > 0xFFFF else 1
+        if used + width > tail_limit:
+            break
+        used += width
+        start = idx
+    tail = text[start:]
+    # Keep labels with their values for redaction, even if the last line has no newline.
+    if start > 0 and text[start - 1] != '\n':
+        tail = tail.partition('\n')[2]
+    if not tail:
+        return _clip_utf16(text, limit)
+    return _clip_utf16(text, head_limit) + SCRIPT_CUT + tail
+
+
+def _script_tokens(command):
+    """Candidate script paths from a command line, in source order: quoted strings (so paths with spaces match)
+    plus shell-separated words and the value side of key=value tokens."""
+    found = []
+    for pattern in (_SCRIPT_DQUOTED, _SCRIPT_SQUOTED):
+        for match in pattern.finditer(command):
+            found.append((match.start(), 0, match.group(1)))
+    pos = 0
+    for match in _SCRIPT_SPLIT.finditer(command):
+        if match.start() > pos:
+            found.append((pos, 1, command[pos:match.start()]))
+        pos = match.end()
+    if pos < len(command):
+        found.append((pos, 1, command[pos:]))
+    found.sort(key=lambda item: (item[0], item[1]))
+    out, seen = [], set()
+    for _, _, raw in found:
+        parts = (raw, raw.split('=', 1)[1]) if '=' in raw else (raw,)
+        for part in parts:
+            token = part.strip('\'"()`')
+            if token.startswith('$('):
+                token = token[2:].strip('\'"()`')
+            if token and '\0' not in token and token not in seen:
+                seen.add(token)
+                out.append(token)
+    return out
+
+
+def _combine_scripts(texts):
+    """Combine 1..N script contents within SCRIPT_LIMIT UTF-16 code units (parseMacJob's JS string cap).
+    A single script stays unchanged; multiple scripts share the budget via water-filling so a huge decoy cannot
+    push a short script out."""
+    if not texts:
+        return None
+    if len(texts) == 1:
+        return _clip_utf16(texts[0], SCRIPT_LIMIT)
+    budget = SCRIPT_LIMIT - _utf16_len(SCRIPT_SEP) * (len(texts) - 1)
+    lengths = [_utf16_len(text) for text in texts]
+    limits = [0] * len(texts)
+    order = sorted(range(len(texts)), key=lambda i: lengths[i])
+    for pos, idx in enumerate(order):
+        share = budget // (len(order) - pos)
+        take = min(lengths[idx], share)
+        limits[idx] = take
+        budget -= take
+    return SCRIPT_SEP.join(_clip_utf16_ends(text, limit) for text, limit in zip(texts, limits))
+
+
 def script_of(job, data):
-    """A script file the command runs, often one the agent just pushed to /tmp, so the check judges what really runs.
-    It reads outside the read-only sandbox, and a read-only command can make links in /tmp (#4098), so it reads only a
-    regular file with one name, on a local disk and downloaded (an iCloud file not downloaded has SF_DATALESS), whose
-    real path from the open file names that same file and is not in Cloudroom's hidden folders (compared by identity,
-    as in in_temp). Anything it can't tell attaches nothing."""
-    folder = Path.home() / os.path.expanduser(job.get('cwd') or '~')
+    """Script files the command runs, often ones the agent just pushed to /tmp, so the check judges what really runs.
+    It reads outside the read-only sandbox, and a read-only command can make links in /tmp (#4098), so it reads only
+    regular files with one name, on a local disk and downloaded (an iCloud file not downloaded has SF_DATALESS, and
+    Windows OneDrive placeholders have OFFLINE/RECALL attributes), whose real path from the open file names that same
+    file and is not in Cloudroom's hidden folders (compared by identity, as in in_temp). Unusable candidates are
+    skipped so a decoy or hardlinked file cannot suppress later scripts (#6128)."""
+    command = job.get('command')
+    if not isinstance(command, str):
+        return None
+    types = (*SCRIPT_TYPES, *WINDOWS_SCRIPT_TYPES) if WINDOWS else SCRIPT_TYPES
+    tmp_root = [False]
+    tmp_extra = [0]
+
+    def map_windows(raw):
+        if raw == '/tmp' or raw.startswith('/tmp/'):
+            if tmp_root[0] is False:
+                tmp_root[0] = bash_tmp('/tmp')
+            if '..' not in raw.split('/') and tmp_root[0]:
+                return tmp_root[0].rstrip('/') + raw[4:]
+            if tmp_extra[0] < 4:
+                tmp_extra[0] += 1
+                if mapped := bash_tmp(raw):
+                    return mapped
+        mapped = native(raw)
+        if mapped.startswith('//?/') and len(mapped) >= 7 and mapped[4].isascii() and mapped[4].isalpha() and mapped[5:7] == ':/':
+            return mapped[4:]
+        return mapped
+
+    raw_cwd = job.get('cwd') or '~'
+    folder = Path.home() / os.path.expanduser(map_windows(raw_cwd) if WINDOWS else raw_cwd)
     usable = lambda info: (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and
-                           not getattr(info, 'st_flags', 0) & 0x40000000)
-    for word in job['command'].split():
-        path = folder / os.path.expanduser(word.strip('\'"();&|'))
-        if path.suffix not in SCRIPT_TYPES or sys.platform != 'darwin' and str(path).startswith(REMOTE):
+                           not getattr(info, 'st_flags', 0) & 0x40000000 and
+                           not getattr(info, 'st_file_attributes', 0) & 0x00441000)
+
+    candidates = [token for token in _script_tokens(command) if Path(native(token) if WINDOWS else token).suffix.lower() in types]
+    if not candidates:
+        return None
+
+    # Check from both ends so decoys at either the start or end can't crowd out the executed script.
+    order = []
+    left, right = 0, len(candidates) - 1
+    while left <= right:
+        order.append(left)
+        if left != right:
+            order.append(right)
+        left += 1
+        right -= 1
+
+    hidden = None
+    seen = set()
+    collected = []
+    for idx in order:
+        if len(collected) >= SCRIPT_MAX_FILES:
+            break
+        token = candidates[idx]
+        mapped = map_windows(token) if WINDOWS else token
+        path = folder / os.path.expanduser(mapped)
+        if WINDOWS:
+            if windows_remote(mapped) or windows_remote(path):
+                continue
+        elif sys.platform != 'darwin' and str(path).startswith(REMOTE):
             continue
         try:
             before = os.lstat(path)
         except OSError:
             continue
-        if not stat.S_ISREG(before.st_mode):
-            continue
         if not usable(before):
-            return None
-        fd = os.open(path, os.O_RDONLY | NOFOLLOW | getattr(os, 'O_NONBLOCK', 0))
-        with open(fd, errors='replace') as file:
-            info, real = os.fstat(fd), fd_path(fd)
-            if not real or not usable(info) or not os.path.samestat(info, before) or not local_disk(fd, real):
-                return None
-            real = Path(real)
-            if real.suffix not in SCRIPT_TYPES or not os.path.samestat(os.lstat(real), info):
-                return None
-            hidden = []
-            for root in sum(hidden_folders(data), []):
-                with contextlib.suppress(OSError):
-                    hidden.append(os.stat(root))
-            if any(os.path.samestat(root, os.stat(above)) for above in (real, *real.parents) for root in hidden):
-                return None
-            return file.read(8000)
-    return None
+            continue
+        try:
+            fd = os.open(path, os.O_RDONLY | NOFOLLOW | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
+        except OSError:
+            continue
+        try:
+            stream = open(fd, encoding='utf-8', errors='replace')
+        except OSError:
+            os.close(fd)
+            continue
+        try:
+            with stream as file:
+                info = os.fstat(fd)
+                if not usable(info) or not os.path.samestat(info, before):
+                    continue
+                real = fd_path(fd)
+                if not real or not local_disk(fd, real):
+                    continue
+                key = (info.st_dev, info.st_ino) if (info.st_dev or info.st_ino) else os.path.normcase(real)
+                if key in seen:
+                    continue
+                real_path = Path(real)
+                if real_path.suffix.lower() not in types or not os.path.samestat(os.lstat(real_path), info):
+                    continue
+                if hidden is None:
+                    hidden = []
+                    for root in sum(hidden_folders(data), []):
+                        with contextlib.suppress(OSError):
+                            hidden.append(os.stat(root))
+                if any(os.path.samestat(root, os.stat(above)) for above in (real_path, *real_path.parents) for root in hidden):
+                    continue
+                text = file.read(SCRIPT_LIMIT)
+        except OSError:
+            continue
+        seen.add(key)
+        if text.strip():
+            collected.append((idx, text))
+    collected.sort(key=lambda item: item[0])
+    return _combine_scripts([text for _, text in collected])
 
 
 def review_enabled(config):
@@ -2008,9 +2326,39 @@ def disk_path(path):
         return None
 
 
+def windows_fd_path(fd):
+    """Windows: an open file's normalized path via GetFinalPathNameByHandleW, dropping \\\\?\\ (and turning
+    \\\\?\\UNC\\ into \\\\). None if it can't tell."""
+    import ctypes
+    from ctypes import wintypes as w
+    handle = msvcrt.get_osfhandle(fd)
+    k = ctypes.WinDLL('kernel32', use_last_error=True)
+    k.GetFinalPathNameByHandleW.argtypes = (w.HANDLE, w.LPWSTR, w.DWORD, w.DWORD)
+    k.GetFinalPathNameByHandleW.restype = w.DWORD
+    size = 1024
+    for _ in range(2):
+        buf = ctypes.create_unicode_buffer(size)
+        need = k.GetFinalPathNameByHandleW(handle, buf, size, 0)
+        if not need:
+            return None
+        if need < size:
+            path = buf.value
+            if path[:8].upper() == '\\\\?\\UNC\\':
+                return '\\\\' + path[8:]
+            if path.startswith('\\\\?\\') and len(path) >= 7 and path[4].isascii() and path[4].isalpha() and path[5:7] == ':\\':
+                return path[4:]
+            return path or None
+        if need > 32768:
+            return None
+        size = need + 1
+    return None
+
+
 def fd_path(fd):
-    """An open file's real path: macOS's F_GETPATH, or Linux's /proc. None if it can't tell."""
+    """An open file's real path: macOS's F_GETPATH, Linux's /proc, or Windows's GetFinalPathNameByHandleW. None if it can't tell."""
     try:
+        if WINDOWS:
+            return windows_fd_path(fd)
         if sys.platform == 'darwin' and hasattr(fcntl, 'F_GETPATH'):
             return os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b'\0', 1)[0]) or None
         return os.readlink(f'/proc/self/fd/{fd}') if sys.platform.startswith('linux') else None
@@ -2047,7 +2395,11 @@ def in_temp(path):
 # |, a trailing dot or space, device names such as NUL, CON.txt, or COM¹, a ..) and two spellings of one path, after
 # dropping . and empty parts, that differ only in case, which a Windows folder would merge into one. Exits 1 to refuse.
 WINDOWS_ARCHIVE_NAMES = r"""
-{ if ($0 ~ /[\\:*?"<>|]/) bad = 1
+{ # Git Bash tar escapes non-BMP characters even in UTF-8 (#5559). Ignore only complete four-byte UTF-8
+  # sequences (F0 90..BF, F1..F3 80..BF or F4 80..8F, then two continuation bytes) for this check.
+  check = $0
+  gsub(/(\\360\\2[2-7][0-7]|\\36[1-3]\\2[0-7][0-7]|\\364\\2[01][0-7])\\2[0-7][0-7]\\2[0-7][0-7]/, "", check)
+  if (check ~ /[\\:*?"<>|]/) bad = 1
   n = split($0, part, "/"); path = ""
   for (i = 1; i <= n; i++) {
     if (part[i] == "" || part[i] == ".") continue
@@ -2104,20 +2456,23 @@ def copy_command(copy, token=None, tmp=True):
     # One that runs read-only unpacks where its sandbox may write (READ_ONLY's /tmp/cloudroom.*). Others use a hidden
     # name read-only commands can't write.
     scratch = 'cloudroom.' if temp else '.cloudroom.'
+    find = WINDOWS_FIND if WINDOWS else 'find'
     taken = '{ [ ! -e "$to" ] && [ ! -L "$to" ] || taken; }'
     return (f"b={shlex.quote(posix(folder))}; n={shlex.quote(name)}; to={shlex.quote(posix(place))}; s={staged or ''}; "
             "taken() { printf '%s already exists; nothing was copied\\n' \"$to\" >&2; return 1; }; "
             + ('' if inside else f'{taken} || exit 1; ') +
             (f'mkdir -p -- "$b" && x="$b/.cloudroom.{token}" && mkdir -- "$x" && mkdir -- "$x/i" || exit 1; ' if token else
                f'mkdir -p -- "$b" && x=$(mktemp -d "$b/{scratch}XXXXXX") && mkdir -- "$x/i" || exit 1; ') +
-            'clean() { find "$x" -type d -exec chmod u+rwx {} + 2>/dev/null; rm -rf "$x" $s; }; '
+            'clean() { ' + find + ' "$x" -type d -exec chmod u+rwx {} + 2>/dev/null; rm -rf "$x" $s; }; '
             "trap 'clean; exit 1' HUP INT TERM; "
+            # Probe a scratch file on the destination drive. Some WSL mounts refuse to restore timestamps (#686).
+            'mtime=; preserve=-p; touch -t 200001010000 "$x/time" 2>/dev/null || { mtime=-m; preserve=; }; '
             + ('cat > "$x/a.tgz"; c=$?; '
                f'if [ $c = 0 ] && ! {COPY_TAR} -tzf "$x/a.tgz" | awk {shlex.quote(WINDOWS_ARCHIVE_NAMES)}; then '
                'echo "The copy holds names Windows cannot store, or names that differ only in case, so nothing was copied" >&2; c=1; fi; '
-               f'[ $c != 0 ] || {{ {COPY_TAR} -xzf "$x/a.tgz" -C "$x/i"; c=$?; }}; ' if WINDOWS else
+               f'[ $c != 0 ] || {{ {COPY_TAR} $mtime -xzf "$x/a.tgz" -C "$x/i"; c=$?; }}; ' if WINDOWS else
                # A staged copy comes on stdin too: the helper reads and checks its pieces itself (staged_archive).
-               f'{COPY_TAR} -xzf - -C "$x/i"; c=$?; ') +
+               f'{COPY_TAR} $mtime -xzf - -C "$x/i"; c=$?; ') +
             # Exactly one item, named $n. Entries are counted by NUL, since a name may hold a line break. Each refusal says
             # which check failed, and an extra entry is named, so a report shows what the Mac's unpack added (#3180).
             'if [ $c = 0 ]; then if ! { [ -e "$x/i/$n" ] || [ -L "$x/i/$n" ]; }; then '
@@ -2131,13 +2486,13 @@ def copy_command(copy, token=None, tmp=True):
             # anything.
             '[ -L "$x/i/$n" ] || chmod -R \'=rwX\' "$x/i/$n" || { clean; exit 1; }; '
             # A hard-linked file that replaces one here first gets its own copy, so its modes can't reach a linked file.
-            'find "$x/i/$n" -type f -links +1 -exec sh -c \'h=$1/h p=$2 t=$3; shift 3; for f; do d=$t${f#"$p"}; '
-            '[ ! -e "$d" ] || { cp -p -- "$f" "$h" && mv -f -- "$h" "$f"; } || exit; done\' sh "$x" "$x/i/$n" "$to" {} + '
+            + find + ' "$x/i/$n" -type f -links +1 -exec sh -c \'h=$1/h p=$2 t=$3 preserve=$4; shift 4; for f; do d=$t${f#"$p"}; '
+            '[ ! -e "$d" ] || { cp $preserve -- "$f" "$h" && mv -f -- "$h" "$f"; } || exit; done\' sh "$x" "$x/i/$n" "$to" "$preserve" {} + '
             # A file that replaces one here, even through a link, gets its modes, so it is never more readable. The owner
             # can always read, and an executable runs wherever readable. One stat for each batch, then one chmod per mode for
             # the files whose mode changes. One with an ACL stops the push, named: the new file would drop it, and its group
             # bits, which on Linux show the ACL's mask, would let its whole group read it. One listing for each batch.
-            '|| { clean; exit 1; }; find "$x/i/$n" -type f -exec sh -c \'x=$1 p=$2 t=$3 e="^.{10}[+]|^ [0-9]+: "; shift 3; for f; do d=$t${f#"$p"}; '
+            '|| { clean; exit 1; }; ' + find + ' "$x/i/$n" -type f -exec sh -c \'x=$1 p=$2 t=$3 e="^.{10}[+]|^ [0-9]+: "; shift 3; for f; do d=$t${f#"$p"}; '
             f'if [ -f "$d" ]; then printf "%s\\0" "$d" >&3; else d=$f; fi; printf "%s\\0" "$d" "$f"; done 3>"$x/r" | xargs -0 {COPY_MODE} >"$x/s" || exit; '
             f'[ ! -s "$x/r" ] || {{ xargs -0 {COPY_ACL} <"$x/r" >"$x/a" || exit; ! grep -Eq "$e" "$x/a" || for f; do d=$t${{f#"$p"}}; '
             f'[ -f "$d" ] && {COPY_ACL} "$d" | grep -Eq "$e" && {{ printf "%s has an access control list (ACL) that replacing it would drop, so nothing was copied\\n" "$d" >&2; exit 1; }}; done; }}; '
@@ -2151,9 +2506,10 @@ def copy_command(copy, token=None, tmp=True):
             # as is without -p and ignores TAR_OPTIONS; GNU tar does only with both of these options.
             + (f'{{ [ ! -e "$to" ] && [ ! -L "$to" ] && mv -- "$x/i/$n" "$to" 2>/dev/null; }} || {{ (cd -- "$x/i" && '
                f'COPYFILE_DISABLE=1 {COPY_TAR} --no-xattrs -cf ../p.tar -- "$n") && '
-               f'(umask 0 && TAR_OPTIONS="--no-overwrite-dir -p" {COPY_TAR} -xf "$x/p.tar" -C "$b"); }}; ' if inside else
+               f'(umask 0 && TAR_OPTIONS="--no-overwrite-dir -p" {COPY_TAR} $mtime -xf "$x/p.tar" -C "$b"); }}; ' if inside else
                f'{taken} && mv -- "$x/i/$n" "$to"; ')
-            + """c=$?; fi; clean; [ $c != 0 ] || printf '%s\\n' "$to"; exit $c"""), place, inside, temp
+            # Keep the destination last even when the login shell prints at logout (#2614).
+            + """c=$?; fi; clean; [ $c != 0 ] || { printf '%s\\n' "$to"; exec >/dev/null; }; exit $c"""), place, inside, temp
 
 
 def as_copy(job):
@@ -2170,6 +2526,195 @@ def as_copy(job):
     if token:  # What a stopped push leaves, for execute to remove: its unpack folder and staged pieces.
         job['leftovers'] = [posix(os.path.dirname(place)) + '/.cloudroom.' + token, *([job['copy']['staged']] if job['copy'].get('staged') else [])]
     return None
+
+
+def windows_wipe(command, powershell=False, plain=False):
+    r"""Windows (#5435): why a Git Bash or PowerShell command may wipe a drive or home folder, or None. The rules, and why
+    each is there, are Command Guard's checkWindowsCommand in gui/packages/plugin-sdk/src/internal/command-guard-windows.ts:
+    keep both the same. It prevents accidents and is no sandbox: variables, pipelines and scripts pass.
+
+    Like Command Guard (#302), the rules read the command with text no shell runs as code turned to spaces: comments,
+    quoted heredoc bodies and here-strings, and quoted text (a path's only loses ; & | ( ) < > and line breaks). Git Bash
+    follows checkCommand in core/src/runtime/command-guard.mjs, more simply: $( ) or a backtick in a string keeps the raw
+    command, unless the string is one unnested substitution, as in `git commit -m "$(cat <<'EOF' … )"`. So does a call that could run the
+    text: a shell, eval, iex, `git rebase -x`, a script by path, or anything left open. A block needs the raw command to
+    match too, so nothing new is blocked. `plain` reads the command as it is."""
+    if not plain:
+        text, code, at, raw, heredocs, substitution, dollar = list(command), list(command), 0, False, [], False, False
+        token = re.compile(r"""`[\s\S]|(?<![^\s;|&(){}])<#|(?<![^\s;|&(){}])#[^\n]*|@(['"])[ \t]*\r?\n|'(?:''|[^'])*'|"(?:`[\s\S]|""|[^"`])*"|['"]""" if powershell else
+                           r"""\\[\s\S]|\$'(?:\\[\s\S]|[^\\'])*'|'[^']*'|"\$\(|[()]|"(?:\\[\s\S]|[^"\\])*"|(?<![^\s;&|()])#[^\n]*|<<<|"""
+                           r"""<<(-?)[ \t]*((?:'[^'\n]*'|"[^"\\\n]*"|\\.|[^\s;&|()<>'"\\`])+)|\n|[`'"]""")
+        while not raw and (found := token.search(command, at)):
+            part, start, at = found[0], found.start(), found.end()
+            if powershell and (part == '<#' or found[1]):  # A here-string ends at '@ or "@ that starts a line.
+                end = command.find(f'\n{found[1]}@' if found[1] else '#>', at - bool(found[1]))
+                raw, at = end < 0, end + (3 if found[1] else 2)
+                part = command[start:at]
+            if raw:
+                break
+            if not powershell and found[2]:
+                heredocs.append((re.sub(r"""'([^'\n]*)'|"([^"\\\n]*)"|\\(.)""", lambda q: q[1] or q[2] or q[3] or '', found[2]),
+                                 bool(re.search(r"""['"\\]""", found[2])), r'\t*' if found[1] else ''))
+                code[found.start(2):at] = ' ' * (at - found.start(2))
+            elif not powershell and part == '\n':
+                # With multiple bodies an early EOF) can close the substitution before the last body.
+                if substitution and len(heredocs) > 1:
+                    raw = True
+                    break
+                for delimiter, quoted, tabs in heredocs:  # Bodies start on the next line, one after another.
+                    # Bash also ends a heredoc inside $( ) at a line like EOF).
+                    end = r'(?:\r?$|(?=[ \t]*\)))' if substitution else r'\r?$'
+                    close = re.compile(rf'^{tabs}{re.escape(delimiter)}{end}', re.M).search(command, at)
+                    if not close:
+                        raw = True
+                        break
+                    for chars in (text, code) if quoted else (code,):
+                        chars[at:close.end()] = ' ' * (close.end() - at)
+                    at = close.end() + command.startswith('\n', close.end())
+                heredocs = []
+            elif not powershell and part == '"$(':
+                raw = substitution or bool(heredocs)
+                substitution = dollar = True
+            elif substitution and part in ('(', ')'):
+                # Nested parentheses or a suffix like "$(date) starting" need the raw check.
+                # Otherwise the closing quote could be read as the start of the next string.
+                raw = part == '(' or bool(heredocs) or not command.startswith('"', at)
+                substitution = False
+                at += 1
+            elif part in ('`', "'", '"') or re.match(r'@?"', part) and ('$(' in part or '`' in part and not powershell):
+                raw = True
+            elif part[0] == '#' or powershell and part[0] in '<@':
+                text[start:at] = code[start:at] = re.sub(r'[^\n]', ' ', part) if part[0] != '@' else part[:2] + ' ' * (len(part) - 4) + part[-2:]
+            elif part[0] in '\'"$':
+                path = not powershell or re.match(r"""['"]\s*(?:[a-z]:|[\\/~$%])""", part, re.I)
+                text[start:at] = re.sub(r'[;&|()<>\r\n]', ' ', part) if path else part[0] + ' ' * (len(part) - 2) + part[-1]
+                code[start:at] = ' ' * len(part)
+        text, code = ''.join(text), ''.join(code)
+        # As in checkCommand, a call that names a batch file, which cmd runs, keeps only the exceptions from before #302. A
+        # name inside quoted text or a heredoc body counts only right before a quote.
+        fresh = powershell or not any(code[found.start()] != ' ' or command[found.end():found.end() + 1] in ('"', "'")
+                                      for found in re.finditer(r'\.(?:bat|cmd)(?![\w.-])', command, re.I | re.A))
+        raw = raw or dollar and not fresh
+        # Git's runners, case-sensitive: `git -C dir rebase -ix '…'`, `bisect run`, `submodule foreach`, `filter-branch`.
+        git = (r"""(?<![\w.-])git(?:\.exe)?(?:[^\S\n]+(?:-[Cc]|--(?:git-dir|work-tree|namespace|config-env))[^\S\n]+(?!-)(?:'[^'\n]*'|"[^"\n]*"|[^\s;&|()'"]+)|"""
+               r"""[^\S\n]+-[^\s;&|()<>]*)*[^\S\n]+(?:rebase(?:[^\S\n]+(?!rebase\s)[^\s;&|()<>]+)*?[^\S\n]+(?:-[a-zA-Z]*x|--exec)(?![^\s=])|bisect[^\S\n]+run|"""
+               r"""submodule(?:[^\S\n]+-[^\s;&|()<>]*)*[^\S\n]+foreach|filter-branch)(?![\w.-])""")
+        searcher = r'(?:rg|[efz]?grep|ast-grep|ag|ack|fd|fdfind|bat|batcat)'
+        tool = rf'(?:python[\d.]*|pythonw|py|pip[\d.]*|pytest|uvx?|node|npx|npm|pnpm|yarn|bunx?|deno|tsx|tsc|vitest|jest|ruby|perl|php|java|go|cargo|git|gh{"|" + searcher if fresh else ""})'
+        # A line after a \ in Git Bash or ` in PowerShell goes on, so no command starts there (`rg -t \` then `sh`), but after \\
+        # or `` one does.
+        types = lambda found: re.sub(r'(?<!\\)((?:\\\\)*)\\\n|`\r?\n', lambda line: line[0][:-1].replace('\r', ' ') + ' ', re.sub(
+            rf"""((?:^|\s)(?:-[{"e" if fresh else ""}gltTs]|--(?:ext(?:ension)?|i?glob|include|exclude|lang(?:uage)?|shell|syntax|type(?:-not)?))(?:=|(?:[^\S\n]|\\\n|`\r?\n)+))"""
+            r"""(?!-)[^\s;&|()<>]+""", lambda part: part[1].ljust(len(part[0])), found[0]))
+        if powershell:
+            # Only treat a quoted, absolute .exe path as a known tool. Check the raw command if it names the file again
+            # or names more than 20 tools. A file type in a search like `rg -t sh` is not a shell.
+            tools = []
+            plain_text = re.sub(rf"""((?:^|[;|&({{}}=\n])[^\S\n]*)&[^\S\n]*(["'])[a-z]:[\\/](?:[\w .\\/-]*[\w-][\\/])?({tool})\.exe\2(?=[\s;|&(){{}}]|$)""",
+                                lambda found: tools.append(found[3].lower()) or found[1] + found[3].lower(), text, flags=re.I | re.M | re.A)
+            plain_text = re.sub(rf"""(?:^|[;|&({{}}\n])[^\S\n]*(?:{searcher}|git[^\S\n]+grep)(?:\.exe)?(?![^\s;|&(){{}}])(?:`(?:\r?\n|[\s\S])|[^;|&(){{}}\n`])*""", types, plain_text, flags=re.I | re.M)
+            raw = raw or len(set(tools)) > 20 or any(len(re.findall(rf'(?<![\w-]){re.escape(name)}(?:\.\w+)?(?![\w.\\/-])', command, re.I | re.A)) > tools.count(name)
+                                                     for name in set(tools)) or re.search(
+                r"""(?<![\w.-])(?:iex|invoke-(?:expression|command|item)|icm|ii|saps|sajb|start-(?:process|job)|cmd|powershell|pwsh|wsl|"""
+                r"""(?:ba|da|k|z|fi|tc|c|a)?sh|ssh|[cw]script|scriptblock|gsudo|diskpart)(?:\.exe)?(?![\w.\\/-])|"""
+                r"""(?<![\w.-])(?:room-cli|cloudroom)(?:\.exe)?(?:\s+[\w-]+)?\s+(?:run|exec)(?![\w.-])|\.(?:run|exec|invoke\w*)\s*\(|"""
+                r"""(?:^|[;|&({}=\n])[^\S\n]*(?:[&.][^\S\n]*[$'"]|(?:[&.][^\S\n]+)?[^\s;|&(){}='"]*[\\/]|(?:\.[^\S\n]+)?start(?![\w.\\/-]))""", plain_text, re.I | re.M | re.A) or re.search(git, plain_text, re.M | re.A)
+        else:
+            # checkCommand's words that run text as shell code and commands run by path, with the same exceptions.
+            word, path = r"""(?:"[^"\n]*"|'[^'\n]*'|[^\s;&|()'"]+)""", r"""(?:[^\s;&|()'"]*/)?"""
+            wrapper = r'(?:sudo|doas|command|builtin|exec|env|nohup|setpriv|time|nice|timeout|stdbuf|ionice|xargs|watch|then|do|else)'
+            shells = (r'(?:(?:ba|da|k|z|fi|tc|c|a|mk)?sh|ssh|su|eval|trap|watch|xargs|parallel|flock|runuser|busybox|tmux|screen|cmd|powershell|'
+                      r'pwsh|wsl|iex|invoke-expression|invoke-command|diskpart|case)')
+            value = rf"""[^\S\n]+(?![-\d]|\w+=|{path}(?:{wrapper}|(?:ba|da|k|z)?sh|room-cli|cloudroom)(?=\s)){word}"""
+            prefix = (rf"""(?:\w+={word}?[^\S\n]+|{path}{wrapper}(?:[^\S\n]+(?:-(?![vV](?:\s|$))[^\s;&|()'"]*(?:{value})?|\d[\w.]*))*[^\S\n]+|"""
+                      r'(?:if|elif|while|until|!|\{)[^\S\n]+)')
+            looks = lambda string: re.sub(r"""(?:^|[;&|()\n])[^\S\n]*(?:(?:if|elif|while|until|!)[^\S\n]+)*(?:test|\[\[?)(?:[^\S\n]+!)?[^\S\n]+-[a-zA-Z]+[^\S\n]+"""
+                                          r"""(?:"[^"()\n]*"|'[^'\n]*'|[^\s;&|()<>'"]+)""", lambda found: ' ' * len(found[0]), string, flags=re.M | re.A)
+            named, sourced = (looks(text), looks(re.sub(r"""["'\\]""", '', command))) if fresh else (text, command)
+            # A search tool's file type is no shell, also on the line after a \ (`rg -t \` then `sh`), but after \\ one starts.
+            # A quoted path crosses no ; & | ( ) < >, as in checkCommand.
+            typed = lambda string: re.sub(rf"""(?:^|[;&|()\n])[^\S\n]*{prefix}*(?:{path if fresh else ""}{searcher}|git(?:[^\S\n]+-[^\s;&|()<>]*)*[^\S\n]+grep)"""
+                                          rf"""(?:\.exe)?(?![^\s;&|()<>])(?:\\\\|{"" if fresh else "(?!)"}\\\n|[^;&|()\n])*""", types, string, flags=re.M)
+            tools = [(found[1] or '').lower() if found[2] is None else '\0' + re.sub(r'(?<=.)\.[^.]*$', '', found[2]) for found in re.finditer(
+                rf"""(?:^|[;&|()\n])[^\S\n]*{prefix}*(?:(?:"[^"\n;&|()<>]*|'[^'\n;&|()<>]*|(?!\w+=)[^\s;&|()<>'"]*)[^\s"'./\\][/\\]({tool})(?:\.exe)?["']?(?=[\s;&|()<>]|$)|"""
+                rf"""{"" if fresh else "(?!)"}(?:source|\.)[^\S\n]+["']?(?![\w./-]*\b(?:dev|proc)/)(?:[\w./-]*/)?([\w.-]+)["']?(?=[\s;&|()<>]|$)|"""
+                rf"""["']?(?:\$|(?!\w+=)[^\s;&|()<>'"]*[/\\]|(?:source|\.|{shells})["']?(?![\w./-])))""", typed(text), re.M | re.I | re.A)]
+            raw = raw or re.search(rf"""{git}|(?:^|[;&|()\n])[^\S\n]*{prefix}*{path}script(?:[^\S\n]+(?!script\s)[^\s;&|()<>]+)*?[^\S\n]+(?:-[a-zA-Z]*c|--command)"""
+                                   r"""(?![^\s=])""", code, re.M | re.A)
+            code = typed(code)
+            raw = raw or heredocs or substitution or re.search(rf"""(?:^|[^\w.{"*?" if fresh else ""}-]){shells}(?:\.exe)?(?![\w./-])|(?:sudo|doas)\s+-[a-zA-Z]*[is](?![\w-])|"""
+                                               r"""(?:room-cli|cloudroom)(?:\s+[\w-]+)?\s+(?:run|exec)(?![\w.-])|\$\{?(?:SHELL|BASH)(?!\w)""", code, re.I | re.A) or len({name for name in tools if name[:1] == '\0'}) > 20 or any(
+                not name or len(re.findall(rf'(?<![\w-]){re.escape(name[1:])}(?![\w-])', sourced, re.I | re.A) if name[0] == '\0' else
+                                re.findall(rf"""(?:[/\\]|>[^\S\n]*["']?){re.escape(name)}(?:\.\w+)?(?![\w./\\-])""", named, re.I | re.A)) > tools.count(name)
+                for name in set(tools))
+        text = command if raw else text
+        wipe = windows_wipe(text, powershell, True)
+        return wipe if wipe and (text == command or windows_wipe(command, powershell, True)) else None
+    kept = lambda found: found[1].strip() or ('_' if found[1] == ' ' else ' ')
+    if powershell:
+        text = re.sub(r'`(\r?\n|["\'$` ])', kept, command)
+    else:
+        text = re.sub(r"""(?<!\S)#[^\n]*|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]""",
+                      lambda part: '' if part[0][0] == '#' else part[0] if part[0][0] == "'" else re.sub(r'\\(["\'$`\\ ])', kept, part[0]),
+                      re.sub(r'(?<!\\)\\(?:\r?\n|\Z)', ' ', command))
+    misquoted = re.search(r"""(?:^|[\s"'])\\+\"""", text)
+    text = re.sub(r"""(^|[\s"'])\\+\"""", r'\1\\ ', text)
+    text = re.sub(r'\{[^{}\s]*,[^{}\s]*\}', '_', re.sub(r'\$\{([^{}\s]*)\}', r'$\1', text))
+    # Also through a batch file or ssh to Windows. A script's variable named cmd is no call, as in checkWindowsCommand.
+    via_cmd = re.search(r"""\bcmd\.(?:exe|com)\b|\bcmd(?=[\s;&|<>()'"`]|\Z)(?![^\S\n]*\+?=(?!=)[^\S\n]*[^-/\s])(?!(?<=\w\(cmd)\))|\bssh\b|comspec|\.bat\b""",
+                        command, re.I | re.A)
+    groups = []
+
+    def group(found):
+        groups.append(found[1])
+        words = [word for word in found[1].split() if not re.fullmatch(r'-\w+', word, re.A)]
+        if len(words) == 2 and words[0].lower() in ('split-path', 'resolve-path', 'get-item', 'cygpath', 'dirname', 'realpath'):
+            words = words[1:]
+        return words[0] if len(words) == 1 else '_' if words else ''
+
+    for _ in range(10):
+        text = re.sub(r"""(["'])(?=[a-z]:|[\\/~$%])(?:(?!\1)[^()\r\n])*\1""", lambda path: re.sub(r'\s', '_', path[0]), text, flags=re.I)
+        text = re.sub(r'\$?\(([^()]*)\)', group, text)
+    for statement in re.split(r'[;&|{}\r\n]+', '\n'.join([text, *groups])):
+        words = [word for word in re.split(r'[\s,<>()]+', re.sub(r"""["']""", '', statement)) if word]
+        for at, word in enumerate(words):
+            before = words[at - 1] if at else ''
+            name = re.sub(r'\.(?:exe|com)$', '', re.split(r'[\\/]', word)[-1].lower())
+            if name in ('rm', 'rmdir', 'rd', 'del', 'erase', 'ri', 'remove-item'):
+                args = words[at + 1:]
+                if any(re.match(r'-(?:inc|fil|wh)', arg, re.I) for arg in args):
+                    break
+                if name == 'rm' and args and args[-1] == '\\':
+                    args.pop()
+                # `rd = lambda p: …` in a script sets a variable (#302): Git Bash and PowerShell pass = on as a word, so with no
+                # flag (-r, /s; none starts with a digit, so not -1) a lone p: or / after the next word is code. cmd reads = like
+                # a space, so not when it may run.
+                if args[:1] == ['='] and not any(re.match(r'[-/](?!-?(?:$|\d))', arg) for arg in args) and not via_cmd:
+                    args = args[:2] + [arg for arg in args[2:] if not re.fullmatch(r'[a-z]:|[\\/]', arg, re.I)]
+                for arg in args:
+                    path = re.sub(r'^-\w+:', '', arg, flags=re.A)
+                    if name == 'rm':
+                        path = re.sub(r'^/(?:cygdrive/|mnt/)?([a-z])(?=/|$)', r'\1:', path, flags=re.I)
+                    path = path.replace('/', '\\')
+                    if re.fullmatch(r'(?:\\\\[?.]\\)?(?:(?:[a-z]:|~|\$+(?:env:)?(?:home|userprofile|homedrive|homepath|systemdrive)|'
+                                    r'%(?:userprofile|homedrive|homepath|systemdrive)%)+|(?=\\))(?:\\+users(?:\\+[^\\]+)?)?[\\.*]*', path, re.I):
+                        return WINDOWS_MISQUOTED if misquoted and not path.strip('\\') else WINDOWS_WIPE.format('delete a whole drive or home folder')
+            elif (any(re.fullmatch(r'[a-z]:[\\/]*', arg, re.I) for arg in words[at + 1:]) if name == 'format' else
+                  name in ('format-volume', 'clear-disk', 'remove-partition') or name == 'diskpart' and re.search(r'\bclean\b', command, re.I | re.A)):
+                return WINDOWS_WIPE.format('erase or format a disk')
+            elif (re.fullmatch(r'cmd|powershell|pwsh|(?:ba|da|z)?sh|wsl|sudo|gsudo|winpty|env|command|builtin|exec|nohup|time|nice|timeout|xargs|'
+                               r'start|start-process|saps|call|invoke-expression|iex|invoke-command|icm|if|not|exist|then|do|else|return', name) or
+                  re.match(r'[-$@!=[]|/{1,2}\w+(?::\w*)?$|\d+$|\w+=', word, re.A) or before.lower() == 'exist' or
+                  re.match(r'-(?!-?$|[a-z]{0,2}c$|com)', before, re.I)):
+                continue
+            break
+    return None
+
+
+WINDOWS_WIPE = ('Cloudroom did not run this command, because it would {}. Do not retry it or work around this. Explain it to the user, '
+                'who can do it by hand.')
+WINDOWS_MISQUOTED = ('Cloudroom did not run this command, because it would delete the whole drive, not your folder. PowerShell ends a string at \\", '
+                     "so the delete gets a lone \\, the root of the drive. Use rm -rf 'FOLDER' in Git Bash instead.")
 
 
 STAGED_CHANGED = 'The staged copy on the Mac changed after it was checked, so nothing was copied. Try again.'
@@ -2238,13 +2783,33 @@ NO_MAC_SCOPE = ("Mac access is turned off for this Cloud loop. Do not retry. "
                 'If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.')
 LIMITED_SCOPE = ("This sandbox has only the API keys picked for its Cloud loop, so it can't use the Mac. Do not retry. "
                  'If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.')
+# Why the website's check on a sandbox failed (MacJobs.limited), as its agent reads it: no answer in time, a refused sign-in,
+# no such sandbox, or anything else. Never the API keys, never only "try again" (#5682). As jobs.rs's.
+CHECK_SLOW = "Cloudroom did not confirm access in time. The command did not run. Try again once. If it still fails, ask the user to check the computer's internet connection, VPN or proxy."
+CHECK_SIGNED_OUT = "Cloudroom could not verify the sign-in on this computer. The command did not run. Ask the user to sign in again before retrying."
+CHECK_UNKNOWN = "Cloudroom has no sandbox for this thread on the signed-in account. The command did not run. Ask the user to check which account is signed in on this computer."
+CHECK_FAILED = "Cloudroom could not confirm access for this sandbox. The command did not run. If this keeps happening, ask the user to restart Cloudroom on their computer."
+# How many seconds after asking the website's answer on a sandbox stands (MacJobs.limited): a teammate typing in the
+# thread takes its Mac access away mid-wake, and the website waits as long before it delivers their first message
+# (`MAC_KEEP_MS` in web/lib/thread-metadata.ts). Change them together.
+SCOPE_KEEP = 5
+# A loop's denial stands less: the user's chat card can lift it mid-wake, and Core tries again 2.2 s after it
+# (core/src/mac/mod.rs).
 NO_MAC_CACHE = 2
+
+
+def standing(asked, keep):
+    """Whether an answer asked at `asked` (time.monotonic(), time.time()) still stands `keep` s on, by both clocks: the wall
+    clock goes on while the Mac sleeps, and time.monotonic() never goes back."""
+    return time.monotonic() - asked[0] < keep and 0 <= time.time() - asked[1] < keep
 
 
 def sandbox_scope(answer):
     """Why the website's row keeps a sandbox off the Mac, or '' (MacJobs.limited). A named Cloud environment
     (non-null `environment`, ADR 20261201-163000) never uses the Mac. Otherwise `allow_mac` (when the website sends it)
     decides independently of `secrets`; older websites without `allow_mac` fall back to `secrets is None` (ADR 0342)."""
+    if answer.get('found') is False:
+        raise ValueError(CHECK_UNKNOWN)
     secrets, environment = answer['secrets'], answer['environment']
     has_allow_mac = 'allow_mac' in answer
     allow_mac = answer.get('allow_mac')
@@ -2266,7 +2831,7 @@ def sandbox_scope(answer):
 class MacJobs:
     """Mac access (ADR 0113, levels in ADR 0186): run commands from the user's cloud agents as this user, only while enabled."""
     def __init__(self, folder):
-        self.folder, self.running, self.lock = folder, {}, threading.Lock()
+        self.folder, self.running, self.lock, self.starting = folder, {}, threading.Condition(), 0
         # How many jobs taken from the streams are not finished, by ID (two sandboxes' Cores can use the same one), and which
         # of those IDs the agent stopped before they started; execute skips those. A stop for any other job is dropped,
         # so a sandbox's Core can't fill this.
@@ -2274,9 +2839,12 @@ class MacJobs:
         # Ask first: one dialog at a time. "Allow for this sandbox" trusts every agent on that sandbox's core (jobs carry no
         # thread), until the helper restarts or the access level changes.
         self.asking, self.trusted, self.level = threading.Lock(), set(), None
-        # Why each sandbox core may not use the Mac (sandbox_scope), or '', asked once per wake (limited), one question at
-        # a time. The helper restarts with every app launch, so this stays small.
-        self.lists, self.checking = {}, threading.Lock()
+        # Why each sandbox core may not use the Mac (sandbox_scope), or '', asked again after SCOPE_KEEP s (NO_MAC_CACHE s for
+        # a loop's denial, limited), one question at a time per sandbox (`checking`): a slow check never holds up another
+        # sandbox's (#5682). The helper restarts with every app launch, so this stays small. `unconfirmed`: why each sandbox's
+        # last check failed, until one passes, so its pongs tell `mac status` (#5682). It and `checking` drop a sandbox once
+        # it leaves the awake list (serve).
+        self.lists, self.checking, self.unconfirmed = {}, {}, {}
         # Read-only commands carry this helper's mark, this run's (`boot`), and their own (read_only). `sandboxes` maps
         # each mark to end to the core whose stream keeps it (None: none), the name its processes must allow (marked), and
         # its running shell; end_unwanted ends each until nothing carries it, starting with what earlier runs left.
@@ -2301,7 +2869,15 @@ class MacJobs:
         return config if mac_level(config) != 'off' and not config.get('revoked') else None
 
     def approve(self, core, job):
-        with self.asking:
+        # The five minutes include time behind other sandboxes' popups (#360).
+        started = time.monotonic()
+        if not self.asking.acquire(timeout=300):
+            return False
+        try:
+            seconds = 300 - int(time.monotonic() - started)
+            with self.lock:
+                if seconds <= 0 or job['id'] in self.cancelled:
+                    return False
             if core.key in self.trusted:
                 return True
             # Show what will run, including a script sent as input. Hidden parts still run: warn above them, where
@@ -2315,7 +2891,7 @@ class MacJobs:
                 note = ('It replaces a file with the same name there, and merges into a folder with the same name.' if inside else
                         'It gets this new name.')
                 text = f"A cloud agent wants to copy a file or folder to your {device_word}.\n\nCopy to: {lands}{'…' if cut else ''}\n\nOnly this one item is copied. {note}"
-                return self.ask(core, job, text)
+                return self.ask(core, job, text, seconds)
             command, hidden = visible(job['command'].rstrip(), 600, 10)
             warnings = f"Warning: {hidden:,} more characters of this command are not shown, and will also run.\n\n" if hidden else ''
             # The folder is the real path the command runs in (refusal resolves it), so `.`, `..` and links can't hide it.
@@ -2340,19 +2916,21 @@ class MacJobs:
                 except ValueError:  # Not text, such as an archive.
                     warnings += (f"Warning: the command also reads {len(job['stdin']) // 2:,} bytes of input that cannot be shown, such as an archive. "
                                  'What it changes can depend on that input.\n\n')
-            return self.ask(core, job, f"A cloud agent wants to change your {device_word}.\n\n{warnings}{text}")
+            return self.ask(core, job, f"A cloud agent wants to change your {device_word}.\n\n{warnings}{text}", seconds)
+        finally:
+            self.asking.release()
 
-    def ask(self, core, job, text):
+    def ask(self, core, job, text, seconds):
         """Shows the Ask first popup; call it holding `asking`. Allow and "Allow for this sandbox" approve."""
         if WINDOWS:
             ps = str(Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / 'WindowsPowerShell' / 'v1.0' / 'powershell.exe')
-            process = subprocess.Popen([ps, '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-STA', '-Command', WINDOWS_ASK],
+            process = subprocess.Popen([ps, '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-STA', '-Command', WINDOWS_ASK % (seconds * 1000)],
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, creationflags=NO_WINDOW)
             with self.lock:
                 self.running[job['id']] = process
             answer = process.communicate(input=text.encode('utf-8'))[0].decode('utf-8', 'replace').strip()
         else:
-            process = subprocess.Popen(['/usr/bin/osascript', '-e', ASK, text], stdout=subprocess.PIPE,
+            process = subprocess.Popen(['/usr/bin/osascript', '-e', ASK, text, str(seconds)], stdout=subprocess.PIPE,
                                        stderr=subprocess.DEVNULL, text=True, start_new_session=True)
             with self.lock:
                 self.running[job['id']] = process
@@ -2370,8 +2948,9 @@ class MacJobs:
 
     def limited(self, core):
         """Why this sandbox may not use the Mac at all, or None (sandbox_scope). The website's row decides, never the
-        sandbox, whose agent has root. Allowed and named-environment answers stay for the wake; loop denials re-check
-        if `woke` moved or after NO_MAC_CACHE s (thread-level grant). A failed check refuses and asks again next job."""
+        sandbox, whose agent has root. A yes stands SCOPE_KEEP s from when it was asked, also one that came late, so a lost
+        signal never keeps it. A loop's denial stands NO_MAC_CACHE s, and a moved `woke` asks again at once. A failed
+        check refuses and asks again next job."""
         if not core.sandbox:
             return None
         def woke_mtime():
@@ -2383,32 +2962,64 @@ class MacJobs:
             entry = self.lists.get(core.key)
             if entry is None:
                 return None
-            value, at, woke = entry
-            if value in (NO_MAC_SCOPE, LIMITED_SCOPE) and (time.monotonic() - at >= NO_MAC_CACHE or woke_mtime() != woke):
+            value, asked, woke = entry
+            if woke_mtime() != woke or not standing(asked, NO_MAC_CACHE if value in (NO_MAC_SCOPE, LIMITED_SCOPE) else SCOPE_KEEP):
                 return None
             return value
+        def sign_in():
+            with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
+                saved = private_json(core.config['connectionFile'])
+                if saved['account']['id'] == core.connection['account']['id']:
+                    return saved
+            return {}
+        refreshed = False
         for attempt in range(3):
             limited = cached()  # A known answer needs no lock, so one sandbox's check never holds up another's.
             if limited is None:
-                with self.checking:
-                    limited = cached()
+                with self.checking.setdefault(core.key, threading.Lock()):
+                    limited, began, answer = cached(), time.monotonic(), None
                     try:
                         if limited is None:
-                            woke = woke_mtime()
-                            account, token = (core.connection.get('account') or {}).get('id'), core.connection.get('sandboxToken')
+                            woke, asked = woke_mtime(), (time.monotonic(), time.time())
+                            connection = sign_in()
+                            account, token = (connection.get('account') or {}).get('id'), connection.get('sandboxToken')
+                            if not token:
+                                raise ValueError(CHECK_SIGNED_OUT)
                             uuid.UUID(account)
-                            if not token or not core.thread:
-                                raise ValueError('No thread or sign-in to check')
+                            if not core.thread:
+                                raise ValueError('No thread to check')
                             credential = base64.b64encode((account + ':' + token).encode()).decode()
-                            answer = control(website(core.config, core.connection) + '/api/desktop/sandboxes', {'action': 'secrets', 'thread': core.thread},
+                            answer = control(website(core.config, connection) + '/api/desktop/sandboxes', {'action': 'secrets', 'thread': core.thread},
                                              'POST', {'Authorization': 'Basic ' + credential})
-                            limited = sandbox_scope(answer)
-                            self.lists[core.key] = (limited, time.monotonic(), woke)
+                            value = sandbox_scope(answer)
+                            self.lists[core.key] = (value, asked, woke)
+                            # A refusal counts however late it came. A yes that came too late, or while `woke` moved, may be
+                            # older than a change.
+                            limited = value or cached()
+                            if limited is None:
+                                raise TimeoutError('Sandbox scope answer too old')
+                            self.unconfirmed.pop(core.key, None)
                     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
-                        # A network blip or website hiccup is asked again twice, without the lock (#2059). Any other answer
-                        # decides at once.
-                        if attempt == 2 or not (isinstance(error, OSError) or isinstance(error, ControlError) and (error.code in (408, 429) or error.code >= 500)):
-                            return "The Mac could not confirm this sandbox's API keys with Cloudroom, so the command did not run. Try again."
+                        # A changed proxy fails each try that gets no answer, so the next one rereads it, as Rust's gets a new
+                        # connection (#5682).
+                        if isinstance(error, OSError) and answer is None and NET['at'] < began:
+                            with contextlib.suppress(OSError, ValueError):
+                                network()
+                        code = error.code if isinstance(error, ControlError) else None
+                        # Retry a refused sign-in once if the app renewed this account's token during the check.
+                        if code in (401, 403) and not refreshed and attempt < 2:
+                            new = sign_in().get('sandboxToken')
+                            if new and new != token:
+                                refreshed = True
+                                continue
+                        why = (CHECK_SLOW if isinstance(error, OSError) or code in (408, 429) or (code or 0) >= 500 else
+                               CHECK_SIGNED_OUT if code in (401, 403) or str(error) == CHECK_SIGNED_OUT else
+                               CHECK_UNKNOWN if str(error) == CHECK_UNKNOWN else CHECK_FAILED)
+                        # A network blip or website hiccup is asked again twice, without the lock (#2059), and so is a yes
+                        # that came too late. Any other answer decides at once.
+                        if attempt == 2 or why != CHECK_SLOW:
+                            self.unconfirmed[core.key] = why
+                            return why
             if limited is not None:
                 break
             time.sleep(1)
@@ -2437,6 +3048,16 @@ class MacJobs:
         unusable = as_copy(job)
         if unusable:
             return unusable
+        # Windows: never run or ask at any level (#5435). A push runs only the helper's own command. The user-computer skill
+        # sends PowerShell as input, so a shell's input is checked too.
+        if WINDOWS and job.get('copy') is None:
+            wipe, sent = windows_wipe(job['command']), job.get('stdin') or ''
+            shell = re.search(r'\b(?:(powershell|pwsh)|bash|sh|cmd)\b', job['command'], re.I)
+            if not wipe and shell and 0 < len(sent) <= 2 * MAC_PART:
+                with contextlib.suppress(ValueError):
+                    wipe = windows_wipe(bytes.fromhex(sent).decode(errors='replace'), bool(shell[1]))
+            if wipe:
+                return wipe
         sandbox_os = sys.platform == 'darwin' or WINDOWS
         if level == 'full' or not job.get('write') and sandbox_os and level in ('read-only', 'ask'):
             return None
@@ -2474,6 +3095,10 @@ class MacJobs:
                     threading.Thread(target=sweep_windows_copies, daemon=True).start()
                 listed = {core.key: core for core in cores(config)} if config else {}
                 self.wanted = set(listed)
+                for state in (self.checking, self.unconfirmed):
+                    for key in list(state):  # A copy: checks may add to it meanwhile.
+                        if key not in self.wanted:
+                            state.pop(key, None)
                 for key, core in listed.items():
                     if key not in streams or not streams[key].is_alive():
                         streams[key] = threading.Thread(target=self.follow, args=(core, config['device'], config.get('computer')), daemon=True)
@@ -2542,9 +3167,11 @@ class MacJobs:
 
     def close(self):
         """The helper is stopping: no command starts any more, and none of its read-only commands outlives it."""
+        with self.lock:
+            self.stopping = True
+            self.lock.wait_for(lambda: not self.starting, 5)  # One that is starting ends below too.
         if WINDOWS:
             with self.lock:
-                self.stopping = True
                 active = []
                 for mark, (_, _, shell) in list(self.sandboxes.items()):
                     self.sandboxes.pop(mark, None)
@@ -2560,7 +3187,6 @@ class MacJobs:
                         shell.kill()
             return
         with self.lock:
-            self.stopping = True
             shells = [shell for _, _, shell in self.sandboxes.values() if shell]
         for shell in shells:
             shell.kill()  # As in end_unwanted.
@@ -2620,10 +3246,12 @@ class MacJobs:
         """Answers Core's liveness probe without running anything on this Mac."""
         if not job_id:
             return
-        url = core.url + '/v1/mac/results/' + urllib.parse.quote(job_id)
+        url, body = core.url + '/v1/mac/results/' + urllib.parse.quote(job_id), {'device': device, 'state': 'pong'}
+        if why := self.unconfirmed.get(core.key):  # Why this sandbox's last command failed its check, for `mac status` (#5682).
+            body['stderr'] = why.encode().hex()  # Older Cores ignore it.
         def send():
             with contextlib.suppress(OSError, ValueError):
-                core.fetch(url, {'device': device, 'state': 'pong'}, None, core.headers, 5)
+                core.fetch(url, body, None, core.headers, 5)
         threading.Thread(target=send, daemon=True).start()
 
     def take(self, core, device, job):
@@ -2772,7 +3400,7 @@ class MacJobs:
                 shell = [login, '-lc', '__cloudroom_cmd=$CLOUDROOM_COMMAND; unset CLOUDROOM_COMMAND; eval "unset __cloudroom_cmd\n$__cloudroom_cmd"']
             elif sandboxed:
                 temp, env = private_temp()
-            with self.lock:  # A stop that arrives while the command starts either skips or kills it.
+            with self.lock:
                 if job['id'] in self.cancelled:
                     self.cancelled.discard(job['id'])
                     raise PermissionError('The agent stopped this command before it started, so it did not run.')
@@ -2782,14 +3410,26 @@ class MacJobs:
                 # command too: approved after its sandbox slept, it would change the Mac with nobody to read the result.
                 if core.key not in self.wanted:
                     raise PermissionError(MAC_UNWANTED)
+                self.starting += 1
+            # Outside the lock: a command that is slow to start never holds up other threads' commands or stops (#382).
+            process, stopped = None, False
+            try:
                 if WINDOWS:
                     process, process.job = windows_start(shell, cwd=folder, env=env, sandboxed=sandboxed)
                 else:
                     process = subprocess.Popen([*read_only(data, temp, self.mark, self.boot, mark), *shell] if sandboxed else shell, cwd=folder,
                                                env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
-                self.running[job['id']] = process
-                if sandboxed:
-                    self.sandboxes[mark] = (core.key, None, process)
+            finally:
+                with self.lock:
+                    self.starting -= 1
+                    if process:
+                        self.running[job['id']] = process
+                        if sandboxed:
+                            self.sandboxes[mark] = (core.key, None, process)
+                        stopped = job['id'] in self.cancelled or sandboxed and (self.stopping or core.key not in self.wanted)
+                    self.lock.notify_all()
+            if stopped:  # A stop, or for a read-only command what end_unwanted and close end, came while it started.
+                self.cancel(job['id'])
             output = {'stdout': bytearray(), 'stderr': bytearray()}
             def read(name):
                 for chunk in iter(lambda: getattr(process, name).read1(65536), b''):
@@ -3037,12 +3677,15 @@ def run(folder):
                         ports[name] = tunnels[key].server.server_port
                         save(ports_file, ports)
                     def report(tunnel):
-                        ready = tunnel.healthy()
+                        ready, why = tunnel.healthy()
                         error = None
                         if not ready:
-                            # Nothing came back through the tunnel, so this says nothing about the app (#1798, #2016).
-                            if tunnel.process.poll() is not None or getattr(tunnel.process, 'refused', False):
+                            # Nothing came back through the probe's own tunnel, so this says nothing about the app (#1798, #2016).
+                            if tunnel.process.poll() is not None or tunnel.relay and why is not None:
                                 error = 'Tunnel unavailable' if tunnel.relay else 'SSH connection unavailable'
+                                # Cores that say `reasons` take where the tunnel stopped, such as the HTTP status it got (#3896).
+                                if tunnel.relay and tunnel.endpoint.get('reasons') is True and why:
+                                    error += ': ' + why
                             elif reachable(tunnel.socket_path):
                                 error = 'Cloud HTTP server unavailable'
                         try:
@@ -3091,14 +3734,41 @@ def run(folder):
                 tunnel.close()
 
 
+def saved_path(value):
+    """A PATH saved for later (the service's, config.json's shellPath) without the app's own $APPDIR or any AppImage
+    folder: each is gone once its app exits, and anyone can then make it again in /tmp with a `git` in it (#5638).
+    Each entry once, in its first place."""
+    own = os.environ.get('APPDIR', '').rstrip('/')
+    return ':'.join(dict.fromkeys(entry for entry in (value or '').split(':')
+                                  if not (own and (entry == own or entry.startswith(own + '/')))
+                                  and not any(part.startswith(('.mount_', 'appimage_extracted_')) for part in entry.split('/'))))
+
+
 def label(folder):
     import hashlib
     return 'dev.cloudroom.preview.' + hashlib.sha256(str(folder).encode()).hexdigest()[:16]
 
 
+def unit_file(name):
+    return Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'systemd/user' / (name + '.service')
+
+
+def polluted_unit(folder):
+    """Linux: whether the installed service's own PATH has entries saved_path() drops, so a clean config.json can't keep it
+    (#5638). Judged on its own, never against this process's PATH, which can change while the service is safe. A missing or
+    unreadable one has none."""
+    if sys.platform.startswith('linux'):
+        with contextlib.suppress(OSError, ValueError):
+            for line in unit_file(label(folder)).read_text().splitlines():
+                if line.startswith('Environment="PATH=') and line.endswith('"'):  # As systemd() quotes it.
+                    value = re.sub(r'\\(.)', r'\1', line[len('Environment="PATH='):-1].replace('%%', '%'))
+                    return saved_path(value) != value
+    return False
+
+
 def systemd(folder, label, stop):
     unit = label + '.service'
-    path = Path(os.environ.get('XDG_CONFIG_HOME') or Path.home() / '.config') / 'systemd/user' / unit
+    path = unit_file(label)
     def systemctl(*args):
         subprocess.run(['systemctl', '--user', *args], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     if stop:
@@ -3110,7 +3780,7 @@ def systemd(folder, label, stop):
     quote = lambda value: '"' + str(value).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%') + '"'
     command = ' '.join(quote(part) for part in [sys.executable, '-B', '-E', '-s', folder / 'client.py', 'run', folder])
     path.parent.mkdir(parents=True, exist_ok=True)
-    env = ''.join(f'Environment={quote(name + "=" + value)}\n' for name, value in {'PATH': os.environ.get('PATH', os.defpath), **extra_ca()}.items())
+    env = ''.join(f'Environment={quote(name + "=" + value)}\n' for name, value in {'PATH': saved_path(os.environ.get('PATH', os.defpath)) or os.defpath, **extra_ca()}.items())
     path.write_text(f'[Service]\nExecStart={command}\n{env}Restart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n')
     systemctl('daemon-reload')
     systemctl('enable', '--now', unit)
@@ -3204,6 +3874,7 @@ def windows_task_xml(folder):
         '<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>'
         '<AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>true</StartWhenAvailable>'
         '<ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Hidden>true</Hidden>'
+        '<Priority>5</Priority>'
         '<RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure></Settings>'
         f'<Actions Context="Author"><Exec><Command>{xml_escape(cmd)}</Command><Arguments>{xml_escape(args)}</Arguments></Exec></Actions>'
         '</Task>'
@@ -3262,7 +3933,7 @@ def windows(folder, stop):
             (folder / 'ports.json').open('rb').close()
         (folder / 'start.token').write_text(start)
         if windows_task(folder, False):
-            deadline = time.monotonic() + 8
+            deadline = time.monotonic() + 25  # A busy PC needs over 8 s to start Python.
             while time.monotonic() < deadline:
                 with contextlib.suppress(OSError):
                     if (folder / 'started').read_text() == start:
@@ -3284,7 +3955,7 @@ def windows(folder, stop):
             except OSError:
                 if not extra:
                     raise
-        deadline = time.monotonic() + 15
+        deadline = time.monotonic() + 25
         while True:
             with contextlib.suppress(OSError):
                 if (folder / 'started').read_text() == start:
@@ -3338,6 +4009,9 @@ def launch(folder, stop=False):
     if started.returncode:
         reason = ' '.join(started.stderr.decode(errors='replace').split())[:150]
         raise OSError(f'launchctl failed (exit code {started.returncode})' + (': ' + reason if reason else '') + '. ' + LOGIN_ITEMS)
+    # launchd can register the job without starting it (#5562). Without -k, a concurrent start is left alone.
+    if not running(folder):
+        subprocess.run(['launchctl', 'kickstart', domain + '/' + name], capture_output=True)
 
 
 def grant_user(folder):
@@ -3398,9 +4072,10 @@ def configure(folder, connection_file, activate, allow_private, mac_access=None,
     trusted = os.environ.get('CLOUDROOM_WEBSITE_URL', '').strip().rstrip('/')
     trusted = trusted if trusted.startswith('https://') else None
     # The PATH the app read from an interactive login shell (/bin/zsh on macOS), without the app's own entries such as its
-    # bundled git. launchd starts the helper with a bare PATH, so Mac jobs add this one. A failed lookup (unset) keeps the
-    # last good one, so a slow launch neither loses it nor restarts the helper (#338).
-    shell_path = os.environ.get('CLOUDROOM_SHELL_PATH') or (old or {}).get('shellPath')
+    # bundled git or AppImage folder. launchd starts the helper with a bare PATH, so Mac jobs add this one. A failed lookup
+    # (unset) keeps the last good one, so a slow launch neither loses it nor restarts the helper (#338), cleaned too, so an
+    # install that saved AppImage folders heals (#5638).
+    shell_path = saved_path(os.environ.get('CLOUDROOM_SHELL_PATH')) or saved_path((old or {}).get('shellPath')) or None
     # The app's own loopback server, so a nested room-cli in a Mac job reaches this app (#1243, #1290).
     server_url = os.environ.get('CLOUDROOM_SERVER_URL') or None
     # Windows: the folder of the app's bundled room-cli, for Mac jobs' PATH (#958). Each launch reconfigures, so updates follow.
@@ -3411,7 +4086,8 @@ def configure(folder, connection_file, activate, allow_private, mac_access=None,
             and old.get('allowPrivateSsh', False) == allow_private and old.get('macAccess') == mac_access
             and old.get('launcher') == launcher and old.get('binary') == binary and old.get('ownThreads', False) == own
             and old.get('website') == trusted and old.get('shellPath') == shell_path and old.get('serverUrl') == server_url and old.get('roomCli') == room_cli
-            and old.get('computer') == computer and old.get('extraCaCerts') == extra and target.is_file() and target.read_bytes() == source.read_bytes()):
+            and old.get('computer') == computer and old.get('extraCaCerts') == extra and target.is_file() and target.read_bytes() == source.read_bytes()
+            and not polluted_unit(folder)):
         if WINDOWS:
             if running(folder):
                 return {'enabled': True}

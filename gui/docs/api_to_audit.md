@@ -16,6 +16,10 @@ From SDK 0.6.60, `room.ui.registerMentionProvider({ triggers: [] })` registers a
 
 `experimental_detectLocalInference`, `experimental_isLocalProviderId`, and `experimental_syncHermesLocalProvidersConfig` let provider bridges (such as Pi and ACP/Hermes) probe localhost inference servers (Ollama, LM Studio, llama.cpp, vLLM, MLX) and expose local models without mutating user cloud configs. `experimental_managedLlamaWindowCap` reads, without probing, the smaller window Cloudroom's llama.cpp server restarted with after a failed load, so Pi can shrink an open session (#4372). Audit engine timeouts, custom base URL configuration, and cross-plugin contract before stabilizing.
 
+## Host worker private temp folder (`experimental_paths.privateTempDir`)
+
+Each host worker also gets a temp folder in the daemon's own `.cloudroom-tmp`, removed with the worker. Agent sandboxes can't see it. Computer Use binds its driver socket there on Linux, reached through `/proc/<pid>/fd/<n>` because the folder's path can be too long for a socket (#6145). Optional, because older daemons don't set it. Before stabilizing, decide whether every plugin needs one.
+
 ## Target for custom instructions
 
 `bb.agents.contributeInstructions` can receive `ctx.experimental_execution` with the resolved `providerId` and `model` for a user message. It is absent for callers without a resolved target.
@@ -907,6 +911,17 @@ plugin with host-only roots now resolves them this way.
 whether the server should detect the method on the host entry; and settle
 the cache TTL and the invalidation set against a real multi-host setup.
 
+## `PluginProviderDeclaration.models.experimental_asksFolderTrust`
+
+**What it does.** For a `"workspace"` model list, says the agent asks the user
+before it loads a folder's own code (Pi's project trust), so bb may list any
+folder. Unset, bb lists a folder only for a thread of the provider there, and a
+create and the picker use that folder's last list, else the machine-wide one.
+Pi sets it.
+
+**Audit before stabilizing.** Decide whether it belongs on `models` or on the
+provider, and whether bb should instead ask the user to trust a folder once.
+
 ## `experimental_nativeRootsHostContract` (`@get-bb/plugin-sdk/host`)
 
 **What it does.** The one-method RPC contract (`resolveNativeRoots`) a
@@ -1123,7 +1138,7 @@ whether `retryable` should be per kind (only `sessionArchived` and
 `rateLimited` read it today) and whether the runtime should bound the
 `rateLimited` ladder from the hint rather than from a constant.
 
-## Provider maintenance toolkit (`experimental_findCliExecutable`, `experimental_findBrokenCliLink`, `experimental_isClaudeNpmPlaceholder`, `experimental_resolveExecutablePath`, `experimental_readCliVersion`, `experimental_probeCliVersion`, `experimental_commandOutput`, `experimental_versionFrom`, `experimental_compareVersions`, `experimental_formatCommand`, `experimental_npmCommand`, `experimental_npmGlobalInstallCommand`, `experimental_npmLatestVersion`, `experimental_probeNpmGlobalPackage`, `experimental_npmGlobalInstallSource`, `experimental_installationVerification`, `experimental_installationRunUnavailable`, `experimental_downloadedInstallerCommand`, `experimental_clampPercent`) (`@get-bb/plugin-sdk/provider-bridge`)
+## Provider maintenance toolkit (`experimental_findCliExecutable`, `experimental_findBrokenCliLink`, `experimental_isClaudeNpmPlaceholder`, `experimental_resolveExecutablePath`, `experimental_readCliVersion`, `experimental_probeCliVersion`, `experimental_commandOutput`, `experimental_versionFrom`, `experimental_compareVersions`, `experimental_formatCommand`, `experimental_npmCommand`, `experimental_npmGlobalInstallCommand`, `experimental_npmLatestVersion`, `experimental_probeNpmGlobalPackage`, `experimental_npmGlobalInstallSource`, `experimental_installationVerification`, `experimental_installationRunUnavailable`, `experimental_downloadedInstallerCommand`, `experimental_CURL_HTTPS_ONLY`, `experimental_POWERSHELL_TLS12`, `experimental_clampPercent`) (`@get-bb/plugin-sdk/provider-bridge`)
 
 **What it does.** The host-local probes and install-action plumbing behind a
 bridge's `provider/health`, `provider/usage` and `provider/installation/*`
@@ -1161,7 +1176,9 @@ fresh status no longer offers, naming the installed version and the action
 it does offer). The
 actions: `experimental_npmGlobalInstallCommand` (`npm install -g
 <package>@latest` with its display string), `experimental_downloadedInstallerCommand`
-(a vendor's `curl | bash` script run from a temp file),
+(a vendor's `curl | bash` script run from a temp file, https only, or its
+`irm | iex` with TLS 1.2 on Windows), `experimental_CURL_HTTPS_ONLY` and
+`experimental_POWERSHELL_TLS12` (those two guards, for a bridge's own installer text, #6175),
 `experimental_npmCommand` (`npm` / `npm.cmd`) and
 `experimental_formatCommand` (a display command line with shell-unsafe
 arguments single-quoted). `experimental_clampPercent` rounds a usage
@@ -1204,6 +1221,24 @@ fixed names plus a scan of each plugin's `secrets/`, account profiles, and
 preview folders when it is called. A new kind of credential file must be added
 there. It names files, not the whole folder, because worktrees and attachments
 live in it too.
+
+## Newest model versions (`experimental_hasMillionContext`, `experimental_withVersions`) (`@get-bb/plugin-sdk/provider-bridge`)
+
+**What it does.** The shared rules in `@cloudroom/domain`'s `latest-models.ts`:
+whether a Claude model has 1M context, and a model list plus the newer versions
+it lacks. The Claude Code plugin uses both.
+
+**Audit before stabilizing.** The rules read model IDs, so a vendor's new naming
+can break them.
+
+## Local MCP servers (`experimental_listLocalMcpServers`) (`@get-bb/plugin-sdk/provider-bridge`)
+
+Lists the MCP servers Claude Code and Codex would start in some folders, with
+where each comes from. The Claude Code plugin blocks those a project or thread
+leaves out.
+
+**Audit before stabilizing.** It reads both CLIs' private config files. Decide
+whether each provider plugin should list its own servers instead.
 
 ## Process limit counters (`experimental_readProcessLimitCounters`, `experimental_describeProcessLimitHits`) (`@get-bb/plugin-sdk/provider-bridge`)
 
@@ -2398,7 +2433,8 @@ one toast.
 2. **Fallback discoverability.** Confirm one toast is the right signal when a
    crash silently swaps the user's sidebar back.
 3. **Region boundary.** The plugin gets the scrolling list and nothing else:
-   the New-thread button, search action, plugin nav rows, and footer stay
+   the New-thread button, search action, plugin nav rows, the plugin row slot
+   above the list (`data-sidebar-top-slot`, #4955), and footer stay
    host-rendered, because they are shared surfaces (other plugins live in two
    of them) and a replaced list must not remove them. Confirm no real sidebar
    needs to claim more, and that passing those regions down as props — letting
@@ -2682,6 +2718,10 @@ actions, the panel toggle, maximize, and close — the same slot the backend
 actions already use. It mounts once per pane, each with that pane's `threadId`.
 A crash removes just that control and leaves the rest of the header working.
 
+`placement: "share"` (added 2026-12-27) mounts it in the header's Share menu instead, as a
+row under "This chat", only while the menu is open. The built-in Organization and
+Shared projects plugins use it to say who sees the thread.
+
 **Audit before stabilizing.**
 
 1. **Two APIs, one region.** `bb.ui.registerThreadAction` and this slot now
@@ -2834,7 +2874,7 @@ the draft after request failure. Consumers: `plugins/scheduled-send` and
 
 ## Desktop browser control
 
-`bb.sdk.experimental_desktopBrowsers` and the exported `ExperimentalDesktopBrowsersArea`, `ExperimentalDesktopBrowserScope`, `ExperimentalDesktopBrowserLease`, `ExperimentalDesktopBrowserCreateInput`, and `ExperimentalDesktopBrowserAcquireInput` expose explicit host/window/thread discovery, isolated tab creation, expiring control leases, scoped CDP connections, capture, reveal, close, release, disposable tab-state subscriptions, and cookie import from an installed browser through `listImportSources` and `importCookies` (`ExperimentalDesktopBrowserInstanceRequest`, `ExperimentalDesktopBrowserImportCookiesInput`, `ExperimentalDesktopBrowserImportSources`, `ExperimentalDesktopBrowserImportOutcome`). The matching core CLI is `bb browser`.
+`bb.sdk.experimental_desktopBrowsers` and the exported `ExperimentalDesktopBrowsersArea`, `ExperimentalDesktopBrowserScope`, `ExperimentalDesktopBrowserLease`, `ExperimentalDesktopBrowserCreateInput`, and `ExperimentalDesktopBrowserAcquireInput` expose explicit host/window/thread discovery, tab creation on the project's saved profile (or a temporary one with `fresh`), expiring control leases, scoped CDP connections, capture, reveal, close, release, disposable tab-state subscriptions, and cookie import from an installed browser through `listImportSources` and `importCookies` (`ExperimentalDesktopBrowserInstanceRequest`, `ExperimentalDesktopBrowserImportCookiesInput`, `ExperimentalDesktopBrowserImportSources`, `ExperimentalDesktopBrowserImportOutcome`). The matching core CLI is `bb browser`.
 
 The desktop broker enforces two rules (security sweep 8): cookie import writes only into the personal profile, never an automation profile, and personal tabs can never be captured, leased, or reached over CDP. Before stabilization, decide whether agent-triggered imports into the personal profile need a desktop-side confirmation (OS consent applies only where the platform demands it: macOS Keychain for Chromium, Full Disk Access for Safari; none for Firefox or keyring-free Linux Chromium). Also audit per-tab mutual exclusion and child-target scope, native popup handling, debugger detachment, daemon/desktop disconnect and reconnect generations, expiry and cancellation races, bounded screenshot bytes, and cross-platform desktop startup. Connection credentials must remain private to workers on the browser host. `subscribe` polls every two seconds with one outstanding request; it is state observation, not a lossless event log. Cloud browsers and external provider registration are outside this surface.
 
@@ -2928,6 +2968,17 @@ routing; malformed context does not fall back to the ambient workspace.
 Explicit absolute paths retain existing host-file behavior. HTML is unaffected.
 Stabilize after plugin consumers verify nested paths, source identity, missing
 files, containment and line locations, then rename and remove this audit entry.
+
+## `PluginFileOpenerProps.experimental_FileMenu` (`@cloudroom/plugin-sdk/app`)
+
+From SDK 0.6.71, a file opener renders `experimental_FileMenu` instead of a bar of its own. It puts the file's buttons in the
+panel's top bar: download, and a "⋯" menu with Cloudroom's actions for that file ("Open in editor", "Copy path", Full
+Screen). Props: `items` (the viewer's own, on top; `checked` makes one a setting), `status` (a dot in the tab, like
+"Unsaved changes"), and `onDownload` (replaces Cloudroom's download). The File Editor and the PDF viewer use it. `Original`
+brings its own buttons, so never render both.
+
+Before stabilizing, decide whether a viewer needs buttons outside the menu, and whether third-party viewers that don't
+render it should get Cloudroom's buttons anyway.
 
 ## `PluginFileOpenerProps.experimental_lineRange` (`@get-bb/plugin-sdk/app`)
 

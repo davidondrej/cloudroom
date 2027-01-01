@@ -12,6 +12,7 @@ import {
   inactiveHostUnavailableDetails,
   isSuspendedHostUnavailableError,
 } from "../lib/lifecycle-api-errors.js";
+import { perDbRegistry } from "../lib/per-db-registry.js";
 import { assertMachineLifecycleAdmission } from "../machines/lifecycle.js";
 import { isHostCleanupAllowed } from "./cleanup-context.js";
 import {
@@ -33,6 +34,8 @@ const PASSIVE_BYPASS_TYPES: ReadonlySet<HostDaemonRpcCommand["type"]> = new Set(
     "environment.hook.cancel",
     "plugin.host.cancel",
     "plugin.host.dispose",
+    "terminal.list",
+    "terminal.read",
     "thread.stop",
     "thread.storage.delete",
   ],
@@ -292,11 +295,7 @@ export function beginEnvironmentAttachPreparation(
   db: object,
   environmentId: string,
 ): () => void {
-  let perEnv = pendingAttachPrepByDb.get(db);
-  if (!perEnv) {
-    perEnv = new Map();
-    pendingAttachPrepByDb.set(db, perEnv);
-  }
+  const perEnv = perDbRegistry(pendingAttachPrepByDb, db);
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {
     release = resolve;

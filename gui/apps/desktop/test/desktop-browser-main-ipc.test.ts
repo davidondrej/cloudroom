@@ -109,6 +109,10 @@ class RecordingDesktopBrowserViewManager implements DesktopBrowserViewManager {
 
   closeTab(): void {}
 
+  setPageTools(): void {}
+
+  refreshIfChanged(): void {}
+
   async captureTab(): Promise<never> {
     throw new Error("Not used by renderer IPC");
   }
@@ -159,7 +163,7 @@ class RecordingDesktopBrowserViewManager implements DesktopBrowserViewManager {
 
   prepareWindowReload(): void {}
 
-  destroyAll(): void {
+  async destroyAll(): Promise<void> {
     this.destroyAllCalls.push("destroyAll");
   }
 

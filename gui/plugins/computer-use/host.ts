@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { createWriteStream } from "node:fs";
+import { createWriteStream, openSync } from "node:fs";
 import {
   access,
   constants,
@@ -32,7 +32,7 @@ import { inspectBrowserControl, openBrowserInspectPage } from "./browser-control
 import { DRIVER, SESSION_TOOLS, assetFor, parseDriverJson, withoutFilteredSince } from "./driver.js";
 import { createWindowsHostEntry } from "./host-windows.js";
 import { notePixelClicks, pixelApps, withScreenText } from "./screen-text.js";
-import { endRead } from "./steps.js";
+import { endRead, refusalSchema } from "./steps.js";
 
 const run = promisify(execFile);
 const IDLE_STOP_MS = 2 * 60_000;
@@ -64,6 +64,8 @@ export function unsupportedGnomeHint(shellVersion: string, metadata: string | nu
   return `Cua's "cua WinRects" helper supports only GNOME Shell ${supported.join(", ")}, and this is GNOME Shell ${major ?? "of unknown version"}, so app windows may be hidden and window capture limited. Don't install or enable it: Cua blocks it on newer GNOME after it crashed desktop sessions.`;
 }
 
+// Since Cua 0.87 the Mac download has no cua-launch-helper, so apps the driver launches inherit this env too (Cua
+// still sets their HOME, PATH and TMPDIR). Never put a secret in it.
 export function driverEnv(home: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH ?? "/usr/bin:/bin",
@@ -76,6 +78,21 @@ export function driverEnv(home: string): NodeJS.ProcessEnv {
   for (const key of [...keys, "XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION"])
     if (process.env[key]) env[key] = process.env[key];
   return env;
+}
+
+// The driver's socket has no login: any process that can see it can connect, even from a folder it can't write. So on
+// Linux it goes in the daemon's private folder, which agent sandboxes can't see. macOS keeps the OS temp folder until
+// the move is checked on a real Mac (#6145).
+export function driverSocketRoot(
+  paths: Paths,
+  platform = process.platform,
+): string {
+  if (platform === "darwin") return tmpdir();
+  if (!paths.privateTempDir)
+    throw new Error(
+      "Cua Driver did not start: this Cloudroom is too old to give it a private folder. Update Cloudroom on this computer.",
+    );
+  return paths.privateTempDir;
 }
 
 // HOME is private, so X11 needs XAUTHORITY for its cookie (#2450). But a set XAUTHORITY stops
@@ -482,26 +499,24 @@ export async function shotToFile(tool: string, args: Record<string, unknown>, sh
       : steps && args.observe && typeof args.observe === "object"
         ? (args.observe as Record<string, unknown>)
         : null;
-  if (!target) return;
-  // run_steps reads its end read from a final get_window_state, screenshot or zoom step too. Ours wins over it.
-  const read = steps ? endRead(args) : target;
-  // The agent's own file gets every screenshot of this read, run_steps' recovery one too, so none comes inline.
-  if (read.screenshot_out_file) return;
-  if ((scalar(read.include_screenshot) ?? !steps) !== true) {
-    // A file forces a capture, so a read without one stays without one. But after a failed pixel step, run_steps' end
-    // read takes one anyway, inline, at the size given or the platform's default (1568 px with no pixel cap on
-    // Windows): keep its long edge where any image fits in 8 MiB (1366² pixels at 4 bytes).
-    // Cua takes a u32. Rewriting an overflowing string can turn a rejected batch into one that runs.
-    const edge = scalar(read.max_image_dimension);
-    const big = edge === undefined || edge === 0 ||
-      (typeof edge === "number" && Number.isInteger(edge) && edge > 1366 && edge <= 0xffff_ffff);
-    if (steps && big) target.max_image_dimension = 1366;
+  // metadata_only takes no screenshot, and Cua refuses it with screenshot_out_file. A null one still captures.
+  if (!target || (tool === "get_desktop_state" && (args.metadata_only === "display" || args.metadata_only === "pointer")))
     return;
-  }
+  // run_steps reads its end read from a final get_window_state step too. Ours wins over it.
+  const read = steps ? endRead(args) : target;
+  // The agent's own file gets every screenshot of this read, so none comes inline.
+  if (read.screenshot_out_file) return;
+  // A file forces a capture, so a read without one stays without one. Since Cua 0.87 a failed step takes none either.
+  if ((scalar(read.include_screenshot) ?? !steps) !== true) return;
   await mkdir(shotsDir, { recursive: true, mode: 0o700 });
   const ext = read.screenshot_format === "jpeg" ? "jpg" : "png";
   target.screenshot_out_file = join(shotsDir, `screenshot-${randomUUID().slice(0, 8)}.${ext}`);
 }
+
+const INLINE_SHOT_KEYS = ["screenshot_png_b64", "screenshot_jpeg_b64", "screenshot_jpg_b64"] as const;
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+  Boolean(value) && typeof value === "object" && !Array.isArray(value);
 
 export async function saveImages(stdout: string, shotsDir: string) {
   if (!stdout.includes("_b64") && !stdout.includes("screenshot_file_path")) return stdout;
@@ -511,31 +526,43 @@ export async function saveImages(stdout: string, shotsDir: string) {
   } catch {
     return stdout;
   }
+  if (!isPlainObject(parsed)) return stdout;
   const writes: { file: string; data: Buffer }[] = [];
   let renamed = false;
-  const visit = (value: unknown): unknown => {
-    if (Array.isArray(value)) return value.map(visit);
-    if (!value || typeof value !== "object") return value;
-    const out: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(value)) {
-      const match = /^(.*)_(png|jpeg|jpg)_b64$/.exec(key);
-      if (match && typeof entry === "string") {
-        const data = Buffer.from(entry, "base64");
-        // The bytes decide the extension: Cua 0.73 sends JPEG browser screenshots under `screenshot_png_b64`.
-        const jpeg = data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
-        const ext = jpeg ? "jpg" : match[2] === "png" ? "png" : "jpg";
-        const file = join(shotsDir, `${match[1]}-${randomUUID().slice(0, 8)}.${ext}`);
-        writes.push({ file, data });
-        out[`${match[1]}_file`] = file;
-      } else if (key === "screenshot_file_path" && typeof entry === "string") {
-        // Rust canonicalizes Windows paths with a verbatim prefix that file links reject. Strip it only for drives.
-        out.screenshot_file = entry.replace(/^\\\\\?\\(?=[A-Za-z]:\\)/, "");
-        renamed = true;
-      } else out[key] = visit(entry);
+  // Only convert Cua's own screenshot fields at known locations (top-level and run_steps' observation.state).
+  // Tools like browser_cdp return raw untrusted browser JSON under `result`, which must never control paths or files.
+  const convert = (obj: Record<string, unknown>): Record<string, unknown> => {
+    let changed = false;
+    const out: Record<string, unknown> = { ...obj };
+    for (const key of INLINE_SHOT_KEYS) {
+      const entry = out[key];
+      if (typeof entry !== "string") continue;
+      const data = Buffer.from(entry, "base64");
+      // The bytes decide the extension: Cua 0.73 sends JPEG browser screenshots under `screenshot_png_b64`.
+      const jpeg = data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
+      const ext = !jpeg && key === "screenshot_png_b64" ? "png" : "jpg";
+      const file = join(shotsDir, `screenshot-${randomUUID().slice(0, 8)}.${ext}`);
+      writes.push({ file, data });
+      delete out[key];
+      out.screenshot_file = file;
+      changed = true;
     }
-    return out;
+    if (typeof out.screenshot_file_path === "string") {
+      // Rust canonicalizes Windows paths with a verbatim prefix that file links reject. Strip it only for drives.
+      out.screenshot_file = out.screenshot_file_path.replace(/^\\\\\?\\(?=[A-Za-z]:\\)/, "");
+      delete out.screenshot_file_path;
+      renamed = true;
+      changed = true;
+    }
+    return changed ? out : obj;
   };
-  const result = visit(parsed);
+  const result = convert(parsed);
+  if (isPlainObject(result.observation) && isPlainObject(result.observation.state)) {
+    const state = convert(result.observation.state);
+    if (state !== result.observation.state) {
+      result.observation = { ...result.observation, state };
+    }
+  }
   if (writes.length === 0) return renamed ? JSON.stringify(result, null, 2) : stdout;
   await mkdir(shotsDir, { recursive: true, mode: 0o700 });
   await Promise.all(writes.map(({ file, data }) => writeFile(file, data, { mode: 0o600 })));
@@ -560,49 +587,26 @@ type DriverCallResult = {
 };
 
 // Cua Driver's exact bring_to_front checks WindowServer visibility and AX focus, not macOS Space
-// membership (#1625), and marks a call unverified whenever any same-app layer-0 window sits above
-// the target, even an untitled 41 px Chrome helper (#1506). Reconcile exact bring_to_front results
-// with an immediate list_windows read inside the same host call:
+// membership (#1625), and fails a call whenever any same-app window sits above the target, even an
+// untitled 41 px Chrome helper (#1506). Reconcile exact bring_to_front results with an immediate
+// list_windows read inside the same host call:
 // - Never report activation when list_windows shows the target on another Space (on_current_space:
 //   false) or off screen; return a recoverable off-Space or unverified failure instead.
-// - When unverified only because untitled <100 px layer-0 helpers of the same app sit above a
+// - When it failed only because untitled <100 px layer-0 helpers of the same app sit above a
 //   focused, on-screen target on the current Space, report it as activated.
 // Like the driver's own verified result, this is a snapshot: another app's window may sit above
 // the target, and focus or the active Space can change after the check.
-const exactBringToFrontSchema = z
-  .object({
-    status: z.string().optional(),
-    code: z.enum([
-      "bring_to_front_exact_window_verified",
-      "bring_to_front_exact_window_unverified",
-    ]),
-    pid: z.number(),
-    window_id: z.number(),
-    exact_window_effect: z.record(z.string(), z.unknown()).optional(),
-    observed: z.record(z.string(), z.unknown()).optional(),
-  })
-  .passthrough();
-const focusedWindowSchema = z
-  .object({
-    code: z.literal("bring_to_front_exact_window_unverified"),
-    pid: z.number(),
-    window_id: z.number(),
-    process_activated: z.literal(true),
-    exact_window_effect: z
-      .object({
-        focused: z.literal(true),
-        target_visible_ordinary: z.literal(true),
-      })
-      .passthrough(),
-    observed: z
-      .object({
-        front_process_matches_target: z.literal(true),
-        focused_window_id: z.number(),
-        process_front_window_on_display: z.number(),
-      })
-      .passthrough(),
-  })
-  .passthrough();
+// Read against wire/activate.rs in Cua 0.88.0. Its refusal fields (code, effect, refusal, hint) stay out of ours.
+const exactBringToFrontSchema = z.object({
+  path: z.string().nullish(),
+  pid: z.number(),
+  window_id: z.number(),
+  previous_window_id: z.number().nullish(),
+  front_window_id: z.number().nullish(),
+  unminimized: z.boolean().optional(),
+  exact_window_effect: z.object({ verified: z.boolean() }),
+  failing_predicates: z.array(z.string()).optional(),
+});
 const listedWindowsSchema = z.object({
   current_space_id: z.number().nullable().optional(),
   windows: z.array(
@@ -610,6 +614,7 @@ const listedWindowsSchema = z.object({
       window_id: z.number(),
       pid: z.number(),
       title: z.string(),
+      kind: z.string().optional(),
       layer: z.number().optional(),
       z_index: z.number().nullable().optional(),
       is_on_screen: z.boolean().optional(),
@@ -620,19 +625,6 @@ const listedWindowsSchema = z.object({
     }),
   ),
 });
-
-function clearOnScreenEffects(effect: Record<string, unknown> | undefined) {
-  return {
-    target_visible_ordinary: false,
-    ...(effect && "front_in_process_on_display" in effect
-      ? { front_in_process_on_display: false }
-      : {}),
-    ...(effect && "frontmost_ordinary" in effect
-      ? { frontmost_ordinary: false }
-      : {}),
-    ...(effect && "unobstructed" in effect ? { unobstructed: false } : {}),
-  };
-}
 
 export async function reconcileBringToFront(
   tool: string,
@@ -648,7 +640,7 @@ export async function reconcileBringToFront(
     if (parsed.pid !== input.pid || parsed.window_id !== input.window_id) {
       return result;
     }
-    const verified = parsed.code === "bring_to_front_exact_window_verified";
+    const { verified } = parsed.exact_window_effect;
     if (verified !== (result.exitCode === 0)) return result;
     const listed = await listWindows(parsed.pid);
     if (listed.exitCode !== 0) return result;
@@ -658,62 +650,41 @@ export async function reconcileBringToFront(
     const target = windows.find(
       (w) => w.window_id === parsed.window_id && w.pid === parsed.pid,
     );
+    const reply = (exitCode: number, facts: Record<string, unknown>) => ({
+      ...result,
+      exitCode,
+      stdout: `${JSON.stringify({ ...parsed, ...facts }, null, 2)}\n`,
+    });
     if (target?.on_current_space === false) {
-      const offSpace = {
-        ...parsed,
-        status: parsed.status === "failed" ? "failed" : "partial",
+      return reply(1, {
+        status: "failed",
         activated: false,
         code: "bring_to_front_window_off_space",
-        exact_window_effect: {
-          ...parsed.exact_window_effect,
-          ...(target.is_on_screen === false
-            ? clearOnScreenEffects(parsed.exact_window_effect)
-            : {}),
-          verified: false,
-          on_current_space: false,
-        },
+        exact_window_effect: { verified: false, on_current_space: false },
         observed: {
-          ...parsed.observed,
           on_current_space: false,
-          ...(target.is_on_screen !== undefined
-            ? { is_on_screen: target.is_on_screen }
-            : {}),
+          is_on_screen: target.is_on_screen,
           current_space_id: target.current_space_id ?? current_space_id ?? null,
           space_ids: target.space_ids ?? null,
         },
         message:
           "bring_to_front: target window is still on another macOS Space (on_current_space=false), so foreground activation is not verified and foreground input may fail or end incomplete. Stay in the background, use browser-harness for Chromium browsers, or ask the user to move the window to the current Space.",
-      };
-      return {
-        ...result,
-        exitCode: 1,
-        stdout: `${JSON.stringify(offSpace, null, 2)}\n`,
-      };
+      });
     }
     if (verified) {
       if (target?.is_on_screen !== false) return result;
-      const offScreen = {
-        ...parsed,
-        status: "partial",
+      return reply(1, {
+        status: "failed",
         activated: false,
         code: "bring_to_front_exact_window_unverified",
-        exact_window_effect: {
-          ...parsed.exact_window_effect,
-          ...clearOnScreenEffects(parsed.exact_window_effect),
-          verified: false,
-        },
-        observed: { ...parsed.observed, is_on_screen: false },
+        exact_window_effect: { verified: false },
+        observed: { is_on_screen: false },
         message:
           "bring_to_front: target window is not on screen immediately after activation, so foreground activation is not verified.",
-      };
-      return {
-        ...result,
-        exitCode: 1,
-        stdout: `${JSON.stringify(offScreen, null, 2)}\n`,
-      };
+      });
     }
-    const focused = focusedWindowSchema.parse(parsed);
-    if (focused.observed.focused_window_id !== input.window_id) return result;
+    // Any other failing predicate means its app isn't active, or the window has no focus or didn't keep it.
+    if (parsed.failing_predicates?.join() !== "front_in_process_on_display") return result;
     if (
       target?.is_on_screen !== true ||
       (target.layer ?? 0) !== 0 ||
@@ -722,9 +693,11 @@ export async function reconcileBringToFront(
       return result;
     }
     const targetZ = target.z_index;
+    // Cua skips screen-sharing indicators in this check, so one above the target didn't fail it.
     const above = windows.filter(
       (w) =>
-        w.pid === focused.pid &&
+        w.pid === parsed.pid &&
+        w.kind !== "window_sharing_indicator" &&
         w.is_on_screen !== false &&
         (w.layer ?? 0) === 0 &&
         typeof w.z_index === "number" &&
@@ -734,33 +707,21 @@ export async function reconcileBringToFront(
       !w.title &&
       Math.min(w.bounds.width, w.bounds.height) < 100 &&
       w.on_current_space !== false;
-    if (
-      !above.some(
-        (w) => w.window_id === focused.observed.process_front_window_on_display,
-      ) ||
-      !above.every(helper)
-    ) {
-      return result;
-    }
-    const accepted = {
-      ...focused,
+    if (!above.length || !above.every(helper)) return result;
+    return reply(0, {
       status: "activated",
       activated: true,
       code: "bring_to_front_exact_window_focused",
-    };
-    return {
-      ...result,
-      exitCode: 0,
-      stdout: `${JSON.stringify(accepted, null, 2)}\n`,
-    };
+    });
   } catch {
     return result;
   }
 }
 
 // AppKit and SwiftUI sheet buttons can return an AX error from a press that already closed the
-// sheet. Cua Driver 0.59.5 reads back only toggles and Finder's AXOpen, so it reports a plain
-// failure that invites a second Remove (#1633). The host remembers, per window, the last snapshot
+// sheet. Cua Driver notices that itself only when the sheet is a window of its own or its window closed
+// too (landed_despite_error, read in 0.88.0). Otherwise it reports a plain failure that invites a second
+// Remove (#1633). The host remembers, per window, the last snapshot
 // that showed an AXSheet and which of its rows sat under the sheet: from a full tree or an
 // elements read with an indexed sheet, kept through later `since` diffs. Only a press on one of
 // those rows gets the check; a main-window row of that snapshot can be pressed once the sheet
@@ -770,8 +731,7 @@ export async function reconcileBringToFront(
 // gone means "pressed, the sheet closed; confirm the result" (effect unverifiable). Anything else
 // stays the driver's failure, and the press is never repeated.
 const MAY_HAVE_ACTED = new Set([-25200, -25205, -25206]);
-const PRESS_FAILED =
-  /^AX action failed: AXUIElementPerformAction\((AXPress|AXConfirm|AXCancel)\) returned (-\d+)(?:\n|$)/;
+const PRESS_FAILED = /^AXUIElementPerformAction\((AXPress|AXConfirm|AXCancel)\) returned (-\d+)\./;
 const TREE_ROW = /^((?: {2})*)- (?:\[(\d+)\] )?(\S+)/;
 const DIFF_SHEET = /^([-+~]) (?:\[\d+\] )?AXSheet\b/;
 const DIFF_ROW = /^([-+~]) \[(\d+)\] /;
@@ -917,7 +877,13 @@ export async function reconcileSheetPress(
   readWindow: (args: Record<string, unknown>) => Promise<DriverCallResult>,
 ): Promise<DriverCallResult> {
   if (tool !== "click" || result.exitCode === 0) return result;
-  const failed = PRESS_FAILED.exec(result.stdout.trim());
+  let driverError: string;
+  try {
+    driverError = refusalSchema.parse(parseDriverJson(result.stdout)).refusal.message;
+  } catch {
+    return result;
+  }
+  const failed = PRESS_FAILED.exec(driverError);
   if (!failed || !MAY_HAVE_ACTED.has(Number(failed[2]))) return result;
   const token =
     typeof input.element_token === "string" ? /^(.+):(\d+)$/.exec(input.element_token) : null;
@@ -947,7 +913,7 @@ export async function reconcileSheetPress(
     if (state.pid !== sheet.pid || state.window_id !== sheet.windowId)
       return result;
     const windowGone =
-      fresh.exitCode !== 0 && state.code === "window_id_not_found";
+      fresh.exitCode !== 0 && state.code === "window_not_found";
     const rows =
       fresh.exitCode === 0 &&
       state.truncated === false &&
@@ -969,7 +935,7 @@ export async function reconcileSheetPress(
       pid: sheet.pid,
       window_id: sheet.windowId,
       summary: `Pressed ${input.element_token}, and the sheet closed, though the app returned AX error ${failed[2]}. Confirm the result with a fresh get_window_state before acting again. Don't press again.`,
-      driver_error: failed[0].trim(),
+      driver_error: driverError,
     };
     // The driver's error stays in driver_error; Node's "Command failed" stderr would contradict exit 0.
     return {
@@ -986,6 +952,7 @@ export async function reconcileSheetPress(
 export function createHostEntry() {
   let daemon: ChildProcess | null = null;
   let socket: string | null = null;
+  let starting: Promise<string> | null = null;
   let installing: Promise<void> | null = null;
   let verified = false;
   let lastUsed = 0;
@@ -1097,6 +1064,20 @@ export function createHostEntry() {
     lease = null;
   }
 
+  // Linux allows 107 bytes for a socket path, too few for some data folders. So the driver, its calls and ours reach
+  // the private folder through this worker's handle to it, at most about 40 bytes. It stays open until the worker
+  // exits, so the address can't come to mean another folder (#6145).
+  let privateFolder: { dir: string; fd: number } | null = null;
+  function socketAddress(root: string) {
+    if (process.platform === "darwin") return root;
+    if (privateFolder?.dir !== root)
+      privateFolder = {
+        dir: root,
+        fd: openSync(root, constants.O_RDONLY | constants.O_DIRECTORY),
+      };
+    return `/proc/${process.pid}/fd/${privateFolder.fd}`;
+  }
+
   async function reachable(path: string) {
     return new Promise<boolean>((resolve) => {
       const client = connect(path);
@@ -1113,10 +1094,21 @@ export function createHostEntry() {
     if (reason) throw new Error(reason);
     await ensureInstalled(context.lifecycle.signal);
     lastUsed = Date.now();
+    // Concurrent sessions must share one driver and wait until its socket accepts calls.
+    if (starting) return starting;
     if (daemon && daemon.exitCode === null && socket) return socket;
+    starting = startDaemon(context).finally(() => {
+      starting = null;
+    });
+    return starting;
+  }
+
+  async function startDaemon(context: ExperimentalHostRpcContext) {
     await mkdir(home(), { recursive: true });
-    const socketDir = await mkdtemp(join(tmpdir(), "crcu-"));
-    const path = join(socketDir, "d.sock");
+    const root = driverSocketRoot(paths!);
+    const address = socketAddress(root);
+    const socketDir = await mkdtemp(join(root, "crcu-"));
+    const path = join(address, basename(socketDir), "d.sock");
     const args = ["serve", "--socket", path];
     if (process.platform === "darwin")
       args.push("--embedded", "--host-bundle-id", process.env.__CFBundleIdentifier ?? "dev.cloudroom.gui");
@@ -1132,16 +1124,17 @@ export function createHostEntry() {
     await log.close();
     child.stdin?.on("error", () => {});
     child.once("exit", () => {
+      // After stopDaemon too: the driver leaves its lock file there.
+      void rm(socketDir, { recursive: true, force: true }).catch(() => {});
       if (daemon !== child) return;
       driverExits++;
       stopDaemon();
-      void rm(socketDir, { recursive: true, force: true });
     });
     daemon = child;
     socket = path;
     lease ??= context.experimental_retainWorker();
     for (let attempt = 0; attempt < 100; attempt++) {
-      if (child.exitCode !== null) break;
+      if (daemon !== child || child.exitCode !== null) break;
       if (await reachable(path)) return path;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }
@@ -1233,12 +1226,12 @@ export function createHostEntry() {
         const raw = await runTool(input.tool, args, 120_000);
         if (input.tool === "get_window_state" || input.tool === "run_steps")
           noteSheetWindow(sheets, raw.stdout);
-        const fronted = await reconcileBringToFront(
-          input.tool,
-          args,
-          raw,
-          (pid) => runTool("list_windows", { pid }, 30_000),
-        );
+        // Spaces and AX focus are macOS's. Since 0.88 Linux answers in the same shape.
+        const fronted = mac
+          ? await reconcileBringToFront(input.tool, args, raw, (pid) =>
+              runTool("list_windows", { pid }, 30_000),
+            )
+          : raw;
         const result = await reconcileSheetPress(
           input.tool,
           args,
@@ -1282,7 +1275,19 @@ export function createHostEntry() {
           if (key) return { key, name: name ?? key };
           const app = JSON.parse(
             await osascript(
-              `ObjC.import("AppKit"); const a = $.NSRunningApplication.runningApplicationWithProcessIdentifier(${pid}); JSON.stringify(a.isNil() ? {} : {key: a.bundleIdentifier.js, name: a.localizedName.js})`,
+              `ObjC.import("AppKit");
+(() => {
+  const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(${pid});
+  if (!app || app.isNil()) return "{}";
+  const id = app.bundleIdentifier, name = app.localizedName;
+  let key = id && !id.isNil() && id.js;
+  if (!key) {
+    const url = app.executableURL;
+    if (!url || url.isNil()) return "{}";
+    key = url.lastPathComponent.js;
+  }
+  return JSON.stringify({ key, name: name && !name.isNil() ? name.js : key });
+})()`,
             ),
           ) as { key?: string; name?: string };
           return app.key ? { key: app.key, name: app.name ?? app.key } : null;

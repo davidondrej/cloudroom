@@ -17,6 +17,7 @@ import {
   type ClientRequestDeps,
 } from "./client-requests.js";
 import { createModelDiscovery } from "./model-discovery.js";
+import { setBridgeTempDir } from "./provider-maintenance.js";
 import { createAcpBridgeRouter } from "./request-router.js";
 import type { SessionLifecycleDeps } from "./session-lifecycle.js";
 import {
@@ -218,6 +219,7 @@ if (process.argv.includes("--mcp-stdio")) {
 
 export const experimental_providerBridge = experimental_defineProviderBridge({
   handleLine,
+  start: (context) => setBridgeTempDir(context.tempDir),
   onClose: defaultBridge.shutdownOnClose,
   onSigterm: defaultBridge.shutdownOnSigterm,
 });

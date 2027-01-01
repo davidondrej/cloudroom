@@ -19,15 +19,13 @@ export async function archiveMany(args: ArchiveManyArgs): Promise<void> {
   }
   const threadIds = [...new Set(args.ids.map((id) => requireThreadId(id)))];
   const archived = new Set<string>();
-  const keptLiveThreadIds: string[] = [];
   const failed: { threadId: string; error: string }[] = [];
   for (const threadId of threadIds) {
-    // Archiving a parent takes its idle children along.
+    // Archiving a parent takes its children along.
     if (archived.has(threadId)) continue;
     try {
-      const result = await args.sdk.threads.archive({ threadId });
+      const result = await args.sdk.threads.archiveAll({ threadId, includeLive: true });
       for (const id of result.archivedThreadIds) archived.add(id);
-      keptLiveThreadIds.push(...(result.keptLiveThreadIds ?? []));
     } catch (err: unknown) {
       failed.push({ threadId, error: getErrorMessage(err) });
     }
@@ -37,16 +35,10 @@ export async function archiveMany(args: ArchiveManyArgs): Promise<void> {
   const printed = outputJson(args, {
     ok: failed.length === 0,
     archivedThreadIds,
-    keptLiveThreadIds,
     failed,
   });
   if (!printed) {
     console.log(`Archived ${archivedThreadIds.length} threads`);
-    if (keptLiveThreadIds.length > 0) {
-      console.log(
-        `Left ${keptLiveThreadIds.length} live child thread(s) open: ${keptLiveThreadIds.join(", ")}`,
-      );
-    }
     for (const { threadId, error } of failed) {
       console.log(`Failed to archive thread ${threadId}: ${error}`);
     }

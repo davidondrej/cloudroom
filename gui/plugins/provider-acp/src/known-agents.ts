@@ -15,6 +15,19 @@ const HERMES_VERSION = "0.23.6";
 const HERMES_COMMIT = "a6d60eda2aa6d0bf59189a79647ca8e35600a141";
 const HERMES_SCRIPTS_URL = `https://raw.githubusercontent.com/NousResearch/hermes-agent/${HERMES_COMMIT}/scripts`;
 
+// Agent Zero's a0 v2.17 from its release commit (#6175). Its script installs the newest release unless the variables
+// name one, so they name this commit's package and dependency locks, and uv's immutable 0.13.4 release when uv is
+// missing. To bump: take a release at least 48 hours old, then update A0_COMMIT and both SHA-256s.
+const A0_COMMIT = "9e0b625990f9d52e0fb23ea19218ef6c86440b86";
+const A0_URL = `https://raw.githubusercontent.com/agent0ai/a0-connector/${A0_COMMIT}`;
+const A0_ENV = {
+  A0_PACKAGE_SPEC: `a0 @ https://github.com/agent0ai/a0-connector/archive/${A0_COMMIT}.zip`,
+  A0_RUNTIME_CONSTRAINTS: `${A0_URL}/constraints/a0-runtime.txt`,
+  A0_BUILD_CONSTRAINTS: `${A0_URL}/constraints/a0-build.txt`,
+};
+const UV_INSTALLER_URL =
+  "https://github.com/astral-sh/uv/releases/download/0.13.4/uv-installer";
+
 function declaredIcon(name: string): string {
   return `${PLUGIN_ID}/${name}`;
 }
@@ -102,12 +115,12 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     parameterizedModelPicker: true,
     primaryModels: [
       "default",
-      "grok-4.6",
-      "gpt-5.6-sol",
-      "claude-opus-5-5",
-      "claude-fable-5-2",
-      "claude-fable-5",
-      "composer-2.5",
+      "grok-*-beta",
+      "grok-*",
+      "gpt-*-sol",
+      "claude-opus-*",
+      "claude-fable-*",
+      "composer-*",
     ],
     reasoningProbePriorityModelIds: ["grok-4.6", "grok-4.5"],
     fork: "none",
@@ -246,36 +259,28 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     displayName: "Grok Build",
     icon: declaredIcon("grok"),
     signInCommand: "grok login",
-    installUrl: "https://docs.x.ai/build/overview",
-    installer: { scriptUrl: "https://x.ai/cli/install.sh" },
-    visibility: "installed",
+    installUrl: "https://docs.grok.com/build/overview",
+    // 2.x is Grok's interface on Cursor's agent harness. SpaceX calls both older CLIs legacy.
+    installer: {
+      scriptUrl: "https://x.ai/cli/unified/install.sh",
+      powershellUrl: "https://x.ai/cli/unified/install.ps1",
+    },
+    // 1.x can't say who is signed in, and Teleport can't move its chats.
+    minimumVersion: "2.0.0",
     dialect: "grok",
+    providerUsage: true,
+    supportsManualCompaction: true,
+    supportsServiceTier: false,
+    primaryModels: ["grok-*-beta", "grok-*", "composer-*"],
     fork: "none",
-    reasoningLevels: ["low", "medium", "high"],
     launch: {
       displayName: "Grok Build",
       command: "grok",
       args: ["agent", "stdio"],
       env: {},
-      modelCli: {
-        listArgs: ["models"],
-        selectFlag: "--model",
-        primaryModels: ["grok-4.5", "grok-composer-2.5-fast"],
-      },
       permissionCli: {
         full: ["--always-approve"],
         insertAfterArgs: 1,
-      },
-      reasoningCli: {
-        flag: "--reasoning-effort",
-        supportedLevels: ["low", "medium", "high"],
-        levelValues: {
-          none: "low",
-          xhigh: "high",
-          ultracode: "high",
-          max: "high",
-        },
-        defaultLevel: "high",
       },
       nativeSkillRoots: {
         user: recursiveRoots([".agents/skills"]),
@@ -298,11 +303,11 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     dialect: "fx",
     fork: "none",
     primaryModels: [
-      "anthropic/claude-opus-5.5",
-      "anthropic/claude-fable-5.2",
-      "anthropic/claude-sonnet-5",
-      "openai/gpt-6-sol",
-      "spacexai/grok-4.7",
+      "anthropic/claude-opus-*",
+      "anthropic/claude-fable-*",
+      "anthropic/claude-sonnet-*",
+      "openai/gpt-*-sol",
+      "spacexai/grok-*",
     ],
     launch: {
       displayName: "fx",
@@ -405,6 +410,8 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     installUrl: "https://devin.ai",
     visibility: "installed",
     fork: "none",
+    // Manual would not hold for Devin (docs/scopes/security.md, 2027-01-01).
+    permissionModes: ["full"],
     launch: {
       displayName: "Devin",
       command: "devin",
@@ -424,10 +431,10 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     },
     visibility: "installed",
     primaryModels: [
-      "claude-opus-5-5",
-      "gpt-6.1-sol",
-      "claude-fable-5.1",
-      "kimi-k3",
+      "claude-opus-*",
+      "gpt-*-sol",
+      "claude-fable-*",
+      "kimi-k*",
       "auto",
     ],
     fork: "tip",
@@ -521,10 +528,14 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
     signInCommand: "a0",
     installUrl: "https://github.com/agent0ai/a0-connector",
     installer: {
-      scriptUrl:
-        "https://raw.githubusercontent.com/agent0ai/a0-connector/main/install.sh",
-      powershellUrl:
-        "https://raw.githubusercontent.com/agent0ai/a0-connector/main/install.ps1",
+      scriptUrl: `${A0_URL}/install.sh`,
+      scriptSha256:
+        "017f4a9c3867409898561699526d8047a4255f32ebf21217bf24bf18160f1ea6",
+      powershellUrl: `${A0_URL}/install.ps1`,
+      powershellSha256:
+        "4b525efe4a3c52df47e2d28f404adce5ede7ccfd8a328323b7a55203af320bc0",
+      env: { ...A0_ENV, UV_INSTALL_URL: `${UV_INSTALLER_URL}.sh` },
+      powershellEnv: { ...A0_ENV, UV_INSTALL_URL: `${UV_INSTALLER_URL}.ps1` },
     },
     visibility: "installed",
     dialect: "agent-zero",
@@ -540,8 +551,10 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
   },
 ];
 
+// Users could already replace Grok before it was always shown, so they still can.
 export const RESERVED_ACP_PROVIDER_IDS: ReadonlySet<string> = new Set(
   KNOWN_ACP_AGENTS.filter(
-    (agent) => (agent.visibility ?? "always") === "always",
+    (agent) =>
+      (agent.visibility ?? "always") === "always" && agent.id !== "acp-grok",
   ).map((agent) => agent.id),
 );

@@ -1,6 +1,11 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { cursorAuthFile, readCursorAuth } from "@cloudroom/process-utils";
+import {
+  cursorAuthFile,
+  execPortableFile,
+  findCliExecutable,
+  readCursorAuth,
+} from "@cloudroom/process-utils";
 import { z } from "zod";
 import type { UsageWindow } from "./contract.js";
 import { SignInAgainError } from "./tokens.js";
@@ -139,8 +144,24 @@ export async function cursorUsage(apiKey: string): Promise<UsageWindow[]> {
   return windows;
 }
 
-/** Whether this computer's Cursor CLI holds a local login, plus its email when Cursor answers. */
-export async function localCursorStatus(): Promise<{ signedIn: boolean; email: string | null }> {
+/** Grok Build keeps its own login of the same account. Its 1.x has no `whoami`: that login is no Cursor account. */
+const grokStatusSchema = z.object({
+  isAuthenticated: z.boolean(),
+  userInfo: z.object({ email: z.string().nullish() }).nullish(),
+});
+async function localGrokStatus() {
+  const grok = findCliExecutable("grok");
+  if (!grok) return { signedIn: false, email: null };
+  const { stdout } = await execPortableFile(grok, ["whoami", "--format", "json"], {
+    timeoutMs: TIMEOUT_MS,
+  });
+  const status = grokStatusSchema.parse(JSON.parse(stdout));
+  return { signedIn: status.isAuthenticated, email: status.userInfo?.email ?? null };
+}
+
+/** Whether this computer's Cursor CLI, or else Grok Build (`grokOnly`: Cloud can't use its login), holds a login, plus
+ *  its email when Cursor answers. */
+export async function localCursorStatus(): Promise<{ signedIn: boolean; email: string | null; grokOnly?: boolean }> {
   // Linux and Windows: auth.json, or the OS secret store its marker points to (#3304, #3498).
   const token = cursorAuthFile()
     ? await readCursorAuth().then((saved) =>
@@ -163,7 +184,11 @@ export async function localCursorStatus(): Promise<{ signedIn: boolean; email: s
           () => null,
         )
       : null;
-  if (!token) return { signedIn: false, email: null };
+  if (!token)
+    return localGrokStatus().then(
+      (grok) => ({ ...grok, grokOnly: grok.signedIn }),
+      () => ({ signedIn: false, email: null }),
+    );
   return { signedIn: true, email: (await account(token).catch(() => null))?.email ?? null };
 }
 

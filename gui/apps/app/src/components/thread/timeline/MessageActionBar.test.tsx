@@ -448,6 +448,30 @@ describe("MessageActionBar", () => {
     ).toBeNull();
   });
 
+  it("scales desktop timestamp spacing with the actions and keeps the fixed bubble inset", () => {
+    const resize = installControlledResizeObserver();
+    const bar = (alignment: "start" | "end") => (
+      <MessageActionBar
+        messageText="An answer."
+        alignment={alignment}
+        mobileActionDisplay="inline"
+        createdAt={0}
+        onAddToChat={vi.fn()}
+        onFork={vi.fn()}
+        onSendToMain={vi.fn()}
+        onReport={vi.fn()}
+      />
+    );
+    const { container, rerender } = render(bar("start"));
+    expect(container.querySelector("time")?.style.left).toBe("8.5rem");
+
+    rerender(bar("end"));
+    resize.reportWidth(44);
+    expect(container.querySelector("time")?.style.right).toBe(
+      "calc(13px + 3.25rem)",
+    );
+  });
+
   it("collapses desktop actions that do not fit into a trailing overflow menu", () => {
     const resizeObserver = installControlledResizeObserver();
     const onAddToChat = vi.fn();

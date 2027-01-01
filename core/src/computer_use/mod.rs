@@ -34,64 +34,41 @@ const STATE: &str = "/tmp/cloudroom-computer-use";
 // Cua Driver colors a session ending in "-8" with its lime palette slot, our brand color.
 const SESSION: &str = "cloudroom-8";
 // The GUI's SESSION_TOOLS (driver.ts): tools that act on or read this thread's screenshots, apps, cursor or
-// recording. One label keeps screenshots valid across calls, for zoom and parse_visual_regions too (#3799).
+// recording. One label keeps screenshots valid across calls, for parse_visual_regions too (#3799).
 const SESSION_TOOLS: &[&str] = &[
     "bring_to_front",
-    "browser_click",
-    "browser_dialog",
-    "browser_download",
-    "browser_motion_policy",
-    "browser_navigate",
-    "browser_pointer",
+    "browser_cdp",
     "browser_prepare",
-    "browser_select",
-    "browser_set_input_files",
-    "browser_type",
     "click",
     "clipboard_read",
     "clipboard_write",
-    "double_click",
     "drag",
     "end_session",
     "get_agent_cursor_state",
     "get_browser_state",
-    "get_cursor_position",
     "get_desktop_state",
-    "get_guide",
     "get_recording_state",
-    "get_screen_size",
     "get_session",
     "get_window_state",
-    "hotkey",
+    "hover",
     "invoke_menu",
     "kill_app",
     "launch_app",
-    "mouse_button_down",
-    "mouse_button_up",
-    "mouse_drag",
-    "move_cursor",
-    "page",
     "parallel_mouse_drag",
     "parse_visual_regions",
     "press_key",
-    "right_click",
-    "run_script",
     "run_steps",
     "scroll",
-    "set_agent_cursor_badge",
-    "set_agent_cursor_enabled",
-    "set_agent_cursor_motion",
-    "set_agent_cursor_theme",
+    "set_agent_cursor",
     "set_value",
     "set_window_frame",
     "start_recording",
     "start_session",
     "stop_recording",
     "type_text",
-    "verify_state",
-    "zoom",
 ];
-const BLOCKED_TOOLS: &[&str] = &["set_config", "install_extension", "check_for_update"];
+// Cua 0.88 dropped check_for_update, but an older sandbox keeps its older driver under a new Core.
+const BLOCKED_TOOLS: &[&str] = &["set_config", "check_for_update"];
 const USAGE: &str = "Usage: room-cli computer-use status | start | launch <command> [args...] | tools [<tool>] | call <tool> ['<json-args>']";
 
 type Error = Box<dyn std::error::Error>;
@@ -389,7 +366,11 @@ async fn report(tool: &str, app: Option<String>, stdout: &[u8], code: i32, start
     // A working call can carry a code too, like bring_to_front's. A failed run_steps is named by the step it stopped at.
     let last = parsed["steps"].as_array().and_then(|steps| steps.last());
     let outcome = match code {
-        0 => "ok".into(),
+        // Since Cua 0.88 a window read works without its screenshot.
+        0 => parsed["screenshot_error"]["code"]
+            .as_str()
+            .unwrap_or("ok")
+            .into(),
         _ => field("error")
             .or(field("code"))
             .or_else(|| last?["code"].as_str().map(str::to_owned))
@@ -418,15 +399,21 @@ async fn call(tool: &str, json: Option<&String>) -> Result<i32, Error> {
             .map_err(|_| "Tool arguments must be one JSON object, e.g. '{\"pid\":123}'.")?,
         None => serde_json::Map::new(),
     };
-    if tool == "run_steps" && too_many_zooms(&args) {
-        return Err("run_steps can end with at most 7 zoom steps: one reply carries at most 8 images, and the end read can take one. Zoom the rest in another call.".into());
-    }
     if SESSION_TOOLS.contains(&tool) && !args.contains_key("session") {
         args.insert("session".into(), SESSION.into());
     }
     // The window read this call makes: its own, or the end read of run_steps.
     let steps = tool == "run_steps";
     let read = match tool {
+        // metadata_only takes no screenshot, and Cua refuses it with screenshot_out_file. A null one still captures.
+        "get_desktop_state"
+            if matches!(
+                args.get("metadata_only").and_then(Value::as_str),
+                Some("display" | "pointer")
+            ) =>
+        {
+            None
+        }
         "get_window_state" | "get_desktop_state" => Some(&mut args),
         // It always ends with one, so agents need no separate look.
         "run_steps" => {
@@ -447,7 +434,7 @@ async fn call(tool: &str, json: Option<&String>) -> Result<i32, Error> {
             .and_then(Value::as_str)
             .is_some_and(|q| !q.is_empty())
         {
-            // Cua calls a filtered diff "no change" when rows only shift index (#910, still so in 0.84.1).
+            // Cua calls a filtered diff "no change" when rows only shift index (#910, still so in 0.88.0).
             read.remove("since");
         }
         wants_shot = read
@@ -459,9 +446,14 @@ async fn call(tool: &str, json: Option<&String>) -> Result<i32, Error> {
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_millis();
             std::fs::create_dir_all(format!("{STATE}/shots"))?;
+            // Since Cua 0.87 a read can ask for a JPEG, which it writes to this file too.
+            let ext = match read.get("screenshot_format").and_then(Value::as_str) {
+                Some("jpeg") => "jpg",
+                _ => "png",
+            };
             read.insert(
                 "screenshot_out_file".into(),
-                format!("{STATE}/shots/{tool}-{stamp}.png").into(),
+                format!("{STATE}/shots/{tool}-{stamp}.{ext}").into(),
             );
         }
     }
@@ -489,7 +481,17 @@ async fn call(tool: &str, json: Option<&String>) -> Result<i32, Error> {
     let code = output.status.code().unwrap_or(1);
     let (mut stdout, mut exit) = (output.stdout.clone(), code);
     // X11 can't capture a hidden, minimized, off-screen or resizing window (#833). Keep its tree and say how to fix it.
-    if tool == "get_window_state" && wants_shot && code != 0 && x11_match(&stdout) {
+    // Since 0.88 Cua keeps the tree itself. An older sandbox's driver fails the call, so read again without a screenshot.
+    if tool == "get_window_state"
+        && code == 0
+        && let Ok(Value::Object(mut state)) = serde_json::from_slice(&stdout)
+        && let Some(error) = state.get_mut("screenshot_error")
+        && x11_match(error.to_string().as_bytes())
+    {
+        *error = SCREENSHOT_ERROR.into();
+        stdout = serde_json::to_vec_pretty(&state)?;
+        stdout.push(b'\n');
+    } else if tool == "get_window_state" && wants_shot && code != 0 && x11_match(&stdout) {
         args.insert("include_screenshot".into(), false.into());
         args.remove("screenshot_out_file");
         // A failed retry's own error is dropped: the first one is what the caller sees.
@@ -526,7 +528,6 @@ fn steps_reply(stdout: &[u8]) -> Option<String> {
         let result = match (step["ok"] == true, step["phase"].as_str()) {
             (true, _) => "ok",
             (_, Some("action")) => "FAILED (it may still have acted)",
-            (_, Some("expect")) => "CHECK FAILED (the step itself ran)",
             _ => "DID NOT RUN",
         };
         let number = step["index"].as_u64()? + 1;
@@ -549,12 +550,20 @@ fn steps_reply(stdout: &[u8]) -> Option<String> {
             window["window_title"],
             text(&window["snapshot_id"])
         ));
-        // Like Local, prefer the last inline image (a trailing zoom) over the full window saved by Cua.
+        // Like Local, prefer an inline image saved from the reply itself over the window's file.
         if let Some(file) = reply["screenshot_file"]
             .as_str()
             .or(window["screenshot_file_path"].as_str())
         {
             lines.push(format!("screenshot_file: {file}"));
+        }
+        // Since Cua 0.88 a read whose screenshot failed still answers with its tree.
+        if let Some(error) = window.get("screenshot_error") {
+            let why = match x11_match(error.to_string().as_bytes()) {
+                true => SCREENSHOT_ERROR.into(),
+                false => text(&error["refusal"]["message"]),
+            };
+            lines.push(format!("No screenshot: {why}"));
         }
         lines.push(text(&window["tree_markdown"]));
     } else {
@@ -566,8 +575,8 @@ fn steps_reply(stdout: &[u8]) -> Option<String> {
     Some(lines.join("\n") + "\n")
 }
 
-/// zoom answers with its image inline (`screenshot_png_b64`), which an agent can't view. Saves it next to the window
-/// screenshots and answers its path instead, as Local threads get (#3799).
+/// An image Cua sends inline (`screenshot_png_b64`) is one an agent can't view. Saves it next to the window screenshots
+/// and answers its path instead, as Local threads get (#3799).
 fn save_shots(stdout: Vec<u8>, id: &str) -> std::io::Result<Vec<u8>> {
     let Ok(mut value) = serde_json::from_slice::<Value>(&stdout) else {
         return Ok(stdout);
@@ -728,115 +737,45 @@ pub async fn cli(args: &[String]) -> Result<i32, Error> {
     }
 }
 
-/// The read tool a run_steps step only reads with, like Cua's `read_step` in batch_tools.rs.
-fn read_step(step: &Value) -> Option<&str> {
-    let object = step.as_object()?;
-    if object.contains_key("wait_for") || object.contains_key("expect") {
-        return None;
-    }
-    let name = match object.get("tool") {
-        Some(tool) => tool.as_str()?,
-        None => {
-            let step_keys = ["args", "wait_for", "expect", "timeout_ms"];
-            let mut keys = object
-                .keys()
-                .filter(|key| !step_keys.contains(&key.as_str()));
-            let key = keys.next()?;
-            if keys.next().is_some() {
-                return None;
-            }
-            key.as_str()
-        }
-    };
-    const READS: [&str; 6] = [
-        "get_window_state",
-        "get_desktop_state",
-        "get_browser_state",
-        "list_windows",
-        "verify_state",
-        "zoom",
-    ];
-    if READS.contains(&name) {
-        Some(name)
-    } else {
-        name.to_ascii_lowercase()
-            .contains("screenshot")
-            .then_some("screenshot")
-    }
-}
-
-/// Each zoom a run_steps call ends with sends its image inline, after the steps acted. Cua sends at most 8 images in
-/// one reply (ring.rs SLOTS) and fails the whole reply past that; the end read can take one slot. Local's
-/// `tooManyZooms` in steps.ts refuses the same.
-fn too_many_zooms(args: &serde_json::Map<String, Value>) -> bool {
-    let Some(mut steps) = args
-        .get("steps")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-    else {
-        return false;
-    };
-    let mut zooms = 0;
-    while let [rest @ .., last] = steps {
-        if !rest.iter().any(|step| read_step(step).is_none()) {
-            break;
-        }
-        match read_step(last) {
-            Some("zoom") => zooms += 1,
-            Some(_) => {}
-            None => break,
-        }
-        steps = rest;
-    }
-    zooms > 7
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
-    fn refuses_more_zooms_than_one_reply_carries() {
-        use serde_json::json;
-        let call = |zooms: usize| {
-            let mut steps = vec![json!({"type_text": {"text": "a"}})];
-            steps.extend((0..zooms).map(|_| json!({"tool": "zoom", "args": {"x1": 0}})));
-            steps.push(json!({"list_windows": {}}));
-            json!({ "steps": steps }).as_object().unwrap().clone()
-        };
-        assert!(!super::too_many_zooms(&call(7)));
-        assert!(super::too_many_zooms(&call(8)));
-        // Zooms between actions are skipped, and a call of reads alone is Cua's to refuse.
-        let skipped = json!({"steps": [{"zoom": {}}, {"zoom": {}}, {"zoom": {}}, {"zoom": {}}, {"zoom": {}}, {"zoom": {}}, {"zoom": {}}, {"zoom": {}}, {"click": {}}]});
-        assert!(!super::too_many_zooms(skipped.as_object().unwrap()));
-        let reads = json!({"steps": (0..9).map(|_| json!({"zoom": {}})).collect::<Vec<_>>()});
-        assert!(!super::too_many_zooms(reads.as_object().unwrap()));
-    }
-
-    #[test]
-    fn retries_only_on_x11_match() {
+    fn explains_only_an_x11_match() {
         let shm = "Capture error: window screenshot failed for window 8388610: all Linux window capture backends failed\n- XGetImage: get_image reply: X11 error X11Error { error_kind: Match, error_code: 8, request_name: Some(\"GetImage\") }";
         assert!(super::x11_match(shm.as_bytes()));
         let format = "Capture error: all Linux window capture backends failed\n- XGetImage: unsupported pixel format depth 30";
         assert!(!super::x11_match(format.as_bytes()));
+        // Cua 0.88's read of a minimized window: its tree, and the error in place of the screenshot.
+        let reply = |message: &str| {
+            let error =
+                serde_json::json!({"code": "capture_unavailable", "refusal": {"message": message}});
+            let state = serde_json::json!({"tree_markdown": "- frame", "screenshot_error": error});
+            let reply =
+                serde_json::json!({"steps": [], "total": 0, "observation": {"state": state}});
+            super::steps_reply(reply.to_string().as_bytes()).unwrap()
+        };
+        assert!(reply(shm).contains("No screenshot: Screenshot failed: the window was hidden"));
+        assert!(reply(format).contains("unsupported pixel format depth 30\n- frame"));
     }
 
     #[test]
-    fn steps_show_the_final_zoom_when_the_window_was_also_saved() {
+    fn steps_show_the_saved_inline_image_when_the_window_was_also_saved() {
         let reply = br#"{
-            "steps": [], "total": 0, "screenshot_file": "/tmp/zoom.jpg",
+            "steps": [], "total": 0, "screenshot_file": "/tmp/inline.jpg",
             "observation": {"state": {"screenshot_file_path": "/tmp/window.png"}}
         }"#;
         assert!(
             super::steps_reply(reply)
                 .unwrap()
-                .contains("screenshot_file: /tmp/zoom.jpg")
+                .contains("screenshot_file: /tmp/inline.jpg")
         );
     }
 
     #[test]
-    fn an_inline_zoom_image_becomes_a_file() {
+    fn an_inline_image_becomes_a_file() {
         let id = format!("test-{}", std::process::id());
-        let zoom = br#"{"format":"jpeg","screenshot_png_b64":"/9j/4A=="}"#.to_vec();
-        let saved = super::save_shots(zoom, &id).unwrap();
+        let inline = br#"{"format":"jpeg","screenshot_png_b64":"/9j/4A=="}"#.to_vec();
+        let saved = super::save_shots(inline, &id).unwrap();
         let saved: serde_json::Value = serde_json::from_slice(&saved).unwrap();
         let file = saved["screenshot_file"].as_str().unwrap();
         assert!(

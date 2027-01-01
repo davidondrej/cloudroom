@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { cp, lstat, mkdir, readdir, readFile, readlink, realpath, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 import type { CleanupConfig, HistoryEntry, Proposal, ScanSummary, SymlinkRecord } from "./types.js";
 
 const DAY_MS = 86_400_000;
@@ -139,24 +139,35 @@ async function countNestedSkillFiles(dir: string, depth = 0): Promise<number> {
   return count;
 }
 
-export async function scanGlobalSkills(args: {
-  homeDir: string;
-  config: CleanupConfig;
-  usageByName: ReadonlyMap<string, number>;
-  now: number;
-}): Promise<ScanResult> {
-  const { homeDir, config, usageByName, now } = args;
+export async function discoverSkills(homeDir: string, config: CleanupConfig, now: number) {
   const canonicalRoots = new Map<string, { spec: GlobalRootSpec; dir: string }>();
   const symlinkIndex = new Map<string, SymlinkRecord[]>();
+  const linkedFiles = new Set<string>();
   const duplicates: Proposal[] = [];
   const byRealDir = new Map<string, DiscoveredSkill>();
 
   for (const spec of GLOBAL_ROOTS) {
-    if (spec.thirdParty && !config.includeThirdParty) continue;
     const real = await realpath(resolve(homeDir, spec.rel)).catch(() => null);
     if (real && (await stat(real).catch(() => null))?.isDirectory() && !canonicalRoots.has(real)) {
       canonicalRoots.set(real, { spec, dir: real });
     }
+  }
+
+  async function recordLinkChain(startPath: string, excludeDir?: string): Promise<void> {
+    let cur = startPath;
+    for (let hops = 0; hops < 40; hops += 1) {
+      const link = await readlink(cur).catch(() => null);
+      if (!link) break;
+      const nextRaw = isAbsolute(link) ? link : `${dirname(cur)}${sep}${link}`;
+      const nextDir = await realpath(dirname(nextRaw)).catch(() => null);
+      if (!nextDir) break;
+      const next = join(nextDir, basename(nextRaw));
+      if (!excludeDir || !isInsideRoot(next, excludeDir)) linkedFiles.add(next);
+      if (!(await lstat(next).catch(() => null))?.isSymbolicLink()) break;
+      cur = next;
+    }
+    const target = await realpath(startPath).catch(() => null);
+    if (target && (!excludeDir || !isInsideRoot(target, excludeDir))) linkedFiles.add(target);
   }
 
   async function inspectEntry(parentDir: string, name: string, spec: GlobalRootSpec, allowNest: boolean): Promise<void> {
@@ -165,15 +176,20 @@ export async function scanGlobalSkills(args: {
     const lst = await lstat(full).catch(() => null);
     if (!lst) return;
 
+    // Excluded skills can still depend on a personal skill. Only check for links from their entries or SKILL.md.
+    const linksOnly = spec.thirdParty && !config.includeThirdParty;
     if (lst.isSymbolicLink()) {
       const [target, resolved] = await Promise.all([readlink(full).catch(() => null), realpath(full).catch(() => null)]);
-      if (target && resolved) symlinkIndex.set(resolved, [...(symlinkIndex.get(resolved) ?? []), { linkPath: full, target }]);
+      if (resolved) {
+        await recordLinkChain(full);
+        if (!linksOnly && target) symlinkIndex.set(resolved, [...(symlinkIndex.get(resolved) ?? []), { linkPath: full, target }]);
+      }
       return;
     }
     if (!lst.isDirectory()) return;
 
     if (name === "synced") {
-      if (await isClaudeSynced(full, homeDir)) return;
+      if (linksOnly || await isClaudeSynced(full, homeDir)) return;
       const nested = await countNestedSkillFiles(full);
       if (nested > 0) {
         duplicates.push({
@@ -191,10 +207,14 @@ export async function scanGlobalSkills(args: {
     }
 
     const skillMd = join(full, "SKILL.md");
-    const mdStat = await stat(skillMd).catch(() => null);
+    const entry = await lstat(skillMd).catch(() => null);
+    const linked = entry?.isSymbolicLink();
+    const mdStat = linked ? await stat(skillMd).catch(() => null) : entry;
     if (mdStat?.isFile()) {
+      if (linksOnly && !linked) return;
       const realDir = await realpath(full).catch(() => full);
-      if (!byRealDir.has(realDir)) {
+      if (linked) await recordLinkChain(skillMd, realDir);
+      if (!linksOnly && !byRealDir.has(realDir)) {
         byRealDir.set(realDir, { name, dirPath: full, realDir, skillMdPath: skillMd, sourceRoot: spec.label, mtimeMs: mdStat.mtimeMs, bytes: mdStat.size });
       }
       return;
@@ -208,6 +228,18 @@ export async function scanGlobalSkills(args: {
     for (const name of await readdir(dir).catch(() => [])) await inspectEntry(dir, name, spec, Boolean(spec.nestedCategories));
   }
 
+  const hasLinkedFile = (dir: string) => [...linkedFiles].some((file) => isInsideRoot(file, dir));
+  return { byRealDir, symlinkIndex, hasLinkedFile, duplicates: duplicates.filter((p) => !hasLinkedFile(p.path)) };
+}
+
+export async function scanGlobalSkills(args: {
+  homeDir: string;
+  config: CleanupConfig;
+  usageByName: ReadonlyMap<string, number>;
+  now: number;
+}): Promise<ScanResult> {
+  const { homeDir, config, usageByName, now } = args;
+  const { byRealDir, symlinkIndex, hasLinkedFile, duplicates } = await discoverSkills(homeDir, config, now);
   const unusedCutoffMs = config.unusedDays * DAY_MS;
   const unusedProposals: Proposal[] = [];
   const bloatedCandidates: BloatedCandidate[] = [];
@@ -229,6 +261,7 @@ export async function scanGlobalSkills(args: {
 
     const ageMs = now - skill.mtimeMs;
     if (ageMs < unusedCutoffMs) continue; // Protect newly installed or edited skills.
+    if (hasLinkedFile(skill.realDir)) continue;
     unusedProposals.push({
       id: safeId("unused", skill.dirPath),
       kind: "archive-unused",

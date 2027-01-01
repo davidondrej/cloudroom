@@ -10,6 +10,7 @@ import {
 import { isModelUnavailableError } from "./fallback.js";
 import { pollWebhooks } from "./hooks.js";
 import { ingestLegacyImport } from "./legacy-import.js";
+import { withMyTime } from "./my-time.js";
 import { pluginDataDirFromDb } from "./path.js";
 import { publishAutomationChange, REVIEW_SIGNAL_PROJECT } from "./realtime.js";
 import { backfillCloudRuns, recordCloudRun } from "./review.js";
@@ -39,8 +40,9 @@ function resolveServerUrl(): string {
   return process.env.ROOM_SERVER_URL?.trim() || "http://127.0.0.1:39886";
 }
 
-export default async function plugin(room: RoomPluginApi) {
-  const db = room.storage.database();
+export default async function plugin(api: RoomPluginApi) {
+  const db = api.storage.database();
+  const room = withMyTime(api, db);
   room.storage.migrate(db, migrations);
   const pluginDataDir = pluginDataDirFromDb(db);
   await ingestLegacyImport({ bb: room, db, pluginDataDir });

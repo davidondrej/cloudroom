@@ -27,7 +27,10 @@ You are the lead of a Workflow scan the user started on their own computer. It r
    When the prompt says `Free plan: at most N readers`, add `--max-readers N` to `slices`: it keeps the newest chats that fit.
    Every step below runs scripts with this `$py`.
    No working Python: stop. Tell the user the scan needs Python 3.8 or newer from python.org.
-   If it prints `0 slices`, tell the user no chats were found and stop. Read `$d/stats.json` (counts and `already_automated`). Also run `room-cli loop list --project "$ROOM_PROJECT_ID"` to see existing loops.
+   If it prints `0 slices`, tell the user no chats were found and stop. Read `$d/stats.json` (counts and `already_automated`).
+   Check existing loops across all projects, including Personal. Pipe each command through `"$py"` to print only the fields below. Never print raw loop data.
+   - Local loops from `room-cli plugin rpc call automations automations_overview --json` give `automations[].project.name` and `automations[].automation.name`.
+   - Cloud loops from `room-cli loop list --cloud --json` give `[].thread_id` and `[].name`.
 2. **Readers:** one per slice, each in its own cloud sandbox, on the user's own login. Use your own agent if connected in Cloud: on Claude Code, `claude-code claude-haiku-5-5`; on Codex, `codex gpt-6.1-terra`.
    On another agent (Antigravity, Cursor, Uncensored, Cloudroom, ...), use Claude Code's readers only if `room-cli cloud claude status --json` reports `connected` or `limited`.
    Else use Codex's if `room-cli cloud codex status --json` reports `connected` or `limited`.

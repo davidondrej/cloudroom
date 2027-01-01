@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { runGit } from "@cloudroom/host-workspace";
 import { listWorkspacePaths } from "./file-list.js";
 import { listHostPaths } from "./files.js";
@@ -182,6 +182,44 @@ describe("workspace path discovery", () => {
     await write(root, "recovered.txt");
     expect(await paths(root)).toEqual(["recovered.txt"]);
   });
+
+  it.skipIf(process.platform === "win32")(
+    "handles a failed Core listing and allows a retry",
+    async () => {
+      const root = await createRoot();
+      const core = path.join(root, "cloudroom");
+      await fs.writeFile(
+        core,
+        `#!/bin/sh
+[ "$1" = --features ] && echo fs && exit 0
+cat >/dev/null
+[ -f "$0.ready" ] && echo '{"paths":[]}' && exit 0
+echo '{"error":{"code":"EIO","message":"Resource deadlock avoided","expected":false}}'
+exit 1
+`,
+        { mode: 0o755 },
+      );
+      const command = {
+        ...listingArgs(root),
+        type: "host.list_paths" as const,
+        path: root,
+        limit: 1,
+      };
+      vi.stubEnv("CLOUDROOM_HELPER_BINARY", core);
+      try {
+        await expect(listHostPaths(command)).rejects.toMatchObject({
+          code: "EIO",
+        });
+        await write(root, "cloudroom.ready");
+        await expect(listHostPaths(command)).resolves.toEqual({
+          paths: [],
+          truncated: false,
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
 
   it("ranks concurrent queries independently over the shared listing", async () => {
     const root = await createRoot();

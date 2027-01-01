@@ -1,7 +1,7 @@
 //! Factory Droid over ACP. Reuses the Cursor ACP protocol; Droid keeps its sessions in ~/.factory/sessions.
 use super::{Handle, Resume, command as child_command, cursor};
 use crate::config::{Config, HarnessConfig};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::io;
 use tokio::process::Command;
 
@@ -56,45 +56,8 @@ pub(super) async fn start(handle: &Handle) -> io::Result<String> {
             )
             .await?;
     }
-    let mut options = session;
-    let requested = handle.profile.model.as_str();
-    if requested != "default" && cursor::option_value(&options, "model") != Some(requested) {
-        options = handle
-            .call(
-                "session/set_config_option",
-                json!({"sessionId":id,"configId":"model","value":requested}),
-            )
-            .await
-            .map_err(|error| {
-                invalid(format!(
-                    "Droid in this Cloud sandbox refused model {requested}: {error}"
-                ))
-            })?;
-    }
-    // Like Local threads, the effort applies when the model offers it, and is skipped otherwise.
-    if let Some(value) = handle
-        .reasoning
-        .as_deref()
-        .filter(|level| offers(&options, "reasoning_effort", level))
-    {
-        handle
-            .call(
-                "session/set_config_option",
-                json!({"sessionId":id,"configId":"reasoning_effort","value":value}),
-            )
-            .await?;
-    }
+    cursor::choose(handle, &id, session, "Droid").await?;
     Ok(id)
-}
-
-fn offers(options: &Value, config: &str, value: &str) -> bool {
-    options["configOptions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|option| option["id"] == config)
-        .flat_map(|option| option["options"].as_array().into_iter().flatten())
-        .any(|choice| choice["value"] == value)
 }
 
 pub(super) fn validate(

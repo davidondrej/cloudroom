@@ -371,6 +371,10 @@ impl Workspaces {
                 profile.home.join("conversations"),
                 format!("{native_id}.db"),
             ),
+            Some((profile, crate::runtime::Kind::Grok, native_id)) => (
+                profile.home.join(crate::runtime::grok::SESSIONS),
+                format!("{native_id}/session.sqlite"),
+            ),
             Some((profile, crate::runtime::Kind::Cursor, _)) => {
                 (profile.home.join("chats"), format!(".teleport-{id}.jsonl"))
             }

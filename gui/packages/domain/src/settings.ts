@@ -4,6 +4,7 @@ import {
   resolvedCodeThemeSchema,
 } from "./code-colors.js";
 import { isValidGitBranchName } from "./git-state.js";
+import { NEVER_STOP_DEFAULT_MODEL, currentModel } from "./latest-models.js";
 import { flag, nonEmpty, num, positive, text } from "./shapes.js";
 import { completedTurnDisplaySchema } from "./thread-basics.js";
 
@@ -29,7 +30,6 @@ export const defaultFaviconColor: FaviconColorPreference = "default";
 
 export const MANAGED_BRANCH_PREFIX_MAX_LENGTH = 64;
 export const DEFAULT_MANAGED_BRANCH_PREFIX = "room/";
-export const NEVER_STOP_DEFAULT_MODEL = "cloudroom/deepseek-v4.1-flash-1214";
 
 export const CODEX_CONTEXT_WINDOW_MIN = 100_000;
 export const CODEX_CONTEXT_WINDOW_MAX = 872_000;
@@ -52,6 +52,15 @@ const httpUrl = z.url({ abort: true }).refine((value) => {
   const { protocol, username, password } = new URL(value);
   return /^https?:$/.test(protocol) && !username && !password;
 });
+
+/** A name Intl and cron both know, like Asia/Bangkok. Not an offset like +07:00, which cron refuses. */
+const timeZone = text.refine((name) => {
+  try {
+    return /^[A-Za-z]/.test(name) && Boolean(Intl.DateTimeFormat("en", { timeZone: name }));
+  } catch {
+    return false;
+  }
+}, "Use a time zone name like Europe/Warsaw");
 
 const codexContextWindow = num
   .int()
@@ -78,13 +87,17 @@ export const appSettingsSchema = z.strictObject({
   cloudroomInferenceEnabled: flag.default(true),
   /** Uses less memory, CPU and graphics on this computer (docs/scopes/lite-mode.md). */
   liteMode: flag.default(false),
+  /** Agents write times in it, and loops on "My time" move with it. Null: this computer's. */
+  timeZone: timeZone.nullable().default(null),
   /** Overrides Codex's `model_context_window`. Null: Codex's default. */
   codexContextWindow: codexContextWindow.default(null),
   /** Moves threads to Cloudroom Agent when a plan limit hits. */
   neverStopEnabled: flag.default(false),
-  neverStopModel: nonEmpty.default(NEVER_STOP_DEFAULT_MODEL),
+  neverStopModel: nonEmpty.transform(currentModel).default(NEVER_STOP_DEFAULT_MODEL),
   /** Moves them back once the limit resets. */
   neverStopAutoReturn: flag.default(true),
+  /** Lets Cloudroom Agent answer when the first message to another agent fails. */
+  firstMessageFallback: flag.default(true),
   providerAutoUpdate: z.array(nonEmpty).default([]),
   hiddenProviderIds: z.array(nonEmpty).default([]),
   /** Empty: the default first, then the most used. */

@@ -572,7 +572,8 @@ function beginTurn(args: {
   const providerTurnId = `turn-${session.turnCount}`;
   session.activeTurn = { providerTurnId, timer: null };
 
-  const deltas: ThreadDelta[] = [];
+  // Like the real agents: a message counts as received only in a turn that is open.
+  const deltas: ThreadDelta[] = [{ kind: "turn.open", providerTurnId }];
   if (args.clientRequestId !== undefined) {
     deltas.push({
       kind: "input.accepted",
@@ -580,7 +581,6 @@ function beginTurn(args: {
       providerTurnId,
     });
   }
-  deltas.push({ kind: "turn.open", providerTurnId });
   emitDeltas(session.threadId, deltas);
   emitRecoveryHint(session.threadId, plan.recoverNowKind);
   if (plan.backgroundTask) {

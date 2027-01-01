@@ -7,6 +7,10 @@
   ; For install-timing.json: how long setup waited for Cloudroom.exe to unlock, and how often it asked the user.
   Var cloudroomLockWaitMs
   Var cloudroomPrompts
+  !ifndef BUILD_UNINSTALLER
+    ; 1: the swap goes before the process checks (customInit).
+    Var cloudroomSwapFirst
+  !endif
   !include FileFunc.nsh
 !macroend
 
@@ -100,8 +104,18 @@
   !endif
 !macroend
 
-; Runs once our app check stopped Cloudroom. Any failure leaves the old folder in place for the full install.
-!macro cloudroomSwapStaged
+; Opens Cloudroom like the full install's StartApp: through the Start Menu shortcut, which carries the app's taskbar ID.
+!macro cloudroomOpen ARGS
+  StrCpy $R1 "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+  ${If} ${FileExists} "$newStartMenuLink"
+    StrCpy $R1 "$newStartMenuLink"
+  ${EndIf}
+  ${StdUtils.ExecShellAsUser} $0 "$R1" "open" "${ARGS}"
+!macroend
+
+; Runs once no Cloudroom.exe is left. Any failure leaves the old folder in place for the full install. WHEN is "first",
+; before the process checks: if the old folder is still in use, the stage waits for the "last" try after them.
+!macro cloudroomSwapStaged WHEN
   !ifndef BUILD_UNINSTALLER
   ${If} ${isUpdated}
   ${AndIf} ${FileExists} "$INSTDIR.next\.cloudroom-staged"
@@ -131,7 +145,17 @@
           FileClose $R2
           ; Without the marker, a cut-off swap could never be restored.
           ${IfNot} ${Errors}
-            Rename "$INSTDIR" "$INSTDIR.old"
+            ; Windows or Defender can hold a file for a moment after Cloudroom quits, so try for up to 2 s.
+            ${For} $R8 1 10
+              ClearErrors
+              Rename "$INSTDIR" "$INSTDIR.old"
+              ${IfNot} ${Errors}
+                ${ExitFor}
+              ${EndIf}
+              Sleep 200
+              ; Checking the flag cleared it, and a failed last try must still count.
+              SetErrors
+            ${Next}
           ${EndIf}
         ${EndIf}
       ${EndIf}
@@ -159,22 +183,33 @@
           FileClose $R2
           ${If} ${isForceRun}
             HideWindow
-            ; Like the full install's StartApp: through the Start Menu shortcut, which carries the app's taskbar ID.
-            StrCpy $R1 "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
-            ${If} ${FileExists} "$newStartMenuLink"
-              StrCpy $R1 "$newStartMenuLink"
+            ${If} ${Silent}
+              !insertmacro cloudroomOpen "--updated --cloudroom-minimized"
+            ${Else}
+              !insertmacro cloudroomOpen "--updated"
             ${EndIf}
-            ${StdUtils.ExecShellAsUser} $0 "$R1" "open" "--updated"
           ${EndIf}
           !insertmacro cloudroomRemoveOwned "$INSTDIR.old"
           SetErrorLevel 0
           Quit
         ${EndIf}
+      !if "${WHEN}" == "first"
+      ${Else}
+        ; Still in use. Put the stage back as it was, or the last try wouldn't match its marker.
+        Delete "$INSTDIR.next\${UNINSTALL_FILENAME}"
+        FileOpen $R2 "$INSTDIR.next\.cloudroom-staged" w
+        FileWrite $R2 $R3
+        FileClose $R2
+        Goto cloudroomSwapLater
+      !endif
       ${EndIf}
     ${EndIf}
   ${EndIf}
   ; A stage that can't be used is stale.
   !insertmacro cloudroomRemoveOwned "$INSTDIR.next"
+  !if "${WHEN}" == "first"
+    cloudroomSwapLater:
+  !endif
   !endif
 !macroend
 
@@ -229,30 +264,35 @@
   cloudroomHelperStopped:
 !macroend
 
+; Waits up to TRIES x 250 ms for every Cloudroom.exe of this install to be gone. A running exe can't be opened for writing:
+; that fails with a sharing violation (32), unlike a read-only file or a denied ACL (5). Still running: $R1 is -1 and $0 is 32.
+!macro cloudroomWaitForExe TRIES
+  ${For} $R2 1 ${TRIES}
+    System::Call 'kernel32::CreateFileW(w "$INSTDIR\${APP_EXECUTABLE_FILENAME}", i 0x40000000, i 7, p 0, i 3, i 0x80, p 0) p .R1 ?e'
+    Pop $0
+    ${If} $R1 != -1
+      System::Call 'kernel32::CloseHandle(p R1)'
+    ${EndIf}
+    ${If} $R1 != -1
+    ${OrIf} $0 != 32
+      ${ExitFor}
+    ${EndIf}
+    Sleep 250
+    IntOp $cloudroomLockWaitMs $cloudroomLockWaitMs + 250
+  ${Next}
+!macroend
+
 !macro cloudroomAppCheck
   ; Lists this install's processes; with CLOUDROOM_STOP_APP it kills them on every pass, so one started during the
   ; wait (an agent restarting a Cloudroom helper) is stopped too. Exit 1 prints the survivors.
   nsExec::ExecToStack `"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -Command "trap { exit 2 }; $$me = (Get-CimInstance Win32_Process -Filter ('ProcessId=' + $$PID) -ErrorAction Stop).ParentProcessId; $$left = { @(Get-CimInstance Win32_Process -ErrorAction Stop | ? { $$_.ProcessId -ne $$me -and $$_.ExecutablePath -and $$_.ExecutablePath.StartsWith($$env:CLOUDROOM_INSTALL_DIR, 'OrdinalIgnoreCase') }) }; for ($$i = 0; ($$p = @(& $$left)).Count -gt 0 -and $$env:CLOUDROOM_STOP_APP -and $$i -lt 20; $$i++) { $$p | % { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }; Start-Sleep -Milliseconds 500 }; if ($$p.Count -gt 0) { try { ($$p | % { $$_.Name + ' (PID ' + $$_.ProcessId + ')' }) -join ', ' } catch {}; exit 1 }; exit 0"`
   Pop $0
   Pop $R1
-  ; An elevated Cloudroom has no path in that list and can't be killed, but its running exe can't be opened for
-  ; writing: that fails with a sharing violation (32), unlike a read-only file or a denied ACL (5).
+  ; An elevated Cloudroom has no path in that list and can't be killed, but its exe stays locked.
   ; Windows keeps the exe locked for a moment after a Cloudroom that just quit or was killed leaves that list,
   ; so the lock must outlast 10 s before it counts.
   ${If} $0 == 0
-    ${For} $R2 1 40
-      System::Call 'kernel32::CreateFileW(w "$INSTDIR\${APP_EXECUTABLE_FILENAME}", i 0x40000000, i 7, p 0, i 3, i 0x80, p 0) p .R1 ?e'
-      Pop $0
-      ${If} $R1 != -1
-        System::Call 'kernel32::CloseHandle(p R1)'
-      ${EndIf}
-      ${If} $R1 != -1
-      ${OrIf} $0 != 32
-        ${ExitFor}
-      ${EndIf}
-      Sleep 250
-      IntOp $cloudroomLockWaitMs $cloudroomLockWaitMs + 250
-    ${Next}
+    !insertmacro cloudroomWaitForExe 40
     ${If} $R1 == -1
     ${AndIf} $0 == 32
       StrCpy $0 1
@@ -269,6 +309,29 @@
   ${IfNot} ${FileExists} "$INSTDIR\*.*"
     Goto cloudroomAppChecked
   ${EndIf}
+  !ifndef BUILD_UNINSTALLER
+    ${If} $cloudroomSwapFirst == 1
+      ; Cloudroom starts this installer as it quits, so it can need a moment. A Cloudroom that hangs ends itself after 60 s
+      ; (UPDATE_QUIT_TIMEOUT_MS), which only an idle install waits for. A swap that works ends the installer here.
+      ${If} ${Silent}
+        !insertmacro cloudroomWaitForExe 260
+      ${Else}
+        !insertmacro cloudroomWaitForExe 20
+      ${EndIf}
+      ${If} $R1 != -1
+      ${OrIf} $0 != 32
+        !insertmacro cloudroomSwapStaged first
+      ${EndIf}
+      ; Idle install: nobody can answer a dialog, and a full install could fail halfway. So it is this swap or nothing: the
+      ; old version is still whole, reopen it.
+      ${If} ${Silent}
+      ${AndIf} ${FileExists} "$INSTDIR\${APP_EXECUTABLE_FILENAME}"
+        !insertmacro cloudroomOpen "--cloudroom-minimized"
+        Quit
+      ${EndIf}
+      !insertmacro stopPreviewHelper
+    ${EndIf}
+  !endif
   System::Call 'Kernel32::SetEnvironmentVariable(t "CLOUDROOM_INSTALL_DIR", t "$INSTDIR\")i'
   System::Call 'Kernel32::SetEnvironmentVariable(t "CLOUDROOM_STOP_APP", t "")i'
   !insertmacro cloudroomAppCheck
@@ -308,7 +371,7 @@
     Sleep 1000
   ${EndIf}
   cloudroomAppChecked:
-  !insertmacro cloudroomSwapStaged
+  !insertmacro cloudroomSwapStaged last
 !macroend
 
 !macro customInit
@@ -319,7 +382,19 @@
   Var /GLOBAL cloudroomInstallStart
   System::Call 'kernel32::GetTickCount()i .s'
   Pop $cloudroomInstallStart
-  !insertmacro stopPreviewHelper
+  ; Restart to update (--force-run) with a stage ready: someone is waiting for Cloudroom to reopen, so swap first. The process
+  ; checks start Python and PowerShell, which took 10 of the 11 s of a typical update (2026-12). They run only if the swap
+  ; fails. The preview helper can keep running through it: the new version restarts it.
+  ; Silent as well (/S) means an idle install, which never does more than that swap (customCheckAppRunning).
+  ${If} ${isForceRun}
+    ${If} ${Silent}
+    ${OrIf} ${FileExists} "$INSTDIR.next\.cloudroom-staged"
+      StrCpy $cloudroomSwapFirst 1
+    ${EndIf}
+  ${EndIf}
+  ${If} $cloudroomSwapFirst != 1
+    !insertmacro stopPreviewHelper
+  ${EndIf}
 !macroend
 
 !macro customInstall

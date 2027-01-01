@@ -178,7 +178,8 @@ impl Session {
         let provider = match self.harness {
             runtime::Kind::Claude => "Claude ",
             runtime::Kind::Codex => "Codex ",
-            runtime::Kind::Cursor => "Cursor ",
+            // One account.
+            runtime::Kind::Cursor | runtime::Kind::Grok => "Cursor ",
             runtime::Kind::Antigravity => "Antigravity ",
             _ => "",
         };
@@ -395,11 +396,11 @@ impl Manager {
         self.continue_limited(&[runtime::Kind::Claude])
     }
 
-    /// The website wrote a new Cursor login: continue Cursor work its plan limit stopped. Each Cursor run reads the
-    /// login, so no restart is needed.
+    /// The website wrote a new Cursor login: continue Cursor and Grok Build work its plan limit stopped. Each Cursor run
+    /// reads the login, so no restart is needed; Grok Build restarts (`login_changed`).
     pub fn cursor_switched(self: &Arc<Self>) -> Vec<String> {
         self.invalidate_catalog(runtime::Kind::Cursor);
-        self.continue_limited(&[runtime::Kind::Cursor])
+        self.continue_limited(&[runtime::Kind::Cursor, runtime::Kind::Grok])
     }
 
     /// The website wrote a new Antigravity login: continue quota-stopped Antigravity work on the new login.

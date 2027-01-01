@@ -243,6 +243,7 @@ function DialogContent({
       <DialogOverlay className={overlayClassName} />
       <DialogPrimitive.Content
         ref={ref}
+        inert={!open}
         {...scopeProps}
         onCloseAutoFocus={(event) => {
           onCloseAutoFocus?.(event);

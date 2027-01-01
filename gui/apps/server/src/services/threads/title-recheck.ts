@@ -3,6 +3,7 @@ import type { PromptInput } from "@cloudroom/domain";
 import { and, eq } from "drizzle-orm";
 import type { CommandResultSideEffectsDeps } from "../../internal/command-result-side-effects.js";
 import type { SandboxDirectory } from "../cloudroom/sandboxes.js";
+import { redactSecrets } from "../cloudroom/shares.js";
 import { INFERENCE_POLICY } from "../ai/inference.js";
 import { runtimeErrorLogFields } from "../lib/error-log-fields.js";
 import { readUiPreferences } from "../system/ui-preferences.js";
@@ -100,20 +101,18 @@ async function recheckTitle(
   const { deps } = current;
   const sensitivity =
     readUiPreferences(deps)["threadNaming.renameSensitivity"].value;
-  const agentReply = getLastThreadOutput(deps.db, threadId)?.slice(
-    0,
-    MAX_CONTEXT_LENGTH,
-  );
+  const rawAgentReply = getLastThreadOutput(deps.db, threadId);
+  const agentReply = rawAgentReply?.slice(0, MAX_CONTEXT_LENGTH);
   const unchanged = () =>
     current.pending.get(threadId) === pending &&
     getThread(deps.db, threadId)?.title === pending.title;
-  if (sensitivity <= 1 || !agentReply || !unchanged()) return;
+  if (sensitivity <= 1 || !rawAgentReply || !agentReply || !unchanged()) return;
 
   const vague = await current.website.titleTooVague({
-    agentReply,
-    firstMessage: cleanPromptText(pending.input).slice(0, MAX_CONTEXT_LENGTH),
+    agentReply: redactSecrets(rawAgentReply, []).slice(0, MAX_CONTEXT_LENGTH),
+    firstMessage: redactSecrets(cleanPromptText(pending.input), []).slice(0, MAX_CONTEXT_LENGTH),
     sensitivity,
-    title: pending.title,
+    title: redactSecrets(pending.title, []),
   });
   if (!vague || !unchanged()) return;
 

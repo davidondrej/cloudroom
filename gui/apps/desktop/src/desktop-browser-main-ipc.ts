@@ -8,6 +8,7 @@ import {
   roomDesktopBrowserSetVisibleRequestSchema,
   roomDesktopBrowserStopFindInPageRequestSchema,
   roomDesktopBrowserTabRefSchema,
+  roomDesktopSetPageToolsRequestSchema,
 } from "@cloudroom/desktop-contract";
 import {
   ROOM_DESKTOP_BROWSER_ATTACH_CHANNEL,
@@ -17,8 +18,10 @@ import {
   ROOM_DESKTOP_BROWSER_GO_BACK_CHANNEL,
   ROOM_DESKTOP_BROWSER_GO_FORWARD_CHANNEL,
   ROOM_DESKTOP_BROWSER_NAVIGATE_CHANNEL,
+  ROOM_DESKTOP_BROWSER_REFRESH_IF_CHANGED_CHANNEL,
   ROOM_DESKTOP_BROWSER_RELOAD_CHANNEL,
   ROOM_DESKTOP_BROWSER_SET_BOUNDS_CHANNEL,
+  ROOM_DESKTOP_BROWSER_SET_PAGE_TOOLS_CHANNEL,
   ROOM_DESKTOP_BROWSER_SET_VISIBLE_CHANNEL,
   ROOM_DESKTOP_BROWSER_SET_VISIBLE_WITHOUT_FOCUS_CHANNEL,
   ROOM_DESKTOP_BROWSER_STOP_CHANNEL,
@@ -90,6 +93,11 @@ export function registerDesktopBrowserIpc(
     (args) => manager.setVisibleWithoutFocus(args),
   );
   command(
+    ROOM_DESKTOP_BROWSER_SET_PAGE_TOOLS_CHANNEL,
+    roomDesktopSetPageToolsRequestSchema,
+    (args) => manager.setPageTools(args),
+  );
+  command(
     ROOM_DESKTOP_BROWSER_FIND_IN_PAGE_CHANNEL,
     roomDesktopBrowserFindInPageRequestSchema,
     (args) => manager.findInPage(args),
@@ -128,6 +136,12 @@ export function registerDesktopBrowserIpc(
     roomDesktopBrowserTabRefSchema,
     ({ hostWindow, request }) =>
       manager.reload({ hostWindow, tabId: request.tabId }),
+  );
+  command(
+    ROOM_DESKTOP_BROWSER_REFRESH_IF_CHANGED_CHANNEL,
+    roomDesktopBrowserTabRefSchema,
+    ({ hostWindow, request }) =>
+      manager.refreshIfChanged({ hostWindow, tabId: request.tabId }),
   );
   command(
     ROOM_DESKTOP_BROWSER_STOP_CHANNEL,

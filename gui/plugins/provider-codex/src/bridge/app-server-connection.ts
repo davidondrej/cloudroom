@@ -1,4 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { EventEmitter } from "node:events";
+import { get } from "node:http";
 import { createInterface, type Interface } from "node:readline";
 import {
   experimental_killPortableProcess,
@@ -11,6 +13,7 @@ import type { z } from "zod";
 const MAX_STDERR_LINES = 40;
 const EXIT_TO_CLOSE_GRACE_MS = 1_000;
 const SIGKILL_AFTER_SIGTERM_MS = 4_000;
+const POOL_CONNECT_TIMEOUT_MS = 10_000;
 
 const BROKEN_PIPE_CODES = new Set(
   process.platform === "win32"
@@ -39,6 +42,8 @@ export interface CodexAppServerConnection {
   }): Promise<TResult>;
   kill(): Promise<void>;
   readonly exited: boolean;
+  /** Shares its app-server with other chats. */
+  readonly pooled: boolean;
 }
 
 export class CodexAppServerExitedError extends Error {
@@ -57,6 +62,8 @@ export class CodexAppServerExitedError extends Error {
 }
 
 interface ConnectionOptions {
+  /** A shared app-server to use instead of starting one. */
+  pooledChild?: ChildProcess | null;
   command: string;
   args: string[];
   cwd: string;
@@ -106,6 +113,7 @@ function isBrokenPipeError(error: Error): boolean {
 }
 
 class AppServerProcessConnection implements CodexAppServerConnection {
+  readonly pooled: boolean;
   private readonly child: ChildProcess;
   private readonly callbacks: ConnectionOptions;
   private readonly inFlight = new Map<number, InFlightRpc>();
@@ -134,8 +142,10 @@ class AppServerProcessConnection implements CodexAppServerConnection {
     });
     this.stopRef = () => this.kill();
 
+    this.pooled = Boolean(options.pooledChild);
     this.child =
-      process.platform === "win32"
+      options.pooledChild ??
+      (process.platform === "win32"
         ? experimental_spawnPortableProcess({
             command: options.command,
             args: options.args,
@@ -148,7 +158,7 @@ class AppServerProcessConnection implements CodexAppServerConnection {
             cwd: options.cwd,
             env: options.env,
             stdio: ["pipe", "pipe", "pipe"],
-          });
+          }));
 
     experimental_recordProviderChildIo(this.child, {
       threadId: options.recordThreadId,
@@ -230,6 +240,7 @@ class AppServerProcessConnection implements CodexAppServerConnection {
   kill(): Promise<void> {
     if (this.closed || this.stopping) return this.exitDone;
     this.stopping = true;
+    if (this.pooled) this.child.kill();
 
     const killTimer = setTimeout(() => {
       if (!this.closed) {
@@ -249,6 +260,8 @@ class AppServerProcessConnection implements CodexAppServerConnection {
         terminal: false,
       });
       this.stdoutReader.on("line", (line) => this.handleStdoutLine(line));
+      // A socket error reaches stdin's handler too, and its close follows.
+      if (this.pooled) this.stdoutReader.on("error", () => undefined);
     }
 
     if (this.child.stderr) {
@@ -260,7 +273,7 @@ class AppServerProcessConnection implements CodexAppServerConnection {
     }
 
     this.child.stdin?.on("error", (err) => {
-      if (!isBrokenPipeError(err)) throw err;
+      if (!this.pooled && !isBrokenPipeError(err)) throw err;
       this.failStdin(err);
     });
   }
@@ -283,6 +296,8 @@ class AppServerProcessConnection implements CodexAppServerConnection {
     });
 
     this.child.on("close", (code, signal) => {
+      if (this.pooled)
+        this.recordStderr("pooled codex app-server disconnected");
       this.finishExit(
         this.observedExit ?? { code: code ?? null, signal: signal ?? null },
       );
@@ -442,4 +457,41 @@ export function createCodexAppServerConnection(
   options: ConnectionOptions,
 ): CodexAppServerConnection {
   return new AppServerProcessConnection(options);
+}
+
+/**
+ * Joins the host's shared app-server for this key (see codex-app-server-pool.ts), or null to start an own one. The socket
+ * carries the same JSON lines as a child's stdio, so it is passed on in the shape of a child process.
+ */
+export function connectPooledAppServer(
+  url: string,
+  token: string,
+): Promise<ChildProcess | null> {
+  return new Promise((resolve) => {
+    get(url, {
+      agent: false,
+      headers: {
+        authorization: `Bearer ${token}`,
+        connection: "Upgrade",
+        upgrade: "codex",
+      },
+      signal: AbortSignal.timeout(POOL_CONNECT_TIMEOUT_MS),
+    })
+      .on("error", () => resolve(null))
+      .on("response", (refusal) => {
+        refusal.resume();
+        resolve(null);
+      })
+      .on("upgrade", (_response, socket, head) => {
+        if (head.length > 0) socket.unshift(head);
+        const child = Object.assign(new EventEmitter(), {
+          stdin: socket,
+          stdout: socket,
+          stderr: null,
+          kill: () => socket.destroy(),
+        });
+        socket.on("close", () => child.emit("close", null, null));
+        resolve(child as unknown as ChildProcess);
+      });
+  });
 }

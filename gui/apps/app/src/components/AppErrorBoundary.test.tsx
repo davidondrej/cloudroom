@@ -106,15 +106,25 @@ describe("AppErrorBoundary", () => {
       return root;
     };
 
-    // The preload handler just reloaded, so the boundary must not reload again.
-    reloadForMissingCode();
-    expect(reload).toHaveBeenCalledTimes(1);
+    // The preload handler just reloaded (after its short backoff), so the boundary must not reload again.
+    vi.useFakeTimers();
+    try {
+      reloadForMissingCode();
+      expect(reload).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(600);
+      expect(reload).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
     let root = await show();
     expect(reload).toHaveBeenCalledTimes(1);
     expect(container.textContent).toContain("Couldn't load this screen");
     expect(container.textContent).not.toContain("Error details");
+    expect(
+      container.querySelector('[data-app-error-boundary="true"]'),
+    ).not.toBeNull();
 
-    // Back to threads reloads at "/" so the desktop navigation guard allows it.
+    // Back to threads reloads immediately at "/" so the desktop navigation guard allows it.
     window.history.pushState(null, "", "/settings");
     const back = [...container.querySelectorAll("button")].find(
       (button) => button.textContent === "Back to threads",
@@ -125,14 +135,20 @@ describe("AppErrorBoundary", () => {
     expect(assign).not.toHaveBeenCalled();
     act(() => root.unmount());
 
-    // A minute later, an import error that reaches React reloads by itself.
-    sessionStorage.setItem(
-      "cloudroom:chunk-reload",
-      String(Date.now() - 60_000),
-    );
-    root = await show();
-    expect(reload).toHaveBeenCalledTimes(3);
-    act(() => root.unmount());
+    // A minute later, an import error that reaches React reloads by itself after the short delay.
+    vi.useFakeTimers();
+    try {
+      sessionStorage.setItem(
+        "cloudroom:chunk-reload",
+        String(Date.now() - 60_000),
+      );
+      root = await show();
+      vi.advanceTimersByTime(600);
+      expect(reload).toHaveBeenCalledTimes(3);
+      act(() => root.unmount());
+    } finally {
+      vi.useRealTimers();
+    }
     vi.unstubAllGlobals();
   });
 

@@ -323,7 +323,13 @@ describe("room-cli updates command output", () => {
       ),
     });
 
-    await runCommand(["updates", "apply", "--json"], register);
+    try {
+      process.exitCode = 0;
+      await runCommand(["updates", "apply", "--json"], register);
+      expect(process.exitCode).toBe(1);
+    } finally {
+      process.exitCode = undefined;
+    }
 
     expect(
       JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])).results,

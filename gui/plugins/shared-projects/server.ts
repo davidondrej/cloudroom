@@ -4,8 +4,9 @@ import { handoffSchema, messageSchema, pageSchema, sharesRpcContract, STATE_CHAN
 
 // Shared projects (docs/scopes/shared-projects.md). On by default. The website (web/lib/project-shares.ts) holds
 // everything, and this plugin only asks it: a poll the website paces and answers from a cache, and clicks. Nothing
-// runs per thread: shared threads are read live on the website.
-const RETRY_MS = 5 * 60_000, MIN_POLL_MS = 30_000, FOCUS_POLL_MS = 10 * 60_000, ARCHIVE_TRIES = 10;
+// runs per thread in the background: shared threads are read live on the website, and the lock asks about the
+// open thread only.
+const RETRY_MS = 5 * 60_000, MIN_POLL_MS = 30_000, FOCUS_POLL_MS = 10 * 60_000, ARCHIVE_TRIES = 10, CHECKS = 200;
 const EFFORT = z.enum(["low", "medium", "high", "xhigh", "max"]);
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
 // GitHub must be the remote's host. Mirrors and local paths can contain the same owner/repo.
@@ -37,6 +38,14 @@ export default async function plugin(room: RoomPluginApi) {
   // restart (#3782). A pending one is archived again, also after a restart.
   type Takeovers = Record<string, { at: string; done: boolean }>;
   let handled: { account: string; takeovers: Takeovers } | null = null;
+  // Whether the website shares each thread (#5545), for the account the poll last answered: the newest CHECKS answers,
+  // and the threads asked about now, one request each. Archiving, restoring, or deleting a thread forgets it, also
+  // mid-request.
+  type Checks = { account: string; known: Map<string, { at: number; shareable: boolean }>; asking: Map<string, object> };
+  let checks: Checks = { account: "", known: new Map(), asking: new Map() };
+  const checksOf = (id = "") => (checks.account === id ? checks : (checks = { account: id, known: new Map(), asking: new Map() }));
+  const forget = ({ thread }: { thread: { id: string } }) => { checks.known.delete(thread.id); checks.asking.delete(thread.id); };
+  for (const event of ["thread.archived", "thread.unarchived", "thread.deleted"] as const) room.events.on(event, forget);
   const website = (input: { action: string } & Record<string, unknown>) => room.sdk.cloudroom.projectShares(input);
   const publish = () => room.realtime.publish(STATE_CHANNEL, { at: Date.now() });
   const account = async () => (await room.sdk.cloudroom.status().catch(() => null))?.account ?? null;
@@ -141,6 +150,7 @@ export default async function plugin(room: RoomPluginApi) {
     async start(signal) {
       while (!signal.aborted) {
         const ok = await refresh();
+        checksOf(state?.account);
         const wait = ok ? Math.max(MIN_POLL_MS, state?.recheck_ms ?? RETRY_MS) : RETRY_MS;
         await new Promise<void>((resolve) => {
           const timer = setTimeout(resolve, wait);
@@ -183,6 +193,38 @@ export default async function plugin(room: RoomPluginApi) {
     throw failure;
   }
 
+  /** Whether the lock shows on this thread, never waiting for the website: only a saved "never shared" hides it,
+   *  for the account signed in now, also once older than `shareable_ms`. An older website can't say, so it shows as
+   *  before. Asked only once every local check passed, in the background: a missing or old answer, or after a refused
+   *  lock. */
+  async function shareable(threadId: string) {
+    const ms = state?.shareable_ms;
+    if (!ms) return true;
+    const mine = checksOf(state?.account), seen = mine.known.get(threadId);
+    if (!seen || Date.now() - seen.at >= ms) void ask(mine, threadId);
+    // The app may have switched accounts since the last poll. Its own status, not a website call.
+    return seen?.shareable !== false || (await account())?.id !== mine.account;
+  }
+
+  /** One answer, kept only for the account signed in now and a thread not archived, restored, or deleted meanwhile.
+   *  Only one that changes what shows reloads the open headers: never no row yet (null), a failure, or the same answer,
+   *  so a reload can't ask again in a loop. */
+  async function ask(mine: Checks, threadId: string) {
+    if (mine.asking.has(threadId)) return;
+    const asking = {};
+    mine.asking.set(threadId, asking);
+    try {
+      const answer = z.object({ shareable: z.boolean().nullable() }).parse(await website({ action: "shareable", thread: threadId })).shareable;
+      if (answer === null || (await account())?.id !== mine.account || mine.asking.get(threadId) !== asking || checks !== mine) return;
+      const shown = mine.known.get(threadId)?.shareable !== false;
+      mine.known.delete(threadId);
+      mine.known.set(threadId, { at: Date.now(), shareable: answer });
+      for (const id of mine.known.keys()) { if (mine.known.size <= CHECKS) break; mine.known.delete(id); }
+      if (answer !== shown) publish();
+    } catch (failure) { room.log.warn(`Could not check whether thread ${threadId} is shared: ${message(failure)}`); }
+    finally { if (mine.asking.get(threadId) === asking) mine.asking.delete(threadId); }
+  }
+
   async function takeover(projectId: string, owner: string, thread: string) {
     const handoff = handoffSchema.parse(await website({ action: "takeover", repo: await repoOf(projectId), owner, thread }));
     return startTaken(projectId, owner, thread, handoff);
@@ -219,11 +261,18 @@ export default async function plugin(room: RoomPluginApi) {
     takeover: ({ projectId, owner, thread }) => takeover(projectId, owner, thread),
     thread: async ({ threadId }) => {
       const thread = state?.shares.length ? await room.sdk.threads.get({ threadId }).catch(() => null) : null;
-      const eligible = Boolean(thread && thread.executionTarget === "cloud" && !thread.parentThreadId && !thread.archivedAt && await sharedRepo(thread.projectId));
-      return { eligible, hidden: eligible && Boolean(state?.hidden.includes(threadId)) };
+      // One locked before #5545, though never shared, still offers Unlock, without asking.
+      const locked = () => Boolean(state?.hidden.includes(threadId));
+      const eligible = Boolean(thread && thread.executionTarget === "cloud" && !thread.parentThreadId && !thread.archivedAt && await sharedRepo(thread.projectId)) && (locked() || await shareable(threadId));
+      return { eligible, hidden: eligible && locked() };
     },
     hide: async ({ threadId, hidden }) => {
-      const result = z.object({ hidden: z.boolean() }).parse(await website({ action: "hide", thread: threadId, hidden }));
+      const result = z.object({ hidden: z.boolean() }).parse(await website({ action: "hide", thread: threadId, hidden }).catch((failure: unknown) => {
+        // Maybe it is no longer shared: the next load asks again, and keeps this answer if that fails too.
+        const seen = checks.known.get(threadId);
+        if (seen) seen.at = 0;
+        throw failure;
+      }));
       if (state) state = { ...state, hidden: result.hidden ? [...new Set([...state.hidden, threadId])] : state.hidden.filter((id) => id !== threadId) };
       publish();
       return result;

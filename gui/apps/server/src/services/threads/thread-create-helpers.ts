@@ -325,6 +325,7 @@ export function createThreadRecord(
       pluginMetadata: args.request.pluginMetadata,
       visibility: args.request.visibility,
       serviceTierOverride: args.request.serviceTier,
+      mcpConfig: args.request.mcpConfig,
       createdAt: args.createdAt,
       latestAttentionAt: args.latestAttentionAt,
       // Every thread starts `pending`, with no exception to parameterise.

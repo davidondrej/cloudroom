@@ -508,6 +508,9 @@ export function assertMachineThreadCreateAllowed(
   if (payload.sourceThreadId !== undefined) {
     assertMachineThreadAllowed(deps, context, payload.sourceThreadId);
   }
+  if (payload.continuesThreadId !== undefined) {
+    assertMachineThreadAllowed(deps, context, payload.continuesThreadId);
+  }
 }
 
 export function assertMachineThreadForkAllowed(

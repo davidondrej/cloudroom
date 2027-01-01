@@ -27,6 +27,8 @@ const HOP: &[&str] = &[
 ];
 const HEAD_LIMIT: usize = 64 * 1024;
 const SECOND: Duration = Duration::from_secs(1);
+/// A tunnel that opened but brought nothing back yet (#2016, #3896).
+const OPENED: &str = "the tunnel opened, but nothing came back within 10 s";
 #[cfg(target_os = "macos")]
 const NO_IPV6: [i32; 3] = [49, 47, 43]; // EADDRNOTAVAIL, EAFNOSUPPORT, EPROTONOSUPPORT
 #[cfg(not(target_os = "macos"))]
@@ -52,9 +54,35 @@ pub(super) struct Info {
     stopped: AtomicBool,
     /// Core found nothing listening on the port, as after a sleep.
     down: AtomicBool,
-    /// Nothing came back through the last tunnel attempt: turned away, as by the relay in front of a VPS (#1798), failed,
-    /// or no app answer yet, as through a stalled sandbox (#2016). Core's 409 is an answer: nothing listens on the port.
-    refused: AtomicBool,
+    /// What to ask for, the one that opened last first.
+    names: Mutex<[&'static str; 3]>,
+    /// The readiness probe's open connection and its own attempt, which no other connection fills (#3896).
+    probe: Mutex<Option<(SocketAddr, Arc<Attempt>)>>,
+}
+
+/// One tunnel attempt (#3896): whether an answer came back and where it stopped. Nothing back: turned away, as by the
+/// relay in front of a VPS (#1798), failed, or no app answer yet, as through a stalled sandbox (#2016). Core's 409 is an
+/// answer: nothing listens on the port. Only the readiness probe's own attempt reaches the status, never a browser's.
+#[derive(Default)]
+struct Attempt {
+    answered: AtomicBool,
+    stage: Mutex<String>,
+}
+
+impl Attempt {
+    fn fail(&self, why: impl Into<String>) {
+        *self.stage.lock().unwrap() = why.into();
+    }
+}
+
+/// Ends the probe's claim on its connection before the connection closes, on every path, so a later connection on its
+/// port never fills its record.
+struct Probing<'a>(&'a Mutex<Option<(SocketAddr, Arc<Attempt>)>>);
+
+impl Drop for Probing<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap() = None;
+    }
 }
 
 pub(super) struct Tunnel {
@@ -122,7 +150,8 @@ impl Tunnel {
             direct: shared.direct.clone(),
             stopped: AtomicBool::new(false),
             down: AtomicBool::new(false),
-            refused: AtomicBool::new(false),
+            names: Mutex::new(["websocket", "frames", "cloudroom-tunnel"]),
+            probe: Mutex::default(),
         });
         let listeners = listeners
             .into_iter()
@@ -518,7 +547,7 @@ async fn forward(
     method: &str,
     path: &str,
     rest: Vec<u8>,
-    info: &Info,
+    info: &Arc<Info>,
     kept: &mut Option<Box<dyn Stream>>,
 ) -> std::result::Result<Option<Vec<u8>>, (u16, String)> {
     let deny = |status: u16, message: &str| Err((status, message.to_owned()));
@@ -578,9 +607,10 @@ async fn forward(
         }
     };
     let reused = kept.is_some();
+    let attempt = info.attempt(client.peer_addr().ok());
     let mut upstream = match kept.take() {
         Some(upstream) => upstream,
-        None => info.upstream().await.map_err(|_| unavailable())?,
+        None => info.upstream(&attempt).await.map_err(|_| unavailable())?,
     };
     let skip = request.connection_tokens();
     let mut out = format!("{method} {path} HTTP/1.1\r\n");
@@ -626,10 +656,13 @@ async fn forward(
             return Err(unavailable());
         };
         let Ok((head, rest)) = read else {
+            if *attempt.stage.lock().unwrap() == OPENED {
+                attempt.fail("the tunnel closed before the app answered");
+            }
             // A kept tunnel the app just closed: the browser retries on a new connection, as after any keep-alive close.
             return if reused { Ok(None) } else { Err(unavailable()) };
         };
-        info.refused.store(false, Ordering::SeqCst); // The app's answer came back through the tunnel.
+        attempt.answered.store(true, Ordering::SeqCst); // The app's answer came back through the tunnel.
         let Some(response) = Head::parse(&head) else {
             return Err(unavailable());
         };
@@ -790,7 +823,7 @@ impl Info {
         }
     }
 
-    async fn upstream(&self) -> io::Result<Box<dyn Stream>> {
+    async fn upstream(self: &Arc<Self>, attempt: &Arc<Attempt>) -> io::Result<Box<dyn Stream>> {
         if !self.relay {
             let connected = tokio::time::timeout(
                 Duration::from_secs(10),
@@ -802,36 +835,60 @@ impl Info {
             ));
         }
         self.down.store(false, Ordering::SeqCst); // Only this attempt's answer counts, never an older one's.
-        self.refused.store(true, Ordering::SeqCst);
         // Some sandbox proxies relay bytes only after a WebSocket handshake; cores before 0.1.35 know only cloudroom-tunnel.
-        match self.connect("websocket").await {
-            Err(Some(400)) => self.connect("cloudroom-tunnel").await,
-            other => other,
+        // The relay in front of a user's VPS carries only real WebSocket messages and refuses both (#1798): `frames` makes a
+        // real handshake, and a Core that answers it sends the same bytes in WebSocket frames. A 400 tries the next name.
+        let mut names = *self.names.lock().unwrap();
+        for index in 0..names.len() {
+            match self.connect(names[index], attempt).await {
+                Err(Some(400)) if index + 1 < names.len() => {}
+                Err(_) => break,
+                Ok(stream) => {
+                    names[..=index].rotate_right(1);
+                    *self.names.lock().unwrap() = names;
+                    return Ok(stream);
+                }
+            }
         }
-        .map_err(|_| io::Error::other("Preview tunnel refused"))
+        Err(io::Error::other("Preview tunnel refused"))
     }
 
     /// Each local connection becomes an HTTPS upgrade to the sandbox core, which joins it to the agent's port. The
-    /// "websocket" name only gets it through proxies: the bytes are raw, with no WebSocket frames (docs/previews.md).
-    async fn connect(&self, protocol: &str) -> std::result::Result<Box<dyn Stream>, Option<u16>> {
+    /// "websocket" name only gets it through proxies: the bytes are raw, with no WebSocket frames, unless Core answers
+    /// `frames` with Sec-WebSocket-Accept (docs/previews.md).
+    async fn connect(
+        self: &Arc<Self>,
+        name: &str,
+        attempt: &Arc<Attempt>,
+    ) -> std::result::Result<Box<dyn Stream>, Option<u16>> {
         let url = format!(
             "{}/v1/previews/{}/tunnel?device={}",
             self.core.url, self.port, self.device
         );
+        let key = (name == "frames").then(|| crate::fs::base64(&random::<16>()));
         let mut request = self
             .direct
             .get(url)
             .header("Connection", "Upgrade")
-            .header("Upgrade", protocol);
+            .header("Upgrade", if key.is_some() { "websocket" } else { name });
+        if let Some(key) = &key {
+            request =
+                (request.header("Sec-WebSocket-Version", "13")).header("Sec-WebSocket-Key", key);
+        }
         for (name, value) in &self.core.headers {
             request = request.header(name, value);
         }
+        attempt.fail("the tunnel request got no answer within 10 s");
         let response = tokio::time::timeout(Duration::from_secs(10), request.send())
             .await
             .map_err(|_| None)?
-            .map_err(|_| None)?;
+            .map_err(|_| {
+                attempt.fail("the tunnel request failed before any answer");
+                None
+            })?;
         let status = response.status().as_u16();
-        self.refused.store(status != 409, Ordering::SeqCst);
+        attempt.answered.store(status == 409, Ordering::SeqCst);
+        attempt.fail(format!("the tunnel request got HTTP {status}"));
         if status == 400 {
             return Err(Some(400));
         }
@@ -839,28 +896,62 @@ impl Info {
         if status != 101 {
             return Err(Some(status));
         }
-        Ok(Box::new(response.upgrade().await.map_err(|_| None)?))
+        // A Core that knows frames answers the handshake; an older one opens the raw tunnel without a word.
+        let accept = response.headers().get("sec-websocket-accept").cloned();
+        let framed = match (&key, &accept) {
+            (Some(key), Some(accept))
+                if accept.as_bytes() != crate::runtime::terminal::ws_accept(key).as_bytes() =>
+            {
+                attempt.fail("the tunnel request got a wrong WebSocket answer");
+                return Err(None);
+            }
+            (Some(_), Some(_)) => true,
+            _ => false,
+        };
+        let upgraded = response.upgrade().await.map_err(|_| None)?;
+        attempt.fail(OPENED);
+        Ok(if framed {
+            frames(upgraded, self.clone(), attempt.clone())
+        } else {
+            Box::new(upgraded)
+        })
     }
 
-    /// Nothing came back through the last tunnel attempt, so a failure says nothing about the app.
-    pub(super) fn refused(&self) -> bool {
-        self.refused.load(Ordering::SeqCst)
+    /// The readiness probe's own attempt for its connection, else a new one nobody reads (#3896).
+    fn attempt(&self, peer: Option<SocketAddr>) -> Arc<Attempt> {
+        match &*self.probe.lock().unwrap() {
+            Some((probe, attempt)) if peer == Some(*probe) => attempt.clone(),
+            _ => Arc::default(),
+        }
     }
 
-    /// The browser-facing proxy answers on every loopback for this preview's generation.
-    pub(super) async fn healthy(&self) -> bool {
+    /// Whether the browser-facing proxy answers on every loopback for this preview's generation, and what the probe's own
+    /// tunnel attempt got (#3896): None once an answer came back, else where it stopped ("" if nowhere yet).
+    pub(super) async fn healthy(&self) -> (bool, Option<String>) {
+        let mut attempt = Arc::<Attempt>::default();
+        let why = |attempt: &Attempt| {
+            (!attempt.answered.load(Ordering::SeqCst))
+                .then(|| attempt.stage.lock().unwrap().clone())
+        };
         if !self.reachable() {
-            return false;
+            return (false, why(&attempt));
         }
         for ip in &self.loopbacks {
+            attempt = Arc::default();
+            let mut stream = None;
+            let _probing = Probing(&self.probe); // Dropped before `stream`.
             let check = async {
-                let mut stream = TcpStream::connect(SocketAddr::new(*ip, self.local_port)).await?;
+                let stream =
+                    stream.insert(TcpStream::connect(SocketAddr::new(*ip, self.local_port)).await?);
+                if self.relay {
+                    *self.probe.lock().unwrap() = Some((stream.local_addr()?, attempt.clone()));
+                }
                 let request = format!(
                     "HEAD / HTTP/1.1\r\nHost: {}\r\nAccept-Encoding: identity\r\n\r\n",
                     self.authority
                 );
                 stream.write_all(request.as_bytes()).await?;
-                let (head, _) = read_head(&mut stream, Vec::new()).await?;
+                let (head, _) = read_head(stream, Vec::new()).await?;
                 Ok::<_, io::Error>(Head::parse(&head).is_some_and(|head| {
                     head.get("x-cloudroom-preview") == Some(self.generation.as_str())
                 }))
@@ -869,11 +960,108 @@ impl Info {
                 .await
                 .is_ok_and(|ok| ok.is_ok_and(|ok| ok))
             {
-                return false;
+                return (false, why(&attempt));
             }
         }
-        true
+        (true, None)
     }
+}
+
+fn random<const N: usize>() -> [u8; N] {
+    let mut bytes = [0u8; N];
+    let _ = ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes);
+    bytes
+}
+
+/// One WebSocket frame from this helper, masked as RFC 6455 asks of every client.
+fn masked(opcode: u8, data: &[u8]) -> Vec<u8> {
+    let mask = random::<4>();
+    let mut frame = vec![0x80 | opcode];
+    match data.len() {
+        size @ 0..=125 => frame.push(0x80 | size as u8),
+        size @ 126..=65535 => {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(size as u16).to_be_bytes());
+        }
+        size => {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(size as u64).to_be_bytes());
+        }
+    }
+    frame.extend_from_slice(&mask);
+    frame.extend(data.iter().enumerate().map(|(i, byte)| byte ^ mask[i & 3]));
+    frame
+}
+
+/// The tunnel behind a relay that carries only WebSocket messages (#1798): binary frames to Core, plain bytes to the proxy.
+/// Core sends at most 64 KiB a message; a bigger or masked one is a broken relay and ends the tunnel. Nothing on this
+/// path pings, so pings get no answer. Either side's close ends both: the relay passes no half-close on.
+fn frames(ws: reqwest::Upgraded, info: Arc<Info>, attempt: Arc<Attempt>) -> Box<dyn Stream> {
+    let (mine, theirs) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let (mut ws_read, mut ws_write) = tokio::io::split(ws);
+        let (mut proxy_read, mut proxy_write) = tokio::io::split(theirs);
+        // A relay that stops reading for 30 s ends the tunnel, as in Core: this task outlives the proxy's.
+        let mut send = async |frame: Vec<u8>| {
+            tokio::time::timeout(30 * SECOND, ws_write.write_all(&frame))
+                .await
+                .is_ok_and(|sent| sent.is_ok())
+        };
+        let out = async {
+            let mut chunk = vec![0; 64 * 1024];
+            while let Ok(read @ 1..) = proxy_read.read(&mut chunk).await {
+                if !send(masked(0x2, &chunk[..read])).await {
+                    return;
+                }
+            }
+            send(masked(0x8, &1000u16.to_be_bytes())).await;
+        };
+        let back = async {
+            let mut chunk = vec![0; 64 * 1024];
+            loop {
+                let mut head = [0u8; 2];
+                ws_read.read_exact(&mut head).await?;
+                let size = match head[1] & 0x7f {
+                    126 => u64::from(ws_read.read_u16().await?),
+                    127 => ws_read.read_u64().await?,
+                    size => u64::from(size),
+                };
+                let opcode = head[0] & 0x0f;
+                if head[1] & 0x80 != 0 || size > 1 << 20 || opcode >= 0x8 && size > 125 {
+                    return io::Result::Ok(());
+                }
+                let mut left = size as usize;
+                if opcode == 0x8 {
+                    ws_read.read_exact(&mut chunk[..left]).await?;
+                    let code = chunk[..left.min(2)]
+                        .iter()
+                        .fold(0u16, |code, byte| code << 8 | u16::from(*byte));
+                    // Core's refusal: 4000 + the HTTP status, 4409 when nothing listens on the port.
+                    if left >= 2 && (4100..4600).contains(&code) {
+                        attempt.answered.store(code == 4409, Ordering::SeqCst);
+                        info.down.store(code == 4409, Ordering::SeqCst);
+                        attempt.fail(format!("the tunnel request got HTTP {}", code - 4000));
+                    }
+                    return Ok(());
+                }
+                while left > 0 {
+                    let read = ws_read.read(&mut chunk[..left.min(64 * 1024)]).await?;
+                    if read == 0 {
+                        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                    }
+                    if opcode < 0x3 {
+                        proxy_write.write_all(&chunk[..read]).await?;
+                    }
+                    left -= read;
+                }
+            }
+        };
+        tokio::select! {
+            _ = out => {}
+            _ = back => {}
+        }
+    });
+    Box::new(mine)
 }
 
 #[cfg(test)]
@@ -908,7 +1096,8 @@ pub(super) async fn test_proxy(
         direct: reqwest::Client::new(),
         stopped: AtomicBool::new(false),
         down: AtomicBool::new(false),
-        refused: AtomicBool::new(false),
+        names: Mutex::new(["websocket", "frames", "cloudroom-tunnel"]),
+        probe: Mutex::default(),
     });
     let tasks = listeners
         .into_iter()

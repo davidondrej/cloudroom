@@ -13,14 +13,11 @@ const USER_NAMESPACE_FAILURES = [
 ];
 
 // The same sandbox a Cloudroom workspace thread gets (network on).
-const PROBE_ARGS = [
-  "sandbox",
+const PROBE_FLAGS = [
   "-c",
   'sandbox_mode="workspace-write"',
   "-c",
   "sandbox_workspace_write.network_access=true",
-  "--",
-  "true",
 ];
 
 // Ubuntu's AppArmor can block the bubblewrap sandbox Codex runs commands in,
@@ -32,12 +29,14 @@ export async function codexLinuxSandboxError(args: {
   codexCommand: string;
   cwd: string;
   env: NodeJS.ProcessEnv;
+  /** The thread's project trust flags: the probe runs Codex in its folder too. */
+  extraArgs?: readonly string[];
 }): Promise<string | null> {
   if (process.platform !== "linux" || process.env.VITEST) return null;
   const stderr = await new Promise<string>((resolve) => {
     execFile(
       args.codexCommand,
-      PROBE_ARGS,
+      ["sandbox", ...PROBE_FLAGS, ...(args.extraArgs ?? []), "--", "true"],
       { cwd: args.cwd, env: args.env, timeout: 10_000, killSignal: "SIGKILL" },
       (error, _stdout, output) =>
         resolve(typeof error?.code === "number" ? String(output) : ""),

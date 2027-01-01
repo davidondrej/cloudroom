@@ -267,8 +267,6 @@ export function describeQueueWait(row: {
       return `waiting for ${wait.hostName} to reconnect`;
     case "interaction":
       return "waiting for a pending interaction";
-    case "repeated-message":
-      return "held: this exact message already ran 5 times in a row; a person must send or delete it";
     case "plugin":
       return `${wait.pluginId}: ${wait.reason}`;
   }
@@ -291,9 +289,6 @@ export function describeThreadTellOutcome(
     }
     if (qm.waitingOn?.kind === "time") {
       return `${prefix}; it dispatches at that time on its own. Do not run ${sendCmd}: it sends the message now.`;
-    }
-    if (qm.waitingOn?.kind === "repeated-message") {
-      return `${prefix}. Leave it for a person to send or delete: don't resend it or run ${sendCmd}.`;
     }
     // An agent that ran `queue send` as the drain sent it saw "not found", then resent it (#2755).
     return `${prefix}; it dispatches on its own when that clears, so don't resend it. Run ${sendCmd} only if \`room-cli thread queue list ${threadId}\` shows it paused by Stop.`;
@@ -518,7 +513,7 @@ export function registerActionsCommands(
 
   parent
     .command("archive [ids...]")
-    .description("Archive a thread, or several at once")
+    .description("Archive a thread and stop every thread under it, or several at once")
     .addHelpText(
       "after",
       "\nArchiving the last Local thread on a Cloudroom-managed worktree commits its unfinished work to its branch, then removes the folder; unarchive rebuilds it. Dependencies and caches (node_modules, .venv, tagged caches) are dropped. A worktree with over 200 MB of its own other ignored files is kept instead.",
@@ -537,25 +532,18 @@ export function registerActionsCommands(
             return;
           }
           const threadId = requireThreadIdOrSelf(ids[0], opts);
-          const res = await sdk.threads.archive({ threadId }).catch((err: unknown) => {
+          const res = await sdk.threads.archiveAll({ threadId, includeLive: true }).catch((err: unknown) => {
             throw prependErrorContext(`Failed to archive thread ${threadId}`, err);
           });
           const archivedThreadIds = res.archivedThreadIds;
-          const keptLiveThreadIds = res.keptLiveThreadIds ?? [];
           if (
             outputJson(opts, {
               ok: true,
               threadId,
               archivedThreadIds,
-              keptLiveThreadIds,
             })
           ) {
             return;
-          }
-          if (keptLiveThreadIds.length > 0) {
-            console.log(
-              `Left ${keptLiveThreadIds.length} live child thread(s) open: ${keptLiveThreadIds.join(", ")}`,
-            );
           }
           const extra = archivedThreadIds.filter((x) => x !== threadId).length;
           console.log(
@@ -877,6 +865,19 @@ export function registerActionsCommands(
           console.log(describeThreadTellOutcome(targetId, res));
         },
       ),
+    );
+
+  parent
+    .command("take <id>")
+    .description(
+      "Merge a Cloud subagent's edits into its parent's folder on this computer, which is saved first",
+    )
+    .option("--json", "Print machine-readable JSON output")
+    .action(
+      action(async (id: string, opts: { json?: boolean }) => {
+        const result = await createCliRoomSdk(getUrl()).cloudroom.takeEdits(id);
+        if (!outputJson(opts, result)) console.log(result.message);
+      }),
     );
 
   parent

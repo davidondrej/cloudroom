@@ -1,13 +1,12 @@
 import { useEffect, useState } from "react";
 import { atom, useAtom } from "jotai";
-import { useQuery } from "@tanstack/react-query";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { PromptStackCard } from "@/components/promptbox/banner/PromptStackCard";
 import { useCloudroomConnection } from "@/hooks/queries/cloudroom-queries";
-import { fetchWithAppSurface, getAppSurface } from "@/lib/shell/surface";
+import { getAppSurface } from "@/lib/shell/surface";
 import { getLocalStorage } from "@/lib/settings/storage";
-import { sendCorner, useCard, useCardBudget } from "@/lib/popups";
+import { sendCorner, useCard, useCardBudget, useDaysUsed } from "@/lib/popups";
 
 // One round of the question. A new round needs a new `ROUND` and its own `BETS`: every account is then asked again.
 const ROUND = "1";
@@ -64,15 +63,7 @@ export function BuildNextCard({ working, attached }: { working: boolean; attache
   const quiet = getAppSurface() !== "desktop" || !working || !due || !attached || note === "done" || getLocalStorage()?.getItem(DONE_KEY) === ROUND;
   const showing = note !== null && note !== "asking" && note !== "done";
   const regular = !!recent && recent.local + recent.cloud >= MIN_THREADS;
-  // The days this computer was used are read only when the note could show, at most once an hour.
-  const days = useQuery({
-    queryKey: ["cloudroom-days-used"], enabled: !quiet && regular, staleTime: 60 * 60_000, retry: false,
-    queryFn: async ({ signal }) => {
-      const response = await fetchWithAppSurface("/api/v1/cloudroom/time-in-app", { signal });
-      if (!response.ok) throw new Error("The days used are unavailable.");
-      return Object.keys((await response.json() as { days?: Record<string, number> }).days ?? {}).length;
-    },
-  });
+  const days = useDaysUsed(!quiet && regular);
   // While the budget or the days load, less important cards wait, so one never shows and then gives way.
   const first = useCard("build", quiet ? false : showing ? true : !regular || days.isError ? false
     : budget.left === null || days.data === undefined ? null : budget.left && days.data >= MIN_DAYS);

@@ -3,13 +3,13 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Keep going when Claude Code or Codex hits its plan limit. Runs on a mix of frontier models, paid with Cloud Credits.",
+  "description": "Keep going when Claude Code or Codex hits its plan limit. Runs on DeepSeek, Claude, GPT, and more, paid with Cloud Credits.",
   "engines": {
     "room": ">=0.0"
   },
   "room": {
     "name": "Cloudroom",
-    "description": "Keep going when Claude Code or Codex hits its plan limit. Runs on a mix of frontier models, paid with Cloud Credits.",
+    "description": "Keep going when Claude Code or Codex hits its plan limit. Runs on DeepSeek, Claude, GPT, and more, paid with Cloud Credits.",
     "branding": {
       "icon": "Cloud",
       "experimental_icons": {

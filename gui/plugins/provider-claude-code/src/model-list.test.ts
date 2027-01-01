@@ -39,12 +39,14 @@ const DISCOVERED_MODELS: ModelInfo[] = [
 ];
 
 const CURATED_MODELS = [
+  "claude-opus-5-6",
   "claude-opus-5-5[1m]",
   "claude-fable-5-2",
   "claude-fable-5-1",
   "claude-opus-5[1m]",
   "claude-opus-4-8[1m]",
   "claude-opus-4-7[1m]",
+  "claude-sonnet-5-6",
   "claude-sonnet-5",
 ];
 
@@ -65,12 +67,14 @@ describe("buildClaudeCodeModels", () => {
       "haiku",
     ]);
     expect(result.models.map((model) => model.displayName)).toEqual([
+      "Opus 5.6",
       "Opus 5.5 (1M)",
       "Fable 5.2",
       "Fable 5.1",
       "Opus 5 (1M)",
       "Opus 4.8 (1M)",
       "Opus 4.7 (1M)",
+      "Sonnet 5.6",
       "Sonnet 5",
       "Haiku 4.5",
     ]);
@@ -118,6 +122,25 @@ describe("buildClaudeCodeModels", () => {
         defaultReasoningEffort: "high",
       }),
     );
+  });
+
+  it("lists a version the catalog lacks above the older ones of its family", () => {
+    const found = (resolvedModel: string) => ({
+      value: resolvedModel,
+      resolvedModel,
+      displayName: resolvedModel,
+      description: "",
+    });
+    const { models } = buildClaudeCodeModels(
+      ["claude-opus-5-7", "claude-sonnet-5-5"].map(found),
+    );
+
+    expect(models.map((model) => model.model)).toEqual([
+      "claude-opus-5-7",
+      ...CURATED_MODELS.slice(0, -1),
+      "claude-sonnet-5-5",
+      "claude-sonnet-5",
+    ]);
   });
 
   it("prefers the discovered default model", () => {

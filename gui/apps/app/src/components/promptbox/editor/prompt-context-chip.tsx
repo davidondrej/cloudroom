@@ -7,6 +7,7 @@ import {
 } from "@tiptap/react";
 import {
   messageContextLine,
+  parsePageNote,
   type PromptDraftContext,
 } from "@cloudroom/client-core";
 import {
@@ -16,9 +17,12 @@ import {
 } from "@cloudroom/shared-ui/hover-card";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { PROMPT_MENTION_PILL_CLASS } from "@/components/promptbox/mentions/prompt-mention-display";
-import { MessageContextQuoteGlyph } from "@/components/thread/timeline/MessageContextChip";
+import {
+  messageContextHeading,
+  MessageContextLabel,
+} from "@/components/thread/timeline/MessageContextChip";
 
-/** The draft's reply texts, so a reply chip can show its message. */
+/** The full texts behind the draft's chips: quoted messages and page notes. */
 export const PromptDraftContextsContext = createContext<
   readonly PromptDraftContext[] | undefined
 >(undefined);
@@ -30,8 +34,6 @@ function PromptContextChipNodeView({ node, selected }: NodeViewProps) {
   const number = /#(\d+)/u.exec(label)?.[1];
   // "[message #11 - 9 words]" reads as "message #11 · 9 words".
   const heading = label.replace(/^\[|\]$/gu, "").replace(" - ", " · ");
-  const excerpt =
-    text?.replace(/\s+/gu, " ").trim() ?? heading.replace(/^m/u, "M");
 
   return (
     <NodeViewWrapper
@@ -46,11 +48,10 @@ function PromptContextChipNodeView({ node, selected }: NodeViewProps) {
       <HoverCard openDelay={250} closeDelay={80}>
         <HoverCardTrigger asChild>
           <span className="inline-flex min-w-0 items-baseline gap-1.5">
-            <MessageContextQuoteGlyph />
-            <span className="truncate italic">{excerpt}</span>
-            {number && text ? (
-              <span className="shrink-0 text-muted-foreground">#{number}</span>
-            ) : null}
+            <MessageContextLabel
+              messageNumber={number && text ? Number(number) : null}
+              text={text ?? heading.replace(/^./u, (first) => first.toUpperCase())}
+            />
           </span>
         </HoverCardTrigger>
         {text ? (
@@ -60,7 +61,9 @@ function PromptContextChipNodeView({ node, selected }: NodeViewProps) {
             className="w-[min(28rem,90vw)] p-3"
           >
             <div className="mb-1 text-[11px] text-muted-foreground">
-              Replying to {heading}
+              {parsePageNote(text)
+                ? messageContextHeading({ messageNumber: null, text })
+                : `Replying to ${heading}`}
             </div>
             <div className="max-h-64 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed">
               {text}
@@ -72,7 +75,7 @@ function PromptContextChipNodeView({ node, selected }: NodeViewProps) {
   );
 }
 
-/** A reply chip: shows `<context> [message #7 - 494 words] </context>` as the message's first words. */
+/** Shows `<context> [message #7 - 494 words] </context>` as the message's first words, and a page note as its comment or name. */
 export const PromptContextExtension = Node.create({
   name: "promptContext",
   group: "inline",

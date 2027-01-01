@@ -5,7 +5,7 @@ import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { COMPUTER_TITLE } from "@cloudroom/domain/computer-name";
 import { ApiError } from "../../errors.js";
 import { CloudroomClient, CloudroomError } from "./client.js";
-import { checkPreviewsNow, helperDevice, helperRunning, helperThreads, macAccess, previewStatus, previewsSetUp, setupPreviews, syncRelayLine } from "./previews.js";
+import { checkPreviewsNow, helperConfig, helperDevice, helperRunning, helperThreads, macAccess, previewStatus, previewsSetUp, setupPreviews, syncRelayLine } from "./previews.js";
 import { movedRepos, refreshProjectRemote } from "./project-copy.js";
 import { HOSTED_WEBSITE, publicError, type Capabilities, type CloudroomAccount, type Storage } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
@@ -16,7 +16,7 @@ import { bindings, recentSandboxProject } from "./store.js";
 import { syncStatus } from "./sync.js";
 import { clearUnsentMinutes, markMinutesSent, unsentMinutes } from "./time-in-app.js";
 
-export const HELPER_NOT_STARTED = `${COMPUTER_TITLE} access couldn't start on this computer. Open Cloudroom Settings → ${COMPUTER_TITLE} access to see why.`;
+export const HELPER_NOT_STARTED = `${COMPUTER_TITLE} access couldn't start on this computer. Open Cloudroom Settings → Account to see why.`;
 
 export interface StatusPreviewHooks {
   syncLogins: () => Promise<void>;
@@ -224,11 +224,20 @@ export class CloudStatusPreviews {
   ensurePreviews(capabilities: Capabilities): Promise<void> | undefined {
     if (!capabilities.previews || this.rt.stopped || this.previewSetupEpoch === this.rt.epoch || Date.now() < this.previewRetryAt) return;
     const epoch = this.rt.epoch;
+    const periodic = this.previewRetryAt !== 0;
     this.previewSetupEpoch = epoch;
     this.previewRetryAt = Date.now() + 30_000;
     return this.rt.changeConnection(async () => {
       if (this.rt.stopped || epoch !== this.rt.epoch) return;
-      await setupPreviews(this.rt.host.deps, (await this.rt.savedConnection())?.account?.id);
+      const { deps } = this.rt.host;
+      const account = (await this.rt.savedConnection())?.account?.id;
+      // On Windows even a hidden Python launch flashes the busy cursor. Keep retrying an incomplete setup.
+      if (process.platform === "win32" && periodic && !this.previewIssue && await helperRunning(deps)) {
+        const config = await helperConfig(deps).catch(() => null);
+        if (config?.device && (!account || config.computer || (await macAccess(deps) ?? "off") === "off")) return;
+      }
+      if (this.rt.stopped || epoch !== this.rt.epoch) return;
+      await setupPreviews(deps, account);
       if (epoch === this.rt.epoch) { this.previewIssue = null; this.previewFailures = 0; }
     }).catch(async (error: unknown) => {
       if (epoch !== this.rt.epoch) return;
@@ -279,7 +288,7 @@ export class CloudStatusPreviews {
           steer: capabilities?.steer ?? false, rewind: capabilities?.rewind ?? false, attachments: capabilities?.attachments ?? false,
           compact: capabilities?.compact ?? false, queue_edit: capabilities?.queue_edit ?? false, queue_cancel: capabilities?.queue_cancel ?? false,
           queue_reorder: capabilities?.queue_reorder ?? false, error: null, cloudQueue: this.rt.sandboxes.cloudQueue(), cloudQueueAt: this.rt.sandboxes.cloudQueueAt(), cloudCapacity: this.rt.sandboxes.cloudCapacity(), cloudLimit: this.rt.sandboxes.cloudLimit(), cloudPaused: this.rt.sandboxes.cloudPaused(), usedCloud: lastCloudAt !== null, lastCloudAt, recentThreads,
-          plan: this.rt.sandboxes.currentPlan(), failedRenewal: this.rt.sandboxes.failedRenewal(), planUsage: this.rt.sandboxes.planUsage(), burning: this.rt.sandboxes.creditBurn(), deepapi: this.rt.sandboxes.deepapiState(), skillsOwnedBy,
+          plan: this.rt.sandboxes.currentPlan(), failedRenewal: this.rt.sandboxes.failedRenewal(), graceUntil: this.rt.sandboxes.graceUntil(), planUsage: this.rt.sandboxes.planUsage(), lockedModels: this.rt.sandboxes.lockedModels(), burning: this.rt.sandboxes.creditBurn(), deepapi: this.rt.sandboxes.deepapiState(), skillsOwnedBy,
         };
       }
       const connection = await this.rt.connection();

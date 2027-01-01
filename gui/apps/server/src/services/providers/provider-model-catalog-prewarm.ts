@@ -1,4 +1,4 @@
-import { getHost } from "@cloudroom/db";
+import { getAppSettings, getHost } from "@cloudroom/db";
 import type { LoggedWorkSessionDeps } from "../../types.js";
 import { runtimeErrorLogFields } from "../lib/error-log-fields.js";
 import { listSystemProviderInfosForHost } from "../system/execution-options.js";
@@ -78,8 +78,9 @@ export function installProviderModelCatalogPrewarm(
     }
     const providers = await listSystemProviderInfosForHost(deps, hostId);
     const defaultProviderId = deps.providerRegistry.getUserDefaultProviderId();
+    const removed = new Set(getAppSettings(deps.db).hiddenProviderIds);
     const queue = providers
-      .filter((provider) => provider.available)
+      .filter((provider) => provider.available && !removed.has(provider.id))
       .sort(
         (left, right) =>
           Number(right.id === defaultProviderId) -

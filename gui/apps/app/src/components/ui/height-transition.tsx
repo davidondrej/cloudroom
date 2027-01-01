@@ -218,9 +218,11 @@ export function HeightTransition({
 
 export function AutoHeightContainer({
   children,
+  disabled = false,
   snapRevision,
 }: {
   children: ReactNode;
+  disabled?: boolean;
   snapRevision?: string;
 }) {
   const isCoarse = usePointerCoarse();
@@ -237,7 +239,14 @@ export function AutoHeightContainer({
   useLayoutEffect(() => {
     const wrapper = wrapperRef.current;
     const inner = innerRef.current;
-    if (!wrapper || !inner || typeof ResizeObserver === "undefined") return;
+    if (!wrapper || !inner) return;
+    if (disabled) {
+      wrapper.style.height = "";
+      wrapper.style.transitionDuration = "";
+      snapNowRef.current = null;
+      return;
+    }
+    if (typeof ResizeObserver === "undefined") return;
     wrapper.style.height = `${inner.offsetHeight}px`;
     const observer = attachHeightObserver({
       wrapper,
@@ -251,22 +260,26 @@ export function AutoHeightContainer({
       snapNowRef.current = null;
       observer.dispose();
     };
-  }, [store]);
+  }, [disabled, store]);
 
   useLayoutEffect(() => {
-    if (prevRevisionRef.current === snapRevision) return;
+    if (disabled || prevRevisionRef.current === snapRevision) return;
     prevRevisionRef.current = snapRevision;
     snapNowRef.current?.();
-  }, [snapRevision]);
+  }, [disabled, snapRevision]);
 
   return (
     <div
       ref={wrapperRef}
-      style={{
-        overflowX: "visible",
-        overflowY: "clip",
-        transition: `height ${durationMs}ms ${EASE_CURVE}`,
-      }}
+      style={
+        disabled
+          ? undefined
+          : {
+              overflowX: "visible",
+              overflowY: "clip",
+              transition: `height ${durationMs}ms ${EASE_CURVE}`,
+            }
+      }
     >
       <div ref={innerRef} style={{ display: "flow-root" }}>
         {children}

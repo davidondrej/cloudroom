@@ -1032,6 +1032,55 @@ describe("dispatch hooks and the no-hook path", () => {
 });
 
 describe("message.dispatch hooks on the queue drain", () => {
+  it.each(["agent", "user", "system"] as const)(
+    "keeps the %s sender when a plugin releases a thread start (#4908)",
+    async (initiator) => {
+      await withTestHarness(async (harness) => {
+        const { environment, thread: parent } = seedRunnableThread(harness, {
+          hostId: "host-held-start",
+          status: "idle",
+        });
+        const startedOnBehalfOf =
+          initiator === "user"
+            ? null
+            : { initiator, senderThreadId: parent.id };
+        const seen: unknown[] = [];
+        installHooks({
+          "message.dispatch": [
+            {
+              pluginId: "audit",
+              handler: ({ initiator, senderThreadId, queuedMessage }) => {
+                seen.push({ initiator, senderThreadId });
+                return queuedMessage === null
+                  ? { action: "wait", reason: "Checking" }
+                  : { action: "proceed" };
+              },
+            },
+          ],
+        });
+        const created = await createThreadFromRequest(harness.deps, {
+          environment: { type: "reuse", environmentId: environment.id },
+          input: textInput("Run the task"),
+          origin: "cli",
+          parentThreadId: parent.id,
+          projectId: parent.projectId,
+          providerId: "codex",
+          startedOnBehalfOf,
+        });
+
+        await runQueuedMessageDispatch(harness.deps, {
+          kind: "plugin-recheck",
+        });
+        await expectStartedWith(harness, created.id, "Run the task");
+        const expected = startedOnBehalfOf ?? {
+          initiator: "user",
+          senderThreadId: null,
+        };
+        expect(seen).toEqual([expected, expected]);
+      });
+    },
+  );
+
   it("uses the durable plugin wait after submission data expires", async () => {
     await withTestHarness(async (harness) => {
       const seen: unknown[] = [];

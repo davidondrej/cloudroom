@@ -6,8 +6,8 @@ import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import { projectRecords } from "../../src/services/cloudroom/events.js";
 import { acceptGpuOffer, gpuOffer } from "../../src/services/cloudroom/gpu-offer.js";
 import { GpuApprovals } from "../../src/services/cloudroom/gpu.js";
-import type { PluginInteractionResult } from "../../src/services/interactions/pending-interactions.js";
-import { seedHostSession, seedProjectWithSource } from "../helpers/seed.js";
+import { PendingInteractionLifecycle, type PluginInteractionResult } from "../../src/services/interactions/pending-interactions.js";
+import { seedHostSession, seedProjectWithSource, seedThreadFixture, seedThreadRuntimeState } from "../helpers/seed.js";
 import { createTestAppHarness, type TestAppHarness } from "../helpers/test-app.js";
 
 // The GPU approval card (docs/scopes/gpus.md). A Cloud agent controls its sandbox, so Core's `gpu_request` record may
@@ -31,7 +31,7 @@ it("shows a Cloud thread's card from the website, not from Core's record, and ap
   approvals.follow("thr_cloud", record({ ...card(500), payload: { ...card(500).payload, gpu: "1x RTX 4000 20 GB", count: 1 } }));
   await vi.waitFor(() => expect(calls).toHaveLength(2));
   expect(calls[0]).toEqual({ card: id });
-  expect(shown).toEqual([card(320_000).payload]);
+  expect(shown).toEqual([{ ...card(320_000).payload, id }]);
   expect(calls[1]).toEqual({ decide: { id, approve: true, max_credits: 320_000 } });
 });
 
@@ -75,7 +75,7 @@ it("answers a Local thread's card with that card's limit, and a dismissal denies
   const dismissed = harness(async () => ({ status: "stopped" }), { outcome: "cancelled", reason: "user" });
   dismissed.approvals.show("thr_local", card(9_000));
   await vi.waitFor(() => expect(dismissed.calls).toEqual([{ decide: { id, approve: false, max_credits: 9_000 } }]));
-  expect(dismissed.shown).toEqual([card(9_000).payload]);
+  expect(dismissed.shown).toEqual([{ ...card(9_000).payload, id }]);
 });
 
 it("closes a card whose request stopped waiting, never as a Deny, and keeps it through an outage", async () => {
@@ -115,23 +115,25 @@ it("shows a Cloud thread's sandbox resize card from the website and approves the
     id, title: "Resize sandbox to 8 vCPU / 16 GB RAM",
     payload: { from_vcpus: 4, from_memory_gb: 8, target_vcpus: 8, target_memory_gb: 16, target_memory_mib: 16384, extra_ram_credits_per_hour: 600, credits_left: 50_000, reason: "Build OOMed" },
   };
-  const pendingInteractions = { requestPluginInteraction: async (args: { rendererId: string; payload: unknown }) => { shown.push(args); return { outcome: "submitted", value: { approve: true } } as PluginInteractionResult; } };
+  const pendingInteractions = { requestPluginInteraction: async (args: { rendererId: string; payload: unknown; signal: AbortSignal }) => { shown.push(args); return (args.signal.aborted ? { outcome: "cancelled", reason: "request-aborted" } : { outcome: "submitted", value: { approve: true } }) as PluginInteractionResult; } };
   let failOnce = true;
   const approvals = new GpuApprovals(
     { pendingInteractions: pendingInteractions as never },
     async () => ({}),
     async (body) => {
+      // The minute's check lands while the resize applies, so nothing waits then. The failed try still brings the card back.
+      if (body.check) return { pending: false };
       resizeCalls.push(body);
       if (body.card) return { approval: resizeCard };
-      if (failOnce) { failOnce = false; throw new Error("Turn still finishing"); }
+      if (failOnce) { failOnce = false; await approvals.recheck(); throw new Error("Turn still finishing"); }
       return { status: "applied" };
     },
   );
   approvals.followResize("thr_cloud", { sequence: 8, session_id: "cr_session", kind: "sandbox_resize_request", data: { id, target_vcpus: 4 } as never, timestamp_ms: Date.now() });
   await vi.waitFor(() => expect(resizeCalls).toHaveLength(4));
   expect(resizeCalls[0]).toEqual({ card: id });
-  expect(shown[0]).toEqual(expect.objectContaining({ rendererId: "sandbox-resize-approval", payload: resizeCard.payload }));
-  expect(shown[1]).toEqual(expect.objectContaining({ rendererId: "sandbox-resize-approval", payload: { ...resizeCard.payload, error: "Turn still finishing" } }));
+  expect(shown[0]).toEqual(expect.objectContaining({ rendererId: "sandbox-resize-approval", payload: { ...resizeCard.payload, id } }));
+  expect(shown[1]).toEqual(expect.objectContaining({ rendererId: "sandbox-resize-approval", payload: { ...resizeCard.payload, id, error: "Turn still finishing" } }));
   expect(resizeCalls[1]).toEqual({ decide: { id, approve: true, target_vcpus: 8, target_memory_mib: 16384 } });
   expect(resizeCalls[3]).toEqual({ decide: { id, approve: true, target_vcpus: 8, target_memory_mib: 16384 } });
 });
@@ -178,6 +180,32 @@ it("judges a slow command by its own turn's words, never by older ones", async (
   expect(asked.mock.calls).toEqual([[{ thread: threadId, command: "python main.py", said: "Training the classifier." }]]);
 });
 
+it("skips GPU offers on shared-sandbox threads whose Core runs under the parent thread", async () => {
+  const { threadId, turn, run, asked, sandboxes } = await slowThread();
+  app.db.update(cloudroomThreads).set({ coreUrl: "sandbox:thr_parent" }).where(eq(cloudroomThreads.threadId, threadId)).run();
+  turn();
+  const job = run("blender -b film.blend -a");
+  const gpuSpy = vi.spyOn(sandboxes, "gpu");
+  expect(await gpuOffer(app.deps, job)).toBeNull();
+  expect(asked).not.toHaveBeenCalled();
+  await expect(acceptGpuOffer(app.deps, job)).rejects.toThrow("This GPU offer is no longer available.");
+  expect(gpuSpy).not.toHaveBeenCalled();
+});
+
+it("offers a GPU for inference in the sandbox but skips the same job on the user's computer", async () => {
+  const { turn, run, end, asked } = await slowThread();
+  turn();
+  const command = "python inference.py --model llama --prompt 'Explain room-cli mac run'";
+  const mac = run(`room-cli mac run "${command}"`);
+  expect(await gpuOffer(app.deps, mac)).toBeNull();
+  expect(await gpuOffer(app.deps, run(`FOO="a b" room-cli local run "${command}"`))).toBeNull();
+  end(mac, 6);
+  const cloud = run(command);
+  expect(await gpuOffer(app.deps, { ...cloud, early: true })).toBeNull();
+  expect(asked).not.toHaveBeenCalled();
+  expect(await gpuOffer(app.deps, cloud)).toMatchObject({ label: "50x faster on a GPU" });
+});
+
 it("judges a background job by its real command, not only by the agent's name for it", async () => {
   const { threadId, turn, say, run, asked } = await slowThread();
   turn(); say("On it."); const job = run("whisper talk.mp3", "Write down the interview");
@@ -220,4 +248,58 @@ it.each(["card", "approved budget"])("stops the GPU and says why when the agent 
   if (card) await click; else await expect(click).rejects.toThrow(problem);
   if (card) await vi.waitFor(() => expect(app.db.select().from(events).where(eq(events.type, "system/error")).all().map((row) => JSON.parse(row.data).detail)).toEqual([problem]));
   expect(calls).toEqual([["start"], ...(card ? ["approve"] : []), ["stop", id]]);
+});
+
+it("does not report the GPU as stopped when stop returns a non-zero exit_code", async () => {
+  const { turn, run, sandboxes } = await slowThread();
+  turn(); const job = run("blender -b a.blend -a"); await gpuOffer(app.deps, job);
+  vi.spyOn(sandboxes, "gpu").mockImplementation(async ({ argv }) =>
+    Array.isArray(argv) && argv[0] === "stop"
+      ? { output: "GPUs are briefly unavailable.\n", exit_code: 1 }
+      : { output: "", exit_code: 0, next: { argv: ["wait", id] } });
+  vi.spyOn(cloudroom(app.deps), "control").mockRejectedValue(new Error("offline"));
+  await expect(acceptGpuOffer(app.deps, job)).rejects.toThrow("Your agent couldn't be reached, so the GPU will stop by itself once it sits idle. Send it a message to go on.");
+});
+
+// Production, 2026-12-28: the GPU sold out between the card and the click. The card closed, and nobody heard why.
+it.each([false, true])("brings the card back with the error while it still waits, then tells a Local agent why the GPU didn't start (heard: %s)", async (heard) => {
+  app = await createTestAppHarness();
+  const { thread, environment } = seedThreadFixture(app), { gpuApprovals, sandboxes } = cloudroom(app.deps), cards = app.deps.pendingInteractions;
+  seedThreadRuntimeState(app.deps, { environmentId: environment.id, threadId: thread.id, providerThreadId: "native" });
+  const open = () => cards.listPendingThreadInteractions(thread.id), errors = ["The website can't be reached.", "The GPU could not start: out of stock."];
+  vi.spyOn(sandboxes, "gpu").mockImplementation(async ({ decide, check }) => {
+    if (decide) throw new Error(errors.shift());
+    return check ? { pending: false, heard } : errors.length ? { approval: card(9_000) } : {};
+  });
+  const approve = () => cards.respondToInteraction({ threadId: thread.id, interactionId: open()[0]!.id, value: { approve: true } });
+  gpuApprovals.show(thread.id, card(9_000));
+  approve();
+  await vi.waitFor(() => expect(open()[0]?.payload).toMatchObject({ data: { error: "The website can't be reached." } }));
+  vi.useFakeTimers({ toFake: ["setTimeout"] });
+  approve();
+  await vi.advanceTimersByTimeAsync(10_000);
+  vi.useRealTimers();
+  const notes = () => app.db.select().from(events).where(eq(events.type, "client/turn/requested")).all().map((row) => JSON.parse(row.data)).filter((data) => data.initiator === "system");
+  if (heard) await new Promise((resolve) => setTimeout(resolve, 100));
+  await vi.waitFor(() => expect(notes().map((data) => data.input[0].text)).toEqual(heard ? [] : ["[Cloudroom] The GPU could not start: out of stock."]));
+  expect(open()).toEqual([]);
+});
+
+it("waits while another card is open, and comes back after the app quits or crashes", async () => {
+  const { threadId, sandboxes } = await slowThread(), cards = app.deps.pendingInteractions;
+  vi.spyOn(sandboxes, "gpu").mockResolvedValue({ approval: card(9_000) });
+  const open = () => cards.listPendingThreadInteractions(threadId).map(({ origin }) => (origin as { pluginId: string }).pluginId);
+  const other = new AbortController();
+  void cards.requestPluginInteraction({ pluginId: "secrets", rendererId: "secret-request", threadId, title: "Key?", payload: {}, timeoutMs: 60_000, signal: other.signal });
+  cloudroom(app.deps).gpuApprovals.follow(threadId, record({ id }));
+  await vi.waitFor(() => expect(sandboxes.gpu).toHaveBeenCalled());
+  expect(open()).toEqual(["secrets"]);
+  other.abort();
+  await vi.waitFor(() => expect(open()).toEqual(["gpu"]), 5_000);
+  for (const close of [() => cards.interruptPluginInteractions("gpu"), () => new PendingInteractionLifecycle(app.deps).start()]) {
+    close();
+    expect(open()).toEqual([]);
+    new GpuApprovals(app.deps, (body) => sandboxes.gpu(body)).reopen();
+    await vi.waitFor(() => expect(open()).toEqual(["gpu"]));
+  }
 });

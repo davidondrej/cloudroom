@@ -14,7 +14,11 @@ import { requirePublicThread } from "../../services/lib/entity-lookup.js";
 import { noteRoomCliStart } from "../../services/system/agent-starts.js";
 import { requireChildThreadsConfirmation } from "../../services/threads/child-thread-confirmation.js";
 import { listThreadWithDescendants } from "../../services/threads/thread-archive.js";
-import { createThreadOnce } from "../../services/threads/thread-create.js";
+import { startFreshThread } from "../../services/threads/fresh-thread.js";
+import {
+  createThreadOnce,
+  type CreatedThread,
+} from "../../services/threads/thread-create.js";
 import { createThreadForkFromRequest } from "../../services/threads/thread-fork.js";
 import { deleteThreadOnMac } from "../../services/threads/thread-lifecycle.js";
 import { assertValidParentThread } from "../../services/threads/thread-parent.js";
@@ -40,10 +44,10 @@ export function registerThreadMutationRoutes(
       assertThreadSectionExists(deps, payload.sectionId);
     }
 
-    const created = await createThreadOnce(deps, {
-      ...payload,
-      origin: payload.origin,
-    });
+    const request = { ...payload, origin: payload.origin };
+    const created: CreatedThread = payload.continuesThreadId
+      ? await startFreshThread(deps, payload.continuesThreadId, request)
+      : await createThreadOnce(deps, request);
     if (payload.origin === "cli") {
       noteRoomCliStart(deps.db, created);
     }

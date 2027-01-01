@@ -1,12 +1,15 @@
 declare module "ws" {
   import { EventEmitter } from "node:events";
   import type { IncomingMessage } from "node:http";
+  import type { LookupFunction } from "node:net";
   import type { Duplex } from "node:stream";
 
   export type RawData = Buffer | ArrayBuffer | Buffer[];
 
   export interface ClientOptions {
     headers?: Record<string, string>;
+    lookup?: LookupFunction;
+    maxPayload?: number;
   }
 
   export class WebSocket extends EventEmitter {

@@ -836,8 +836,9 @@ impl Previews {
         drop(checked_in);
         if setup.tunnel {
             // Core counts page loads on every read of a tunnel, so a helper may keep one for a browser connection's next
-            // requests. Older Cores count only a tunnel's first request (#2428).
-            return Ok(json!({"tunnel":true,"reuse":true}));
+            // requests. Older Cores count only a tunnel's first request (#2428). `reasons`: a report may say why a tunnel
+            // failed after "Tunnel unavailable: " (#3896); older Cores refuse that report.
+            return Ok(json!({"tunnel":true,"reuse":true,"reasons":true}));
         }
         let text = fs::read_to_string(&setup.host_key_file)?;
         let host_key = text
@@ -896,6 +897,11 @@ impl Previews {
                     "Local preview port unavailable",
                 ]
                 .contains(&s.as_str())
+                    // The stage a tunnel failed at, such as the HTTP status it got (#3896): a short plain line.
+                    && !s.strip_prefix("Tunnel unavailable: ").is_some_and(|why| {
+                        (1..=120).contains(&why.len())
+                            && why.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+                    })
             })
         {
             return Err(conflict("Invalid preview status"));
@@ -1038,7 +1044,9 @@ pub fn routes() -> Router<Arc<crate::session::Manager>> {
         .route("/v1/previews/{port}", get(status).delete(close))
         .route("/v1/previews/{port}/tunnel", get(tunnel))
 }
-/// Sandbox previews: after `101 Switching Protocols`, raw bytes flow between the Mac and 127.0.0.1:PORT.
+/// Sandbox previews: after `101 Switching Protocols`, raw bytes flow between the Mac and 127.0.0.1:PORT. With
+/// `Sec-WebSocket-Key`, as from the relay in front of a user's VPS that carries only WebSocket messages (#1798), the
+/// same bytes ride in binary WebSocket messages, as terminals do.
 async fn tunnel(
     State(m): State<Arc<crate::session::Manager>>,
     RoutePath(port): RoutePath<u16>,
@@ -1046,7 +1054,7 @@ async fn tunnel(
     mut request: Request,
 ) -> Result<Response> {
     // Some sandbox proxies relay bytes only after a WebSocket handshake, so `websocket` names the same raw tunnel.
-    // No WebSocket frames follow either way.
+    // Without Sec-WebSocket-Key no WebSocket frames follow.
     let protocol = match request
         .headers()
         .get(header::UPGRADE)
@@ -1061,35 +1069,99 @@ async fn tunnel(
             ));
         }
     };
-    let mut upstream = m.previews.connect(port, &input.device).await?;
+    let accept = (request.headers().get("sec-websocket-key"))
+        .filter(|_| protocol == "websocket")
+        .and_then(|key| key.to_str().ok())
+        .map(|key| crate::runtime::terminal::ws_accept(key.trim()));
+    let switching = |accept: Option<String>| {
+        let response = Response::builder()
+            .status(StatusCode::SWITCHING_PROTOCOLS)
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, protocol);
+        match accept {
+            Some(accept) => response.header("sec-websocket-accept", accept),
+            None => response,
+        }
+        .body(Body::empty())
+        .unwrap()
+    };
+    let mut upstream = match m.previews.connect(port, &input.device).await {
+        // The relay answered the Mac's handshake itself, so an HTTP error never reaches it: the tunnel opens and closes at
+        // once with 4000 + the status, 4409 when nothing listens on the port.
+        Err(Failure(status, message)) if accept.is_some() => {
+            let upgrade = hyper::upgrade::on(&mut request);
+            tokio::spawn(async move {
+                if let Ok(Ok(upgraded)) =
+                    tokio::time::timeout(Duration::from_secs(10), upgrade).await
+                {
+                    let (_, mac) =
+                        crate::runtime::terminal::websocket(hyper_util::rt::TokioIo::new(upgraded));
+                    mac.close(4000 + status.as_u16(), &message).await;
+                }
+            });
+            return Ok(switching(accept));
+        }
+        connected => connected?,
+    };
     let upgrade = hyper::upgrade::on(&mut request);
     let previews = m.previews.clone();
+    let framed = accept.is_some();
     let task = tokio::spawn(async move {
-        if let Ok(upgraded) = upgrade.await {
-            let (mut mac_read, mut mac_write) =
-                tokio::io::split(hyper_util::rt::TokioIo::new(upgraded));
-            let (mut app_read, mut app_write) = upstream.split();
-            // The Mac keeps a tunnel for its browser connection's next requests (#2428), so any read may start one.
+        let Ok(upgraded) = upgrade.await else {
+            return;
+        };
+        let upgraded = hyper_util::rt::TokioIo::new(upgraded);
+        let (mut app_read, mut app_write) = upstream.split();
+        // The Mac keeps a tunnel for its browser connection's next requests (#2428), so any read may start one.
+        let counted = |bytes: &[u8]| {
+            if page_request(bytes) {
+                (previews.active).store(crate::observability::now_ms(), Ordering::Relaxed);
+            }
+        };
+        if framed {
+            let (mut mac_read, mac_write) = crate::runtime::terminal::websocket(upgraded);
             let requests = async {
-                let mut chunk = vec![0; 8192];
-                while let Ok(read @ 1..) = mac_read.read(&mut chunk).await {
-                    if page_request(&chunk[..read]) {
-                        previews
-                            .active
-                            .store(crate::observability::now_ms(), Ordering::Relaxed);
-                    }
+                let mut chunk = vec![0; 64 * 1024];
+                while let Ok(read @ 1..) = mac_read.read_some(&mut chunk).await {
+                    counted(&chunk[..read]);
                     if app_write.write_all(&chunk[..read]).await.is_err() {
                         break;
                     }
                 }
                 let _ = app_write.shutdown().await;
             };
+            // One message per read, well under Cloudflare's 1 MiB. A relay that stops reading for 30 s ends the tunnel.
             let answers = async {
-                let _ = tokio::io::copy(&mut app_read, &mut mac_write).await;
-                let _ = mac_write.shutdown().await;
+                let mut chunk = vec![0; 64 * 1024];
+                while let Ok(read @ 1..) = app_read.read(&mut chunk).await {
+                    if mac_write.write_ws(0x2, &chunk[..read]).await.is_err() {
+                        break;
+                    }
+                }
             };
-            tokio::join!(requests, answers);
+            // Either side's close ends both: the relay passes no half-close on.
+            tokio::select! {
+                _ = requests => {}
+                _ = answers => {}
+            }
+            return mac_write.close(1000, "").await;
         }
+        let (mut mac_read, mut mac_write) = tokio::io::split(upgraded);
+        let requests = async {
+            let mut chunk = vec![0; 8192];
+            while let Ok(read @ 1..) = mac_read.read(&mut chunk).await {
+                counted(&chunk[..read]);
+                if app_write.write_all(&chunk[..read]).await.is_err() {
+                    break;
+                }
+            }
+            let _ = app_write.shutdown().await;
+        };
+        let answers = async {
+            let _ = tokio::io::copy(&mut app_read, &mut mac_write).await;
+            let _ = mac_write.shutdown().await;
+        };
+        tokio::join!(requests, answers);
     });
     let live = Live {
         port,
@@ -1107,12 +1179,7 @@ async fn tunnel(
             "Preview or device changed; refresh before connecting",
         ));
     }
-    Ok(Response::builder()
-        .status(StatusCode::SWITCHING_PROTOCOLS)
-        .header(header::CONNECTION, "upgrade")
-        .header(header::UPGRADE, protocol)
-        .body(Body::empty())
-        .unwrap())
+    Ok(switching(accept))
 }
 /// A browser's page load or its own API call. Assets, WebSockets and the Mac helper's health checks
 /// (they send no Sec-Fetch headers) don't count.

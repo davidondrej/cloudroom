@@ -69,6 +69,7 @@ const schema = z.object({
   verification_url: signInUrl.nullable(),
   manual_url: signInUrl.nullable().optional(),
   installing_since: z.number().nullable().optional(),
+  install_download: z.object({ done_mb: z.number(), total_mb: z.number() }).nullable().optional(),
   host_id: z.string().optional(),
 });
 type Status = z.infer<typeof schema>;
@@ -134,6 +135,10 @@ async function request(
 }
 /** Sign-ins whose link came after Connect returned (Claude Code was still installing or starting); opened once it arrives. */
 const openWhenReady = new Set<string>();
+/** Cloud setup-token attempt currently in flight before its first response arrives. */
+let pendingCloudLoginId: string | null = null;
+/** In-flight Cloud setup-token attempts cancelled before returning, so they never open a stray browser tab. */
+const cancelledCloudLogins = new Set<string>();
 const SIGN_IN_OPEN_EVENT = "cloudroom:claude-sign-in-open";
 let unopenedSignInUrl: string | null = null;
 let openAttempt = 0;
@@ -177,13 +182,22 @@ function useUnopenedSignInUrl(): string | null {
   );
 }
 
-/** Cancels a pending Cloud Claude install/sign-in when leaving setup so it never opens a stray browser tab later. */
-export function cancelPendingClaudeSignIn(loginId: string | null | undefined) {
-  if (loginId) openWhenReady.delete(loginId);
+/** Cancels an in-progress Cloud Claude install or sign-in when leaving setup or picking another agent. */
+export function cancelPendingClaudeSignIn(loginId?: string | null): Promise<boolean> {
+  const pendingId = pendingCloudLoginId;
+  if (pendingId) {
+    pendingCloudLoginId = null;
+    cancelledCloudLogins.add(pendingId);
+  }
+  const ids = [...new Set([loginId, pendingId].filter((id): id is string => Boolean(id)))];
+  if (ids.length === 0) return Promise.resolve(false);
+  for (const id of ids) openWhenReady.delete(id);
   clearUnopenedSignInUrl();
-  void sdk.cloudroom
-    .claudeAuth({ action: "cancel", requestId: loginId || "setup" })
-    .catch(() => {});
+  return Promise.all(
+    ids.map((requestId) =>
+      sdk.cloudroom.claudeAuth({ action: "cancel", requestId }).catch(() => {}),
+    ),
+  ).then(() => true);
 }
 
 /** `quiet`: for screens open all day, like the composer. One check, then again only after a sign-in or 5 minutes
@@ -310,7 +324,7 @@ export function ClaudeConnectionButton({
   );
   if ((auth.isPending && !install.needsInstall && !startInstallOnOpen) || connected) return null;
   const showInstall = install.needsInstall || startInstallOnOpen;
-  const label = install.isInstalling
+  const label = install.isInstalling || auth.data?.installing_since
     ? "Installing…"
     : text ??
       (auth.data?.state === "waiting"
@@ -415,13 +429,26 @@ function useClaudeSignInFlow(target: ClaudeConnectionTarget, fresh = false) {
       // Sandboxes have no fallback, so its error must not hide why the token failed.
       let tokenError: unknown = null;
       if (isLogin && target.target === "cloud") {
+        pendingCloudLoginId = requestId;
         const result = await request(target, {
           action: "setup-token",
           requestId,
-        }).catch((error: unknown) => {
-          tokenError = error;
-          return null;
-        });
+        })
+          .catch((error: unknown) => {
+            tokenError = error;
+            return null;
+          })
+          .finally(() => {
+            if (pendingCloudLoginId === requestId) pendingCloudLoginId = null;
+          });
+        if (cancelledCloudLogins.delete(requestId)) {
+          if (result?.state === "waiting") {
+            await sdk.cloudroom
+              .claudeAuth({ action: "cancel", requestId: result.login_id ?? requestId })
+              .catch(() => {});
+          }
+          return { state: "missing", message: null, login_id: null, verification_url: null };
+        }
         if (result && result.state !== "error") return openSignIn(result);
         if (result) tokenError = new Error(result.message ?? "Claude sign-in failed.");
       }
@@ -622,7 +649,7 @@ export function ClaudeInlineSignIn({
       ) : state === "waiting" && auth.data?.installing_since ? (
         <div className="flex flex-col gap-2">
           <div className="max-w-xs text-xs">
-            <InstallProgress since={auth.data.installing_since} />
+            <InstallProgress since={auth.data.installing_since} download={auth.data.install_download} />
           </div>
           <div>
             <Button
@@ -914,7 +941,7 @@ export function ClaudeConnectionPanel({
       )}
       {state === "waiting" && auth.data?.installing_since ? (
         <>
-          <InstallProgress since={auth.data.installing_since} />
+          <InstallProgress since={auth.data.installing_since} download={auth.data.install_download} />
           <Button
             variant="ghost"
             size="sm"
@@ -1102,16 +1129,20 @@ export function useInstallPercent(since: number | null | undefined): number | nu
   return since ? installPercent(since, now) : null;
 }
 
-/** A CLI install shows itself: Claude Code before Cloud sign-in, or `label` in a thread's missing-CLI row (ADR 20261111-123959). */
-export function InstallProgress({ since, label = "Installing Claude Code" }: { since: number; label?: string }) {
+/** After this long, an install says it's slow and that nobody has to wait for it. */
+const SLOW_INSTALL_S = 90;
+/** A CLI install shows itself: Claude Code before Cloud sign-in, or `label` in a thread's missing-CLI row (ADR 20261111-123959).
+ *  With `download`, the bar follows the real download instead of the time. */
+export function InstallProgress({ since, label = "Installing Claude Code", download }: { since: number; label?: string; download?: Status["install_download"] }) {
   const now = useTicking(since);
-  const percent = installPercent(since, now);
+  const activeDownload = download && download.total_mb > 0 ? download : null;
+  const percent = activeDownload ? Math.min(95, Math.max(0, Math.round((95 * activeDownload.done_mb) / activeDownload.total_mb))) : installPercent(since, now);
   const seconds = Math.max(0, Math.floor((now - since) / 1000));
   return (
     <div className="space-y-1.5">
       <p className="flex justify-between text-muted-foreground">
         <span>{label}</span>
-        <span className="tabular-nums">{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, "0")}</span>
+        <span className="tabular-nums">{activeDownload ? `${activeDownload.done_mb} of ${activeDownload.total_mb} MB · ` : null}{Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, "0")}</span>
       </p>
       <div role="progressbar" aria-label={label} className="h-1 overflow-hidden rounded-full bg-muted">
         <div
@@ -1119,6 +1150,9 @@ export function InstallProgress({ since, label = "Installing Claude Code" }: { s
           style={{ width: `${percent}%` }}
         />
       </div>
+      {activeDownload && seconds >= SLOW_INSTALL_S && (
+        <p className="text-muted-foreground">Slow connection. You don't have to wait: connect another agent now, and this keeps installing.</p>
+      )}
     </div>
   );
 }

@@ -107,6 +107,11 @@ reversed. Shift+Enter inserts a newline. On coarse-pointer touch devices, the
 software-keyboard Return path inserts a newline. iPadOS WebKit preserves these
 Enter shortcuts for a connected Magic Keyboard.
 
+Settings → General → Time zone (`timeZone`) follows this computer until you pick
+one. Agents write times in it, and loops on My time move with it.
+`room-cli settings general timeZone` shows it. Add a name like `Asia/Bangkok` to
+change it, or `null` to follow this computer again.
+
 The `streamerMode` setting defaults to false. Turn it on to cover API keys, emails,
 IP addresses, and the user's own "Also hide" list on screen during a recording or
 a screen share. It belongs to the optional Streamer mode plugin: turning it on
@@ -123,7 +128,7 @@ branches cloudroom creates after the change.
 
   room-cli settings show
   room-cli settings ai-services
-  room-cli settings general <key> <value>
+  room-cli settings general <key> [value]
   room-cli settings completed-turns [collapse|flat|default]
   room-cli settings experiment <key> <value>
   room-cli settings usage [--machine <id-or-name>]
@@ -139,7 +144,7 @@ settings (`ROOM_INFERENCE`, `ROOM_INFERENCE_FALLBACK`, `ROOM_TRANSCRIPTION`, set
 `<service>/<model>`.
 
 `room-cli settings general` accepts any key from `generalSettings` in
-`room-cli settings show`. Boolean preferences take `true`, `false`, `on`, or `off`,
+`room-cli settings show`. Without a value, it prints the current one. Boolean preferences take `true`, `false`, `on`, or `off`,
 and `null` clears a preference that can be unset.
 
 `room-cli settings completed-turns` shows or sets how finished turns render across

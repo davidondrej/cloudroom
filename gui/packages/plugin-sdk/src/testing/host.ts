@@ -36,6 +36,7 @@ export interface ExperimentalCreateHostEntryHarnessOptions {
   readonly experimental_paths?: {
     readonly dataDir: string;
     readonly tempDir: string;
+    readonly privateTempDir?: string;
   };
   readonly experimental_watch?: (
     options: ExperimentalHostWatchOptions,
@@ -71,7 +72,11 @@ interface HostHarnessState<
 > {
   readonly entry: ExperimentalHostEntry<Contract, Signals>;
   readonly options: ExperimentalCreateHostEntryHarnessOptions;
-  readonly paths: { readonly dataDir: string; readonly tempDir: string };
+  readonly paths: {
+    readonly dataDir: string;
+    readonly tempDir: string;
+    readonly privateTempDir?: string;
+  };
   readonly lifecycle: AbortController;
   readonly inFlightCalls: Set<AbortController>;
   readonly signals: Array<{ signal: string; payload: unknown }>;

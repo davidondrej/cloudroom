@@ -44,7 +44,12 @@ function isBufferedApiJsonResponse(context: Context): boolean {
     return false;
   }
   const response = context.res;
-  if (response.body === null || response.status === 204) {
+  if (
+    response.body === null ||
+    response.status === 204 ||
+    response.status === 206 ||
+    response.headers.has("content-range")
+  ) {
     return false;
   }
   const headers = response.headers;

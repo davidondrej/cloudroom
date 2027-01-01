@@ -32,7 +32,7 @@ type PlanLoops = { account: string; plan: string; mode: Mode; day: number; activ
 type Enabled = { added: number; failed: number; error: string | null };
 const PLUGIN = "automations";
 const NAMES: Record<string, string> = { free: "Free", pro: "Pro", super: "Super", ultra: "Ultra" };
-// What each paid plan includes, in the words of planPerks() in web/lib/model.ts. Keep the two in step.
+// What each paid plan includes. The website's plan cards (web/app/pricing/cards.tsx) say the same: keep the two in step.
 const SHARED = ["1:1 setup call", "H100 and B200 GPUs on demand"];
 const PERKS: Record<string, string[]> = {
   pro: ["55,000 Cloud Credits every month", "Up to 50 concurrent Cloud agents", "Up to 20 active Loops", ...SHARED, "1 year storage"],
@@ -137,7 +137,7 @@ function Tickets({ data, save, done, refetch, checking }: {
   const enable = useMutation({
     mutationFn: async (input: { projectId: string; templates: string[]; execution: "cloud" | "local" }) => {
       const shown = Object.fromEntries(input.templates.map(id => [id, project.agents[id]?.providerId]));
-      return await rpc("plan_loops_enable", { ...input, providers: shown, mode: data.mode, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone }) as Enabled;
+      return await rpc("plan_loops_enable", { ...input, providers: shown, mode: data.mode, timezone: "mine" }) as Enabled;
     },
     onMutate: () => setError(null),
     onSettled: result => { if (!result || (!result.added && result.failed)) void refetch(); },

@@ -3,7 +3,6 @@ import {
   environmentHookOperations,
   environments,
   getHost,
-  terminalSessions,
   threads,
   updateHost,
 } from "@cloudroom/db";
@@ -14,11 +13,15 @@ import type {
   WorkSessionDeps,
 } from "../../types.js";
 import { cancelPendingEnvironmentHook } from "../environments/environment-hooks.js";
+import { perDbRegistry } from "../lib/per-db-registry.js";
+import { endTerminals } from "../terminals/terminals.js";
 import { appendSystemErrorEvent } from "../threads/thread-events.js";
 import { stopThreadForCurrentState } from "../threads/thread-lifecycle.js";
 
 const SUSPEND_RETRY_COOLDOWN_MS = 10_000;
 const HOST_DRAIN_DEADLINE_MS = 5 * 60_000;
+/** A computer kills the process of a closed terminal after 2 s at the latest. */
+const TERMINAL_STOP_MS = 3_000;
 
 const EXECUTION_PAUSED_PHASES: ReadonlySet<string> = new Set([
   "resuming",
@@ -34,17 +37,6 @@ const activePauseFlagsByDb = new WeakMap<
   WorkSessionDeps["db"],
   Map<string, PauseCancellationFlag>
 >();
-
-function getPauseMap(
-  db: WorkSessionDeps["db"],
-): Map<string, PauseCancellationFlag> {
-  let map = activePauseFlagsByDb.get(db);
-  if (map === undefined) {
-    map = new Map();
-    activePauseFlagsByDb.set(db, map);
-  }
-  return map;
-}
 
 class HostMaintenanceRunner {
   constructor(
@@ -113,28 +105,8 @@ class HostMaintenanceRunner {
       );
     }
 
-    const openTerminals = this.deps.db
-      .select({ id: terminalSessions.id })
-      .from(terminalSessions)
-      .where(
-        and(
-          eq(terminalSessions.hostId, this.hostId),
-          inArray(terminalSessions.status, [
-            "disconnected",
-            "running",
-            "starting",
-          ]),
-        ),
-      )
-      .all();
-    await Promise.all(
-      openTerminals.map(({ id }) =>
-        this.deps.terminalSessions.closeTerminal({
-          payload: { mode: "force", reason: "user" },
-          terminalId: id,
-        }),
-      ),
-    );
+    if (endTerminals(this.deps, { hostId: this.hostId }, "user").length > 0)
+      await new Promise((resolve) => setTimeout(resolve, TERMINAL_STOP_MS));
   }
 
   private async runDrainWithDeadline(): Promise<void> {
@@ -206,7 +178,7 @@ class HostMaintenanceRunner {
     }
 
     const flag: PauseCancellationFlag = { aborted: false };
-    const pauseMap = getPauseMap(this.deps.db);
+    const pauseMap = perDbRegistry(activePauseFlagsByDb, this.deps.db);
     pauseMap.set(this.hostId, flag);
     const restorePhase = row.phase === "suspending" ? "active" : row.phase;
 

@@ -34,7 +34,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
-    sync::{mpsc, watch},
+    sync::{Notify, mpsc, watch},
 };
 use tokio_stream::wrappers::ReceiverStream;
 
@@ -63,9 +63,28 @@ const MOVE_GRACE: Duration = Duration::from_secs(60);
 const CHECK_IN: Duration = Duration::from_secs(90);
 const UNAVAILABLE: &str =
     "Mac unavailable: the paired Mac is offline, asleep, or has Mac access turned off.";
-const NOT_RESPONDING: &str = "Mac not responding: the paired Mac is connected but did not pick up this command in time. It may be asleep, very busy, or on a slow connection.";
-/// For `mac status`, which sends no command: the helper is connected, but the last command or check went unanswered.
-const STALE: &str = "Mac not responding: the paired Mac is connected but didn't answer in time. It may be asleep, very busy, or on a slow connection.";
+/// The helper is connected, but `missed` in time: a command (`mac run`), or the last command or check (`mac status`).
+fn not_responding(os: Option<&str>, missed: &str) -> String {
+    let (title, noun) = titled(os);
+    format!(
+        "{title} not responding: the paired {noun} is connected but {missed} in time. It may be asleep, very busy, or on a slow connection."
+    )
+}
+/// What texts call a computer running `os`: Windows and Linux computers aren't Macs (#4371), as in "Computer access".
+fn noun(os: Option<&str>) -> &'static str {
+    if matches!(os, Some("windows" | "linux")) {
+        "computer"
+    } else {
+        "Mac"
+    }
+}
+/// `noun` at the start of a text, and in it.
+fn titled(os: Option<&str>) -> (&'static str, &'static str) {
+    match noun(os) {
+        "Mac" => ("Mac", "Mac"),
+        noun => ("Computer", noun),
+    }
+}
 /// The Mac's helper process restarted while running this command, so its result never arrives (#569).
 const LOST: &str = "The Mac app restarted while this command was running, so its output is lost. It may have finished: check its effects before running it again.";
 /// Core keeps jobs in memory, so a Core restart (update, crash, sandbox wake) forgets them (#1952).
@@ -105,6 +124,9 @@ pub struct Run {
     /// `mac computer-use status` or `setup --browser` (distinguished for computer-pick labels).
     #[serde(default)]
     browser_setup: bool,
+    /// Set once the computer takes the command (`away::show_wait`).
+    #[serde(skip)]
+    taken: Notify,
 }
 /// What a `push` copies, for the Mac helper's own unpack: the item's `name`, its place as typed (`to`), and the Mac
 /// temp folder holding a copy over 16 MiB (`staged`), whose SHA-256 is the job's input. The helper places only that
@@ -204,6 +226,11 @@ struct DeviceState {
     /// True when this helper uses standby SSE: only an open non-stale stream counts as online (no 90 s ghost window).
     standby: bool,
     stream: Option<StreamConn>,
+    /// When its current stream missed a command and was asked to reconnect. Ends with that stream or a confirmed command.
+    missed: Option<Instant>,
+    /// Why its helper refused this sandbox's last command because its check with the website failed, as its last pong
+    /// said (#5682). Older helpers say nothing.
+    refused: Option<String>,
 }
 
 pub struct Mac {
@@ -372,6 +399,8 @@ impl Mac {
                 streamed: false,
                 standby,
                 stream: None,
+                missed: None,
+                refused: None,
             });
         entry.computer = computer;
         while devices.len() > 32 {
@@ -500,6 +529,44 @@ impl Mac {
                 _ = tokio::time::sleep_until(deadline.into()) => {},
             }
         }
+    }
+    /// This exact stream, still connected, didn't confirm a command in time. A helper that still reads its stream but
+    /// takes no jobs from it stays so for days, so a paired one is asked to open a fresh one: `pair` makes it pair and
+    /// reconnect at once (#4371). Only a missed command does this: a slow answer to a check never moves a stream.
+    fn missed(&self, device: &str, generation: u64) {
+        if let Some(d) = self.devices.lock().unwrap().get_mut(device)
+            && let Some(s) = d.stream.as_ref().filter(|s| s.generation == generation)
+            && s.paired
+            && s.ping
+        {
+            let _ = (s.events).try_send(Ok(Event::default().event("pair").data("{}")));
+            // Only a stream that will be replaced: a mark nothing ends would keep `mac status` offline (#4371).
+            d.missed = Some(Instant::now());
+        }
+        self.unanswered(device, generation);
+    }
+    /// Why `mac status` doesn't say connected though `device` answers checks: it didn't pick up the last command (#4371).
+    /// Only a text: the next command is tried as ever.
+    fn missed_why(&self, device: &str) -> Option<String> {
+        let devices = self.devices.lock().unwrap();
+        let d = devices.get(device)?;
+        let at = d.missed?;
+        let (title, noun) = titled(d.os.as_deref());
+        Some(format!(
+            "{title} not responding: the paired {noun} answers, but didn't pick up the last command {} ago. The next `room-cli mac run` tries again on a fresh connection.",
+            ago(at)
+        ))
+    }
+    /// Why `mac status` doesn't say connected though `device` answers checks: its helper couldn't check this sandbox with
+    /// the website at the last command (#5682). Only a text: the next command checks again.
+    fn refused_why(&self, device: &str) -> Option<String> {
+        let devices = self.devices.lock().unwrap();
+        let d = devices.get(device)?;
+        let why = d.refused.as_deref()?;
+        Some(format!(
+            "{} connected, but it refused the last command: {why}",
+            titled(d.os.as_deref()).0
+        ))
     }
     /// This exact stream left a job or probe unanswered: a paired one goes stale, a standby one is dropped.
     fn unanswered(&self, device: &str, generation: u64) {
@@ -673,16 +740,17 @@ impl Mac {
             d.stream
                 .as_ref()
                 .filter(|s| s.paired)
-                .map(|s| (s.stale, d.answered))
+                .map(|s| (s.stale, d.answered, d.os.clone()))
         });
         match paired_state {
-            Some((true, answered)) => {
+            Some((true, answered, os)) => {
                 let last = answered.map_or(String::new(), |at| {
                     format!(" It last answered {} ago.", ago(at))
                 });
-                return ("stale", format!("{STALE}{last}"));
+                let stale = not_responding(os.as_deref(), "didn't answer");
+                return ("stale", format!("{stale}{last}"));
             }
-            Some((false, _)) => return ("reconnected", RECONNECTED.into()),
+            Some((false, ..)) => return ("reconnected", RECONNECTED.into()),
             None => {}
         }
         self.why_not_connected(own, true)
@@ -705,7 +773,7 @@ impl Mac {
         match report.filter(|(_, at)| at.elapsed() < REPORTED) {
             Some((AppReport { unsupported: true, .. }, _)) => ("unsupported", "Mac unavailable: the user's Cloudroom app on Windows is too old to let cloud agents use their computer. If you need it, ask them to update Cloudroom, then pick Computer access in its sidebar; otherwise continue cloud work.".into()),
             Some((report, _)) if report.access == "off" => ("access_off", "Mac unavailable: the user turned Mac access off. If you need their Mac, ask them to turn it on in Cloudroom on that computer: Settings → Machines → its row → Mac access (Computer access on Linux and Windows), or the Off chip at the bottom of the sidebar; otherwise continue cloud work.".into()),
-            Some((AppReport { problem: Some(problem), .. }, at)) if after(at) => ("mac_problem", format!("Mac unavailable: the user's Mac is online, but Mac access can't connect to Cloudroom{since}. Cloudroom shows them why in Settings → Machines, with a Check now link: {problem} Continue cloud work; mention it only if you need their Mac.")),
+            Some((AppReport { problem: Some(problem), .. }, at)) if after(at) => ("mac_problem", format!("Mac unavailable: the user's Mac is online, but Mac access can't connect to Cloudroom{since}. Cloudroom shows them why in Settings → Account, with a Check now link: {problem} Continue cloud work; mention it only if you need their Mac.")),
             Some((_, at)) if after(at) && kept_out => ("paired_away", format!("Mac unavailable: this sandbox is paired with another of the user's Macs, which is away (asleep or offline){since}. It moves to the Mac the user is on once they send this thread a message from Cloudroom there.")),
             Some((_, at)) if after(at) => ("not_connected", format!("Mac unavailable: the user's Mac is online with Mac access on, but it isn't connected to this sandbox{since}. Cloudroom asked the Mac to reconnect. If it stays this way, the user can restart Cloudroom on their Mac.")),
             _ => left.map_or(("never_connected", UNAVAILABLE.into()), |at| ("disconnected", format!("Mac unavailable: the paired Mac disconnected {} ago. It may be asleep, offline, or have Mac access turned off.", ago(at)))),
@@ -922,8 +990,9 @@ async fn stream(
                 d.stream = None;
             }
         }
+        // A fresh stream ends the mark of one that missed a command, so `mac status` says connected again (#4371).
         if let Some(d) = devices.get_mut(&device) {
-            (d.ever_paired, d.streamed) = (true, true);
+            (d.ever_paired, d.streamed, d.missed) = (true, true, None);
             d.stream = Some(conn(true));
         }
     });
@@ -950,7 +1019,7 @@ async fn stream(
             ));
         }
         if let Some(d) = m.mac.devices.lock().unwrap().get_mut(&device) {
-            (d.stream, d.streamed) = (Some(conn(false)), true);
+            (d.stream, d.streamed, d.missed) = (Some(conn(false)), true, None);
         }
     }
     // A restarted helper, paired or not, can't report what its old process ran.
@@ -982,16 +1051,24 @@ async fn report(
     RoutePath(id): RoutePath<String>,
     Json(input): Json<Report>,
 ) -> Result<Json<Value>> {
-    // Any answer, even one too late for its job, shows the Mac is awake. A late answer must not leave
-    // `mac status` offline until some other job succeeds: agents that wait on status would never send one.
+    let pong = input.state == "pong";
+    let refused = if pong && !input.stderr.is_empty() && input.stderr.len() <= 8000 {
+        unhex(&input.stderr).and_then(|why| String::from_utf8(why).ok())
+    } else {
+        None
+    };
+    // Any answer, even one too late for its job, shows the Mac is awake. Save the reason before waking status.
     if let Some(d) = m.mac.devices.lock().unwrap().get_mut(&input.device)
         && let Some(s) = d.stream.as_mut()
     {
+        if pong {
+            d.refused = refused.map(|why| why.chars().take(1000).collect());
+        }
         s.stale = false;
         d.answered = Some(Instant::now());
         m.mac.touch();
     }
-    if input.state == "pong" {
+    if pong {
         return Ok(Json(json!({"accepted":true})));
     }
     let mut jobs = m.mac.jobs.lock().unwrap();
@@ -1006,6 +1083,7 @@ async fn report(
     if output.iter().any(|hex| unhex(hex).is_none()) {
         return Err(conflict("Invalid Mac job report"));
     }
+    let taken = !job.acked;
     match (input.state.as_str(), input.offset) {
         ("running", None) => job.acked = true,
         ("part", Some(offset)) => {
@@ -1037,6 +1115,10 @@ async fn report(
         _ => return Err(conflict("Invalid Mac job report")),
     }
     drop(jobs);
+    // It took a command from its stream: `mac status` no longer says it didn't.
+    if taken && let Some(d) = m.mac.devices.lock().unwrap().get_mut(&input.device) {
+        d.missed = None;
+    }
     m.mac.touch();
     Ok(Json(json!({"accepted":true})))
 }
@@ -1086,7 +1168,7 @@ fn record_refusal(m: &Manager, reason: &'static str, started: Instant) {
     });
 }
 /// The helper's own refusal when this sandbox's settings keep it off the Mac, like a Cloud loop with Mac access off. Asked
-/// of the website only once the Mac is out of reach, so a sleeping Mac doesn't hide it (#4152). None without an answer.
+/// when the Mac is out of reach or before a pick that can't lead to an access grant. None without an answer.
 async fn kept_off(m: &Arc<Manager>) -> Option<&'static str> {
     let mut asked = {
         let mut scope = m.mac.scope.lock().unwrap();
@@ -1162,8 +1244,14 @@ fn current(m: &Manager) -> Option<String> {
 }
 /// Names the Mac that runs this sandbox's commands, so agents and users see when the pairing moves (#608).
 fn naming(m: &Manager, message: String) -> String {
-    match current(m).and_then(|d| pick::name(m, &d)) {
-        Some(name) => format!("{message} This sandbox uses the Mac \"{name}\"."),
+    let Some(device) = current(m) else {
+        return message;
+    };
+    match pick::name(m, &device) {
+        Some(name) => {
+            let noun = noun(m.mac.os_of(&device).as_deref());
+            format!("{message} This sandbox uses the {noun} \"{name}\".")
+        }
         None => message,
     }
 }
@@ -1214,6 +1302,7 @@ async fn dispatch_job(
     let Some((generation, device, boot, fetch, events)) = attach(m, until).await else {
         return Err(kept_off_or(m, started, || refused(m, started)).await);
     };
+    let os = mac.os_of(&device);
     let id = mac.job_id();
     {
         let mut jobs = mac.jobs.lock().unwrap();
@@ -1273,6 +1362,9 @@ async fn dispatch_job(
         let gave_up = {
             let mut jobs = mac.jobs.lock().unwrap();
             let job = jobs.get(&id).ok_or_else(|| refused(m, started))?;
+            if job.acked {
+                run.taken.notify_one();
+            }
             if let Some(result) = &job.result {
                 cancel.armed = false;
                 let mut result = result.clone();
@@ -1281,7 +1373,11 @@ async fn dispatch_job(
                 return Ok((result, Some(job.device.clone())));
             }
             if !job.acked && (!connected || Instant::now() >= deadline) {
-                mac.unanswered(&job.device, generation);
+                if connected {
+                    mac.missed(&job.device, generation);
+                } else {
+                    mac.unanswered(&job.device, generation);
+                }
                 jobs.remove(&id);
                 Some(connected)
             } else if !connected {
@@ -1304,7 +1400,8 @@ async fn dispatch_job(
                 }
                 mac.check.store(true, Ordering::Relaxed);
                 record_refusal(m, "not_responding", started);
-                Failure(away::AWAY, naming(m, NOT_RESPONDING.into()))
+                let missed = not_responding(os.as_deref(), "did not pick up this command");
+                Failure(away::AWAY, naming(m, missed))
             })
             .await);
         }
@@ -1332,7 +1429,10 @@ async fn local_run(
         ));
     };
     let attempt = || run_on_mac(&m, peer, &run, &stdin, started);
-    away::settle(&m, peer, started, attempt).await
+    tokio::select! {
+        done = away::settle(&m, peer, started, attempt) => done,
+        never = away::show_wait(&m, peer, &run.taken) => never,
+    }
 }
 
 async fn run_on_mac(
@@ -1421,13 +1521,22 @@ async fn local_status(
         let away = match pick::kept(&m, peer).await {
             Err(away) => away,
             Ok(wait) => {
-                let connected = match attach(&m, mac.until(Instant::now(), wait)).await {
-                    Some((_, device, ..)) => mac.probe(&device, ACK).await,
+                let device = attach(&m, mac.until(Instant::now(), wait)).await;
+                let device = device.map(|(_, device, ..)| device);
+                let connected = match &device {
+                    Some(device) => mac.probe(device, ACK).await,
                     None => false,
                 };
                 *name.lock().unwrap() = current(&m).and_then(|d| pick::name(&m, &d));
                 if connected {
-                    return Ok(());
+                    // An answer to a check, after a command it didn't pick up (#4371) or refused at its check with the
+                    // website (#5682): say so, and don't wait.
+                    let why =
+                        device.and_then(|d| mac.missed_why(&d).or_else(|| mac.refused_why(&d)));
+                    return match why {
+                        Some(why) => Err(Failure(StatusCode::CONFLICT, naming(&m, why))),
+                        None => Ok(()),
+                    };
                 }
                 unreachable(&m).1
             }
@@ -1641,7 +1750,26 @@ pub(crate) async fn request(
     path: &str,
     body: Option<Value>,
 ) -> io::Result<Value> {
-    request_within(socket, method, path, body, None).await
+    let (field, limit) = match path {
+        "/jobs" => ("line", None),
+        "/storage" | "/hosting" => {
+            // Allow a 70 s website call on either side of the unlock. Writes keep Core's own limits and retries.
+            let read = matches!(
+                body.as_ref().and_then(|b| b["action"].as_str()),
+                Some("storage-list" | "storage-usage" | "storage-link" | "list")
+            );
+            (
+                "unlock",
+                read.then_some(UNLOCK_WAIT + Duration::from_secs(140)),
+            )
+        }
+        _ => return request_within(socket, method, path, body, None).await,
+    };
+    let mut answer = std::pin::pin!(request_within(socket, method, path, body, limit));
+    tokio::select! {
+        result = &mut answer => result,
+        () = show_card(socket, field) => answer.await,
+    }
 }
 
 /// `request` that gives up after `limit`, saying which step Core stalled at, so a Core that is busy or restarting
@@ -1747,21 +1875,21 @@ fn unreadable(head: &[u8], body: &[u8]) -> io::Error {
     )
 }
 
-/// Sends a command to `/jobs`. While a card in the chat waits on the user for it, says so once on stderr (#4739). A
-/// card opens within its first 3 minutes or never, so a long command stops asking then.
 pub(crate) async fn send_job(socket: &str, body: Value) -> io::Result<Value> {
-    let mut answer = std::pin::pin!(request(socket, "POST", "/jobs", Some(body)));
+    request(socket, "POST", "/jobs", Some(body)).await
+}
+
+/// Report a waiting card once on stderr. Long commands stop checking after three minutes (#4739).
+async fn show_card(socket: &str, field: &str) {
     for _ in 0..36 {
-        if let Ok(value) = tokio::time::timeout(Duration::from_secs(5), &mut answer).await {
-            return value;
-        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
         let card = request_within(socket, "GET", "/card", None, Some(QUICK)).await;
-        if let Some(line) = card.ok().as_ref().and_then(|c| c["line"].as_str()) {
-            eprintln!("{line}");
+        if let Some(line) = card.ok().as_ref().and_then(|c| c[field].as_str()) {
+            use std::io::Write;
+            let _ = writeln!(io::stderr(), "{line}");
             break;
         }
     }
-    answer.await
 }
 
 /// Returns the finished command's stdout, or an error with its output.
@@ -1895,9 +2023,18 @@ const SHOTS: &str = "/tmp/cloudroom-mac-computer-use";
 /// shows it and the user approves computer use once per thread (docs/scopes/computer-use.md). This sandbox's own screen
 /// stays `room-cli computer-use`. Every call counts as a change: Read-only refuses it, Ask first asks.
 async fn computer_use(socket: &str, args: &[String]) -> io::Result<i32> {
+    print_result(computer_use_job(socket, args, std::env::var("ROOM_THREAD_ID")).await?).await
+}
+
+/// The finished job `computer_use` prints, with the app's reply made ready for this sandbox.
+async fn computer_use_job(
+    socket: &str,
+    args: &[String],
+    thread: std::result::Result<String, std::env::VarError>,
+) -> io::Result<Value> {
     // A shared child has no app thread, so only its browser setup card goes without one: the helper's exported, verified
     // owning thread names it (#3183). Every other call needs its own thread, so a child never uses its parent's approval.
-    let thread = match std::env::var("ROOM_THREAD_ID") {
+    let thread = match thread {
         Err(std::env::VarError::NotPresent) if args == ["setup", "--browser"] => String::new(),
         Ok(thread)
             if !thread.is_empty()
@@ -1962,11 +2099,30 @@ async fn computer_use(socket: &str, args: &[String]) -> io::Result<i32> {
             )
             .into_bytes();
         }
+        // Only the user gives permissions (#5750): an agent tried to turn on App control and Chrome scripting with
+        // `mac run` while its approval card waited.
+        if let Ok(mut reply) = serde_json::from_slice::<Value>(&stdout)
+            && matches!(
+                reply["error"].as_str(),
+                Some(
+                    "approval_pending"
+                        | "permissions_missing"
+                        | "app_denied"
+                        | "setup_pending"
+                        | "setup_dismissed"
+                )
+            )
+        {
+            let message = reply["message"].as_str().unwrap_or_default();
+            reply["message"] = format!("{message} {USER_ONLY}").trim_start().into();
+            stdout = format!("{reply}\n").into_bytes();
+        }
         value["stdout"] = hex(&stdout).into();
     }
-    print_result(value).await
+    Ok(value)
 }
 
+const USER_ONLY: &str = "Only the user can allow this. Wait for them. Never approve prompts or change macOS or browser permissions yourself, with `room-cli mac run` or any other way.";
 const NO_OWNER: &str = "This shared child has no thread of its own, and the Cloudroom app on the user's computer is too old to use its parent's. Ask the user to update Cloudroom on that computer, or to finish browser setup there in Settings > Plugins > Computer Use (Browser control), then retry.";
 const OLD_APP_CU: &str = "The Cloudroom app on the user's computer is too old for Computer Use. Ask the user to update Cloudroom on that computer, then retry.";
 
@@ -1988,47 +2144,68 @@ fn save_shots(stdout: &[u8], mark: &str, id: &str) -> io::Result<Vec<u8>> {
     Ok(format!("{}\n", serde_json::to_string_pretty(&value)?).into_bytes())
 }
 
-/// Saves each inline `NAME_png_b64`/`_jpeg_b64` image to `dir` and puts its path at `NAME_file`. Also used by
-/// `room-cli computer-use`, whose zoom answers inline (#3799).
+/// Saves Cua's known inline screenshot fields (`screenshot_{png,jpeg,jpg}_b64`) at top-level or `observation.state`
+/// to `dir` with internally generated filenames, and puts the path at `screenshot_file`. Untrusted nested payloads
+/// (such as raw `browser_cdp` results) and arbitrary JSON keys are never converted or used in paths (#3799).
 pub(crate) fn shots_to_files(
     value: &mut Value,
     dir: &str,
     id: &str,
     count: &mut usize,
 ) -> io::Result<()> {
-    match value {
-        Value::Array(items) => items
-            .iter_mut()
-            .try_for_each(|item| shots_to_files(item, dir, id, count)),
-        Value::Object(map) => {
-            for key in map.keys().cloned().collect::<Vec<_>>() {
-                let image = key
-                    .strip_suffix("_b64")
-                    .and_then(|key| key.rsplit_once('_'))
-                    .filter(|(_, kind)| matches!(*kind, "png" | "jpeg" | "jpg"));
-                if let Some((name, kind)) = image
-                    && let Some(data) = map.get(&key).and_then(Value::as_str)
-                {
-                    *count += 1;
-                    let bytes = crate::fs::unbase64(data);
-                    // The bytes decide the extension: Cua 0.73 sends JPEG browser screenshots under `screenshot_png_b64`.
-                    let jpeg = bytes.starts_with(&[0xff, 0xd8, 0xff]);
-                    let file = format!(
-                        "{dir}/{name}-{id}-{count}.{}",
-                        if kind == "png" && !jpeg { "png" } else { "jpg" }
-                    );
-                    fs::create_dir_all(dir)?;
-                    fs::write(&file, bytes)?;
-                    map.remove(&key);
-                    map.insert(format!("{name}_file"), file.into());
-                } else if let Some(entry) = map.get_mut(&key) {
-                    shots_to_files(entry, dir, id, count)?;
-                }
+    let safe_id: String = id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
             }
-            Ok(())
-        }
-        _ => Ok(()),
+        })
+        .collect();
+    let Some(root) = value.as_object_mut() else {
+        return Ok(());
+    };
+    save_object_shots(root, dir, &safe_id, count)?;
+    if let Some(state) = root
+        .get_mut("observation")
+        .and_then(Value::as_object_mut)
+        .and_then(|obs| obs.get_mut("state"))
+        .and_then(Value::as_object_mut)
+    {
+        save_object_shots(state, dir, &safe_id, count)?;
     }
+    Ok(())
+}
+
+fn save_object_shots(
+    map: &mut serde_json::Map<String, Value>,
+    dir: &str,
+    safe_id: &str,
+    count: &mut usize,
+) -> io::Result<()> {
+    const SHOT_KEYS: [(&str, bool); 3] = [
+        ("screenshot_png_b64", true),
+        ("screenshot_jpeg_b64", false),
+        ("screenshot_jpg_b64", false),
+    ];
+    for (key, is_png) in SHOT_KEYS {
+        if let Some(data) = map.get(key).and_then(Value::as_str) {
+            *count += 1;
+            let bytes = crate::fs::unbase64(data);
+            // The bytes decide the extension: Cua 0.73 sends JPEG browser screenshots under `screenshot_png_b64`.
+            let jpeg = bytes.starts_with(&[0xff, 0xd8, 0xff]);
+            let file = format!(
+                "{dir}/screenshot-{safe_id}-{count}.{}",
+                if is_png && !jpeg { "png" } else { "jpg" }
+            );
+            fs::create_dir_all(dir)?;
+            fs::write(&file, bytes)?;
+            map.remove(key);
+            map.insert("screenshot_file".into(), file.into());
+        }
+    }
+    Ok(())
 }
 
 async fn print_result(value: Value) -> io::Result<i32> {
@@ -2065,16 +2242,36 @@ mod tests {
     fn a_shot_is_named_by_its_bytes_not_its_key() {
         // Cua 0.73 sends JPEG browser screenshots under `screenshot_png_b64`.
         let id = format!("test-{}", std::process::id());
-        let mut value = serde_json::json!({ "screenshot_png_b64": "/9j/4A==", "nested": { "shot_png_b64": "iVBORw==" } });
+        let mut value = serde_json::json!({
+            "screenshot_png_b64": "/9j/4A==",
+            "observation": { "state": { "screenshot_png_b64": "iVBORw==" } },
+            "../../escape_png_b64": "iVBORw==",
+            "result": {
+                "../../escape_png_b64": "iVBORw==",
+                "screenshot_png_b64": "iVBORw=="
+            }
+        });
         let mut count = 0;
         super::shots_to_files(&mut value, super::SHOTS, &id, &mut count).unwrap();
+        assert_eq!(count, 2);
         let (jpeg, png) = (
             value["screenshot_file"].as_str().unwrap(),
-            value["nested"]["shot_file"].as_str().unwrap(),
+            value["observation"]["state"]["screenshot_file"]
+                .as_str()
+                .unwrap(),
         );
-        assert!(jpeg.ends_with(".jpg"), "{jpeg}");
-        assert!(png.ends_with(".png"), "{png}");
+        assert!(
+            jpeg.starts_with(super::SHOTS) && jpeg.ends_with(".jpg"),
+            "{jpeg}"
+        );
+        assert!(
+            png.starts_with(super::SHOTS) && png.ends_with(".png"),
+            "{png}"
+        );
         assert_eq!(std::fs::read(jpeg).unwrap(), [0xff, 0xd8, 0xff, 0xe0]);
+        assert_eq!(value["../../escape_png_b64"], "iVBORw==");
+        assert_eq!(value["result"]["../../escape_png_b64"], "iVBORw==");
+        assert_eq!(value["result"]["screenshot_png_b64"], "iVBORw==");
         let _ = (std::fs::remove_file(jpeg), std::fs::remove_file(png));
     }
 
@@ -2419,7 +2616,8 @@ mod tests {
         m.previews
             .pair(serde_json::from_value(json!({"device":a,"public_key":key})).unwrap())
             .unwrap();
-        m.mac.record_seen(&a, None, None, None, false);
+        m.mac
+            .record_seen(&a, None, Some("PC"), Some("linux"), false);
         let (events, mut jobs) = mpsc::channel(1);
         events.try_send(Ok(Event::default().event("ping"))).unwrap();
         let stream = StreamConn {
@@ -2444,13 +2642,145 @@ mod tests {
         let refused = tokio::time::timeout(Duration::from_secs(30), job)
             .await
             .expect("hung");
-        assert!(refused.unwrap_err().1.contains(NOT_RESPONDING));
+        let refused = refused.unwrap_err().1;
+        // #4371: a Linux or Windows computer isn't a Mac.
+        let missed = not_responding(Some("linux"), "did not pick up this command");
+        assert!(refused.starts_with("Computer not responding: the paired computer is connected"));
+        assert!(refused.contains(&missed) && refused.contains("the computer \"PC\""));
         // The job never reached the helper, so it can't run later.
         assert!(
             jobs.try_recv().is_ok()
                 && jobs.try_recv().is_err()
                 && m.mac.jobs.lock().unwrap().is_empty()
         );
+        // #4371: a helper that reads its stream but took no command from it is asked to open a fresh one. A slow answer
+        // to a check (the picker's, or `mac status`'s) only makes it stale, as before.
+        let (events, mut got) = mpsc::channel(4);
+        let stream = StreamConn {
+            generation: 1,
+            boot: None,
+            fetch: true,
+            ping: true,
+            back: false,
+            paired: true,
+            events,
+            stale: false,
+        };
+        m.mac.devices.lock().unwrap().get_mut(&a).unwrap().stream = Some(stream);
+        m.mac.unanswered(&a, 1);
+        let stale = m.mac.devices.lock().unwrap()[&a]
+            .stream
+            .as_ref()
+            .is_some_and(|s| s.stale);
+        assert!(got.try_recv().is_err() && stale);
+        m.mac.missed(&a, 1);
+        assert!(format!("{:?}", got.try_recv().unwrap()).contains("event: pair"));
+        std::fs::remove_dir_all(config.state_dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn status_says_a_computer_that_answers_checks_missed_the_last_command() {
+        // #4371: a Windows PC answered every ping, so `mac status` said connected while every `mac run` failed.
+        use super::*;
+        let config = pick_config();
+        let m = Manager::open(config.clone()).unwrap();
+        *m.mac.since.lock().unwrap() = Instant::now() - FRESH;
+        let (a, key) = ("a".repeat(32), format!("ssh-ed25519 {}", "A".repeat(68)));
+        m.previews
+            .pair(serde_json::from_value(json!({"device":a,"public_key":key})).unwrap())
+            .unwrap();
+        m.mac
+            .record_seen(&a, None, Some("PC"), Some("windows"), true);
+        let (events, mut got) = mpsc::channel(8);
+        m.mac.devices.lock().unwrap().get_mut(&a).unwrap().stream = Some(StreamConn {
+            generation: m.mac.next.fetch_add(1, Ordering::Relaxed),
+            boot: None,
+            fetch: true,
+            ping: true,
+            back: false,
+            paired: true,
+            events,
+            stale: false,
+        });
+        // It answers every ping, but takes commands only once `takes` is set. Its pongs say why its last check with the
+        // website failed, while `refusing` holds one (#5682).
+        let (helper, takes, pairs, refusing) = (
+            m.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(Mutex::new(String::new())),
+        );
+        let (taking, paired, refuses) = (takes.clone(), pairs.clone(), refusing.clone());
+        tokio::spawn(async move {
+            while let Some(Ok(event)) = got.recv().await {
+                let event = format!("{event:?}");
+                let mut answers = vec![("ping".to_owned(), "pong")];
+                if event.contains("event: pair") {
+                    paired.fetch_add(1, Ordering::Relaxed);
+                } else if event.contains("event: job") && taking.load(Ordering::Relaxed) {
+                    answers.extend(
+                        helper
+                            .mac
+                            .jobs
+                            .lock()
+                            .unwrap()
+                            .keys()
+                            .map(|id| (id.clone(), "done")),
+                    );
+                }
+                for (id, state) in answers {
+                    let why = super::hex(refuses.lock().unwrap().as_bytes());
+                    let input = Json(
+                        serde_json::from_value(
+                            json!({"device":"a".repeat(32),"state":state,"stderr":why}),
+                        )
+                        .unwrap(),
+                    );
+                    let _ = report(State(helper.clone()), RoutePath(id), input).await;
+                }
+            }
+        });
+        assert_eq!(status(&m).await["connected"], true);
+        assert!(ran(&m).await.is_err());
+        // A missed command asks it to reconnect; its answered checks don't make `mac status` say connected.
+        let quiet = status(&m).await;
+        let reason = quiet["reason"].as_str().unwrap();
+        assert_eq!(
+            (&quiet["connected"], pairs.load(Ordering::Relaxed)),
+            (&json!(false), 1)
+        );
+        assert!(reason.starts_with("Computer not responding: the paired computer answers, but didn't pick up the last command"));
+        assert!(
+            reason.contains("tries again on a fresh connection")
+                && reason.contains("the computer \"PC\"")
+        );
+        // It's only a text: the next command is still sent, and once one is taken, status says connected.
+        takes.store(true, Ordering::Relaxed);
+        assert_eq!(ran(&m).await.unwrap(), a);
+        assert_eq!(status(&m).await["connected"], true);
+        // #5682: it refused the last command at its check with the website, so status says so until a check passes.
+        *refusing.lock().unwrap() = "Cloudroom did not confirm access in time.".into();
+        let refused = status(&m).await;
+        assert_eq!(refused["connected"], false);
+        assert!(refused["reason"].as_str().unwrap().starts_with(
+            "Computer connected, but it refused the last command: Cloudroom did not confirm access"
+        ));
+        refusing.lock().unwrap().clear();
+        assert_eq!(status(&m).await["connected"], true);
+        // The mark ends with the stream that missed: a fresh one clears it, and a miss on an old one never sets it.
+        m.mac.missed(&a, 0);
+        assert!(m.mac.missed_why(&a).is_some());
+        let fresh = serde_json::from_value(json!({"device":a,"standby":true})).unwrap();
+        let fresh = super::stream(State(m.clone()), Query(fresh), Default::default()).await;
+        m.mac.missed(&a, 0);
+        assert!(fresh.is_ok() && m.mac.missed_why(&a).is_none());
+        // One that can't be asked to reconnect (no `ping`) gets none: nothing would end it.
+        let old = serde_json::from_value(json!({"device":a})).unwrap();
+        let old = super::stream(State(m.clone()), Query(old), Default::default()).await;
+        let at = (m.mac.devices.lock().unwrap().get(&a))
+            .and_then(|d| Some(d.stream.as_ref()?.generation));
+        m.mac.missed(&a, at.unwrap());
+        assert!(old.is_ok() && m.mac.missed_why(&a).is_none());
         std::fs::remove_dir_all(config.state_dir).unwrap();
     }
 
@@ -3108,6 +3438,111 @@ mod tests {
         let error = answer.await.unwrap_err();
         let _ = std::fs::remove_file(&socket);
         assert_eq!(error.kind(), std::io::ErrorKind::TimedOut, "{error}");
+    }
+
+    #[tokio::test]
+    async fn storage_checks_for_an_unlock_card_without_delaying_the_reply() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::time::{Duration, timeout};
+        let socket = std::env::temp_dir().join(format!("storage-{}.sock", std::process::id()));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let body = serde_json::json!({"action":"storage-usage"});
+        let call = super::request(socket.to_str().unwrap(), "POST", "/storage", Some(body));
+        let core = async {
+            let (mut usage, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 512];
+            while !buf.contains(&b'}') {
+                assert!(usage.read(&mut buf).await.unwrap() > 0);
+            }
+            let probe = timeout(Duration::from_secs(8), listener.accept()).await;
+            std::fs::remove_file(&socket).unwrap();
+            let (mut card, _) = probe.expect("storage waited silently").unwrap();
+            card.read_exact(&mut buf[..10]).await.unwrap();
+            assert_eq!(&buf[..10], b"GET /card ");
+            usage
+                .write_all(b"HTTP/1.1 200 OK\r\n\r\n{\"bytes\":12}")
+                .await
+                .unwrap();
+            card
+        };
+        let (reply, _pending_card) = tokio::join!(timeout(Duration::from_secs(10), call), core);
+        assert_eq!(reply.unwrap().unwrap()["bytes"], 12);
+    }
+
+    /// #5750: a Cloud agent tried to turn on App control and Chrome scripting itself while its approval card waited.
+    /// The user's computer (a fake helper here) answers pending or missing, and the reply says only the user can allow it.
+    #[tokio::test]
+    async fn a_pending_or_missing_permission_tells_the_agent_to_wait_for_the_user() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let socket = std::env::temp_dir().join(format!("cloudroom-cu-{}.sock", std::process::id()));
+        for (code, reply) in [
+            (
+                3,
+                r#"{"error":"approval_pending","message":"Cloudroom is asking the user to allow Computer Use in this thread. Tell the user, then run the same command again. Do not end your turn."}"#,
+            ),
+            (
+                1,
+                r#"{"error":"permissions_missing","message":"macOS doesn't let Cloudroom control apps yet. Ask the user to click Grant next to App control in Settings > Plugins > Computer Use (or run `room-cli computer-use setup` while they watch), then retry."}"#,
+            ),
+            (
+                1,
+                r#"{"error":"app_denied","message":"The user denied Computer Use access in this thread. Do not retry; ask the user what to do instead."}"#,
+            ),
+            (
+                3,
+                r#"{"error":"setup_pending","message":"Cloudroom is showing the Browser control setup card for Google Chrome. Tell the user to finish the steps and click Check & retry, then run `room-cli mac computer-use setup --browser` again. Do not end your turn."}"#,
+            ),
+            (0, r#"{"ok":true}"#),
+        ] {
+            let _ = std::fs::remove_file(&socket);
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let helper = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut seen = Vec::new();
+                let mark = loop {
+                    let mut chunk = [0; 4096];
+                    let n = stream.read(&mut chunk).await.unwrap();
+                    assert!(n > 0, "no mark in the job");
+                    seen.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8_lossy(&seen);
+                    if let Some(at) = text.find("cloudroom-computer-use-")
+                        && text.len() >= at + 39
+                    {
+                        break text[at..at + 39].to_owned();
+                    }
+                };
+                let stdout = format!("Last login: today\n{mark}\n{reply}\n");
+                let job = serde_json::json!({"state": "done", "code": code, "stdout": super::hex(stdout.as_bytes()), "stderr": ""});
+                let answer =
+                    format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n{job}");
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            });
+            let args = ["call", "click", "{}"].map(String::from);
+            let job =
+                super::computer_use_job(socket.to_str().unwrap(), &args, Ok("thr_test".into()))
+                    .await
+                    .unwrap();
+            helper.await.unwrap();
+            assert_eq!(job["code"], code);
+            let stdout = super::unhex(job["stdout"].as_str().unwrap()).unwrap();
+            let got: serde_json::Value = serde_json::from_slice(&stdout).unwrap();
+            let sent: serde_json::Value = serde_json::from_str(reply).unwrap();
+            if code == 0 {
+                assert_eq!(got, sent);
+                continue;
+            }
+            let message = got["message"].as_str().unwrap();
+            assert_eq!(got["error"], sent["error"]);
+            assert!(
+                message.starts_with(sent["message"].as_str().unwrap()),
+                "{message}"
+            );
+            assert!(
+                message.contains("Only the user") && message.contains("room-cli mac run"),
+                "{message}"
+            );
+        }
+        let _ = std::fs::remove_file(&socket);
     }
 
     /// #4089: a plain-text or empty error from Core shows its status and text, not a JSON parse error.

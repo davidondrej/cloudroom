@@ -36,6 +36,7 @@ import { parseStoredTurnRequestEvent } from "./thread-events.js";
 const providerErrorDataSchema = z.object({
   message: z.string(),
   detail: z.string().optional(),
+  cause: z.string().optional(),
   errorInfo: providerErrorInfoSchema.optional(),
 });
 
@@ -551,8 +552,8 @@ function rejectionCode(
 
 /**
  * Why the thread's last turn failed, for `thread.failed`: the provider's
- * words ("You've hit your weekly limit") and the same classification
- * `turn.failed` carries. Both null when the turn left neither.
+ * words ("You've hit your weekly limit") and the failure classification.
+ * A model rejected at thread start leaves only a system error (#5091).
  */
 export function describeFailedTurn(
   db: DbConnection,
@@ -581,7 +582,10 @@ export function describeFailedTurn(
     message: message || null,
     errorInfo:
       providerError?.errorInfo ??
-      doorRejectionErrorInfo(db, { threadId, failed }),
+      doorRejectionErrorInfo(db, { threadId, failed }) ??
+      (last?.type === "system/error" && data?.cause === "model_rejected"
+        ? { category: "bad-request", providerCode: data.cause, httpStatusCode: null }
+        : null),
   };
 }
 

@@ -1,5 +1,6 @@
-import { followModel } from "@cloudroom/domain/model-levels";
+import { followModel } from "@cloudroom/domain/latest-models";
 import { unofferedModelMessage } from "@cloudroom/domain/provider-model-catalog";
+import { MY_TIME } from "./src/limits.js";
 import type { AutomationReadResult, ReasoningLevel, ServiceTier } from "./src/rpc-types.js";
 
 // Ready-made loops (docs/scopes/loops.md, Templates). Live list is served from www.cloudroom.dev/loops/templates.json;
@@ -77,6 +78,7 @@ export interface CloudLoopRow {
   name: string;
   cron: string | null;
   timezone: string;
+  my_time?: boolean;
   priority?: number;
   updated_at?: string;
 }
@@ -99,13 +101,13 @@ export function newCopySettings(
   const copies = [
     ...loops.local.flatMap(loop => "problem" in loop ? [] : [{
       name: loop.name,
-      schedule: loop.trigger.triggerType === "schedule" ? { cron: loop.trigger.cron, timezone: loop.trigger.timezone } : null,
+      schedule: loop.trigger.triggerType === "schedule" ? { cron: loop.trigger.cron, timezone: loop.myTime ? MY_TIME : loop.trigger.timezone } : null,
       priority: loop.priority as number | undefined,
       at: loop.updatedAt,
     }]),
     ...loops.cloud.map(loop => ({
       name: loop.name,
-      schedule: loop.cron ? { cron: loop.cron, timezone: loop.timezone } : null,
+      schedule: loop.cron ? { cron: loop.cron, timezone: loop.my_time ? MY_TIME : loop.timezone } : null,
       priority: loop.priority,
       at: Date.parse(loop.updated_at ?? "") || 0,
     })),
@@ -413,7 +415,9 @@ List this repo's direct dependencies, biggest and least used first. Pick the one
     reasoningLevel: "max",
     tokensPerRun: 980_000,
     prompt: `Side effects review. ${READ_ONLY}
-Fetch the default branch and review the commits that landed in the last 4 hours (\`git fetch\`, then \`git log --since="4 hours ago"\` on the remote default branch). If nothing landed, archive this thread.
+Fetch the remote default branch and review every commit since the last reviewed SHA in the Loop notes (\`git log <last-reviewed-sha>..<remote-tip>\`).
+If that SHA is unavailable, review from the start of the last completed review in the run history. If there is none, cover one full interval of this loop's current schedule (\`room-cli loop list --project "$ROOM_PROJECT_ID"\`).
+After a complete review, put the reviewed tip SHA in your Loop note, even if nothing landed.
 Hunt the unintended side effects of those changes: security holes, usage or billing bypasses, data loss, broken older clients, and edge cases the author missed. Confirm each one in the code.${REPORT}`,
   },
   {
@@ -643,8 +647,8 @@ type ModelList = {
   modelLoadError: unknown;
 };
 
-/** A template's agent with a model its signed-in account runs: its own when the provider lists it (or can't say, as for a
- *  thread), else that provider's default model at a level it takes, so a loop never saves a model the account lacks (#3907). */
+/** A template's agent on the newest version of its model that its signed-in account lists and that takes its level. If the
+ *  account lacks the model, it gets that provider's default, so a loop never saves a model the account lacks (#3907). */
 export async function offeredAgent<
   T extends {
     providerId: string;
@@ -655,30 +659,17 @@ export async function offeredAgent<
   agent: T,
   listModels: (providerId: string) => Promise<ModelList>,
 ): Promise<T> {
-  let list: ModelList | undefined;
-  const unoffered = await unofferedModelMessage(
-    agent.providerId,
-    agent.model,
-    async () => (list = await listModels(agent.providerId)),
-  );
-  const fallback =
-    unoffered === null
-      ? undefined
-      : // The newest of its own family first, then the provider's default.
-        (list?.models.find((model) => model.model === followModel(agent.model, list?.models.map((entry) => entry.model) ?? [])) ??
-        list?.models.find((model) => model.isDefault) ??
-        list?.models[0]);
+  const list = await (async () => listModels(agent.providerId))().catch(() => null);
+  if (!list || list.modelLoadError) return agent;
+  const takesLevel = (entry: ModelList["models"][number]) =>
+    !agent.reasoningLevel || entry.supportedReasoningEfforts.some((effort) => effort.reasoningEffort === agent.reasoningLevel);
+  const id = followModel(agent.model, list.models.map((entry) => entry.model), true);
+  const newest = list.models.find((entry) => entry.model === id);
+  if (newest && takesLevel(newest)) return { ...agent, model: id };
+  if ((await unofferedModelMessage(agent.providerId, agent.model, async () => list)) === null) return agent;
+  const fallback = newest ?? list.models.find((entry) => entry.isDefault) ?? list.models[0];
   if (!fallback) return agent;
-  const level = fallback.supportedReasoningEfforts.some(
-    (effort) => effort.reasoningEffort === agent.reasoningLevel,
-  )
-    ? agent.reasoningLevel
-    : agent.reasoningLevel && fallback.defaultReasoningEffort;
-  return {
-    ...agent,
-    model: fallback.model,
-    ...(level ? { reasoningLevel: level } : {}),
-  };
+  return { ...agent, model: fallback.model, ...(takesLevel(fallback) ? {} : { reasoningLevel: fallback.defaultReasoningEffort }) };
 }
 
 function parseVersionParts(raw: string): number[] | null {

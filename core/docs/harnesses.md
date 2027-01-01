@@ -21,7 +21,7 @@ CLOUDROOM_PI_PROVIDER=openai-codex
 CLOUDROOM_PI_MODEL=gpt-6-astra
 ```
 
-Use the official `@earendil-works/pi-coding-agent` **0.85.1 or newer** (images ship 1.0.0), with its supported Node runtime on `/usr/local/bin:/usr/bin:/bin`. Provision the harness and its account credentials separately; the core does not install packages or perform login. Adapter startup verifies the resolved model/provider, native identity, and bundled context extension. Protocol compatibility must be tested before upgrading Pi.
+Use the official `@earendil-works/pi-coding-agent` **0.85.1 or newer** (Cloud images ship 1.2.0), with its supported Node runtime on `/usr/local/bin:/usr/bin:/bin`. Provision the harness and its account credentials separately; the core does not install packages or perform login. Adapter startup verifies the resolved model/provider, native identity, and bundled context extension. Protocol compatibility must be tested before upgrading Pi.
 
 Memory and CPUs (`agent_env` in `src/runtime/linux.rs`): in a container with no swap, the kernel kills the biggest process when memory runs out, often the agent, and `nproc`, Node's `os.cpus()` and Python's `os.cpu_count()` count every host CPU, so tools start a worker per host CPU. Every harness gets `BASH_ENV` (and `CLAUDE_ENV_FILE`, which Claude Code's command shells source instead), so each command it runs, and everything that command starts, is killed first (`oom_score_adj` 500); the harness and Core keep 0. With a cgroup CPU quota it also gets `OMP_NUM_THREADS` and `PYTHON_CPU_COUNT` set to the quota, a Node preload that trims `os.cpus()`, and a `sitecustomize` that brings `PYTHON_CPU_COUNT` to Python before 3.13, then runs the one it hides. Core writes the helpers to `/run/cloudroom/agent` at start. A user's own value wins; `NODE_OPTIONS` and `PYTHONPATH` keep it after Core's.
 
@@ -112,7 +112,17 @@ guard error allows the command.
 
 Rules cover root/home deletion, disk wipes, hosted repository deletion, and fork
 bombs, including the quoted command in `room-cli mac run '…'`. Blocks return a
-named reason to the agent. This is regex-based accident prevention, not a
+named reason and the text that matched. Comments, quoted text and quoted heredoc
+bodies (`<<'EOF'`) never match (#302), unless the call has a shell that could run
+them: a word like `bash`, `ssh`, `eval`, `mac run` or `git rebase -x` outside
+quotes, a script run by path or `source`, or backticks. Then the rules read the
+raw command, as before. A shell's name that a search tool only picks files with
+(`rg -t sh`, `bat -l bash`, `grep --include=*.sh`) is no shell, and a
+known tool by path (`.venv/bin/python`, `/usr/bin/node`) runs like one by name,
+unless it sits in `.` or `..` or the call names that file again, as when it
+writes it.
+Text is only blanked, and a rule must match the raw command too, so nothing new is
+blocked. This is regex-based accident prevention, not a
 sandbox or protection against arbitrary scripts and tools.
 Codex hooks were verified with 0.155.1; Pi uses the version above. Core Codex
 startup also requires the system Node runtime already used by Pi. Missing Node
@@ -120,6 +130,19 @@ fails startup rather than silently dropping the guard.
 
 `src/runtime/command-guard.mjs` owns the shared rules and hook source. The GUI's
 plugin SDK imports this same file for Local threads.
+
+## Pi and the prompt cache
+
+A model re-reads a chat from the first change on. `src/runtime/pi-requests.mjs` keeps
+the start of a chat the same for the `uncensored` and `cloudroom` providers. The GUI's
+Pi plugin uses the same file for Local threads.
+
+- **Compaction:** it repeats the chat's last answered request word for word and adds one
+  message that asks for the summary, so nearly all of it comes from the cache. Pi's own
+  compaction sends the chat again as new text. Pi's way still runs when the last
+  request is over 5 minutes old, came mostly uncached, or the reply is not a full summary.
+- **Images:** a request holds at most 10 images on `uncensored`, and 4 MiB on both. Past
+  a limit, the oldest go until about half are left, and the same ones stay out later.
 
 ## Cursor implementation preview
 
@@ -186,6 +209,10 @@ The server keeps each chat (an 8-character ID); resume uses `session/resume` and
 ## omp
 
 `src/runtime/omp.rs` runs Oh My Pi (`omp acp`) over the shared ACP protocol. The API harness ID is `omp` and the desktop provider ID is `acp-omp`. In Cloud sandboxes, `/usr/local/bin/omp` links to the on-demand launcher (`OMP_INSTALL` in `web/lib/sandbox-logins.ts`), which downloads the pinned, SHA-256-verified Linux binary on first use and imports staged credentials before exposing it. Sessions live in `~/.omp/agent/sessions` and resume via `session/resume`. Core applies `model` and `thinking` config options, supports `/compact`, and fails standalone relayed `429` or Codex `usage_limit_reached` replies.
+
+## Grok Build
+
+`src/runtime/grok.rs` runs Grok Build 2.x (`grok agent --always-approve stdio`) over the shared ACP protocol. The API harness ID is `grok` and the desktop provider ID is `acp-grok`. In Cloud sandboxes, `/usr/local/bin/grok` links to the on-demand launcher (`GROK_INSTALL`). Each session is `~/.grok/agent-host/sessions/<id>/session.sqlite` beside a small `meta.json`; Teleport moves the database and rebuilds `meta.json` from it. It signs in with a `CURSOR_API_KEY` from the Cloud environment, else with Cursor's Cloud key or browser login: both products use one account. Without any, a start is refused with `cursor_auth_required`.
 
 ## A0 Lite
 

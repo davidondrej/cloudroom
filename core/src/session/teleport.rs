@@ -407,7 +407,9 @@ impl Manager {
             }
         } else if let Some(reasoning) = reasoning
             && !match check.harness {
-                runtime::Kind::Pi => runtime::pi_reasoning_accepted(reasoning),
+                runtime::Kind::Pi | runtime::Kind::Grok => {
+                    runtime::pi_reasoning_accepted(reasoning)
+                }
                 _ => runtime::PI_REASONING_LEVELS.contains(&reasoning),
             }
         {

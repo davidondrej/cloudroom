@@ -1,12 +1,17 @@
 import {
   CLOUD_NATIVE_FORK_PROVIDERS,
+  EXPERIMENT,
   followModel,
+  isExperiment,
   usesTextFork,
   personalProjectAllowsEnvironment,
   reasoningLevelSchema,
   unofferedModelMessage,
 } from "@cloudroom/domain";
 import { cloudExecution, cloudroom, isCloudThread } from "../cloudroom/commands.js";
+import { normalizeCloudProvider, unsupportedCloudProvider } from "../cloudroom/events.js";
+import { refuseExperiment } from "../cloudroom/protocol.js";
+import { asksForExperiment } from "../plugins/plugin-mentions.js";
 import { rememberFirstAgent } from "../system/first-agent.js";
 import { noteMessageSent } from "../system/first-response-telemetry.js";
 import type { TelemetryExecution } from "../system/telemetry.js";
@@ -67,6 +72,7 @@ import {
   type PendingThreadStartContext,
 } from "./dispatch-attempt.js";
 import { setThreadStartupContext } from "@cloudroom/db";
+import { buildExistingThreadExecutionInput } from "./thread-execution-plan.js";
 import { emitPluginThreadDeleted } from "../plugins/plugin-thread-events.js";
 import {
   createThreadRecord,
@@ -648,9 +654,17 @@ async function createPendingThreadAndAttemptFirstDispatch(
     );
     if (placementHostId !== null)
       requireEnvironmentPlacementHost(deps, placementHostId);
+    const requested = buildExistingThreadExecutionInput(args.request);
     setThreadStartupContext(deps.db, {
       threadId: thread.id,
-      startupContext: JSON.stringify({ kind: "pending", ...startContext }),
+      startupContext: JSON.stringify({
+        kind: "pending",
+        ...startContext,
+        model: requested.model?.source === "explicit" ? execution.model : undefined,
+        reasoningLevel: requested.reasoningLevel?.source === "explicit"
+          ? execution.reasoningLevel
+          : undefined,
+      }),
     });
 
     await attemptDispatch(deps, {
@@ -809,6 +823,10 @@ export async function createThreadFromRequest(
     forkPoint?: ThreadForkPoint;
   } = {},
 ): Promise<CreatedThread> {
+  // `/experiment` in a new thread's first message locks it (docs/scopes/experiments.md). A fork already ran, so its agent
+  // starts a locked thread instead (EXPERIMENT_RULES).
+  if (!rawRequestInput.originKind && !rawRequestInput.sourceThreadId && !isExperiment(rawRequestInput.cloudSecrets) && asksForExperiment(rawRequestInput.input))
+    rawRequestInput = { ...rawRequestInput, executionTarget: "cloud", environment: { type: "project-default" }, cloudSecrets: EXPERIMENT, cloudAllowMac: undefined, permissionMode: undefined };
   const project = requirePublicProjectForThreadCreate(
     deps,
     rawRequestInput.projectId,
@@ -854,6 +872,7 @@ export async function createThreadFromRequest(
   }
   const sourceId = rawRequestInput.sourceThreadId ?? rawRequestInput.parentThreadId;
   const source = sourceId ? getThread(deps.db, sourceId) : null;
+  refuseExperiment(source);
   // Imported chats are old work: they start nothing and keep the model they ran.
   const importsChat =
     options.importedFork !== undefined ||
@@ -961,6 +980,11 @@ export async function createThreadFromRequest(
   const localFork = cloudSourceFork && rawRequestInput.executionTarget !== "cloud" && (rawRequestInput.executionTarget === "local" || rawRequestInput.environment.type !== "project-default");
   const cloudFork = cloudSourceFork && !localFork;
   const toCloud = rawRequestInput.executionTarget === "cloud" || (cloudSourceFork && !localFork);
+  if ((toCloud || cloudChild) && rawRequestInput.providerId !== undefined) {
+    const providerId = normalizeCloudProvider(rawRequestInput.providerId);
+    if (!providerId) throw unsupportedCloudProvider(rawRequestInput.providerId);
+    rawRequestInput = { ...rawRequestInput, providerId };
+  }
   // A fork the source's harness can't clone copies the chat as text (ADR 20261121-141157). A Cloud source reaches a Local
   // clone only through Teleport's copy, which takes Claude Code and Codex.
   const textFork = source !== null && rawRequestInput.originKind === "fork" && Boolean(rawRequestInput.sourceThreadId) && !options.importedText && !options.forkPoint && !options.freshFork && usesTextFork(
@@ -1061,7 +1085,10 @@ export async function createThreadFromRequest(
   const pluginMetadata = resolveCreateThreadPluginMetadata(rawRequestInput);
   const requestInput = { ...rawRequestInput };
   requestInput.input = (
-    await appendPluginMentionContext({ input: requestInput.input })
+    await appendPluginMentionContext(
+      { input: requestInput.input },
+      cloudroom(deps).sandboxes.currentPlan(),
+    )
   ).input;
   assertProjectWorkspaceCompatibility(project, requestInput);
   const { environment } = requestInput;

@@ -663,7 +663,8 @@ impl Local {
         match record.kind.as_str() {
             "receipt" => {
                 let receipt = serde_json::from_value::<Receipt>(record.data.clone())?;
-                if receipt.command == "prompt" {
+                // A report that joined a waiting one is an `edit`.
+                if matches!(receipt.command.as_str(), "prompt" | "edit") {
                     session.pending_notices.remove(&receipt.request_id);
                 } else if receipt.command == "steer"
                     && receipt.state == "completed"
@@ -745,6 +746,17 @@ impl Local {
                 }
                 if receipt.command == "start" && session.title.is_none() {
                     session.title = receipt.input["title"].as_str().map(str::to_owned);
+                }
+                // The user's own work after an archive (an app's or the phone's, automatic resumes too), by its first
+                // receipt: the archive is no longer their latest word. Core's notices and agents' tells aren't theirs.
+                if [
+                    "prompt", "steer", "edit", "rewind", "resume", "compact", "clear", "goal",
+                ]
+                .contains(&receipt.command.as_str())
+                    && !session.receipts.contains_key(&receipt.request_id)
+                    && (super::user_request(&receipt.request_id) || receipt.input["person"] == true)
+                {
+                    session.archived_since = None;
                 }
                 // Which computer last used the thread, and a user's prompt cancelling an archive the agent made (#237).
                 if matches!(
@@ -1081,6 +1093,7 @@ impl Local {
             }
             "archive" => {
                 session.archived = true;
+                session.archived_since = Some(record.sequence);
                 // The thread's own archive by its agent reaches the website, once no other visible thread is left in
                 // the sandbox (relay.rs). A user's archive went there from the app.
                 session.owe("archived", &record.data, record.sequence);
@@ -1115,11 +1128,17 @@ impl Local {
             // A user's restore (#237): its own kind, which apps before it ignore. An archive still owed is dropped.
             "unarchive" => {
                 session.archived = false;
+                session.archived_since = None;
                 session
                     .thread_reports
                     .retain(|report| report["kind"] != "archived");
             }
-            "continuing" => session.continuing = record.data["session"].as_str().map(str::to_owned),
+            "continuing" => {
+                session.continuing = record.data["session"].as_str().map(str::to_owned);
+                if let Some(taken) = record.data["taken"].as_str() {
+                    session.continued_by = Some(taken.to_owned());
+                }
+            }
             "continued" => {
                 session.continued = Some(record.data.clone());
                 session.service_tier = prompt::service_tier(&record.data);

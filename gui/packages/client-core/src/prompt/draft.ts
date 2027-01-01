@@ -1,5 +1,5 @@
-// What the user is writing in a prompt box: text, mentions, files and quoted chat messages.
-// A quoted message shows as a short chip line; `contexts` holds the full text behind it until send.
+// What the user is writing in a prompt box: text, mentions, files, quoted chat messages and page notes.
+// A quote or a page note shows as a short chip; `contexts` holds the full text behind it until send.
 import {
   promptTextMentionSchema,
   type PromptInput,
@@ -15,6 +15,7 @@ import {
   updateCodeFenceState,
   type CodeFenceState,
 } from "./message-context.js";
+import { PAGE_TAG, parsePageNote, type PageNote } from "./page-notes.js";
 
 /** A list where one bad entry is dropped instead of losing the whole draft. */
 const tolerantList = <T>(item: z.ZodType<T>) =>
@@ -28,6 +29,7 @@ const attachmentSchema = z.object({
   name: z.string(),
   sizeBytes: z.number(),
   mimeType: z.string().optional(),
+  sourceProjectId: z.string().optional(),
 });
 const mentionsSchema = tolerantList(promptTextMentionSchema);
 const contextSchema = z.object({
@@ -270,6 +272,11 @@ const relabelChips = (
   });
 
 function contextLabel(text: string, messageNumber: number | null): string {
+  const note = parsePageNote(text);
+  if (note)
+    return note.kind === "comment"
+      ? `[comment ${note.number}]`
+      : "[page element]";
   const words = text.split(/\s+/u).filter(Boolean).length;
   const number = messageNumber === null ? "" : ` #${messageNumber}`;
   return `[message${number} - ${words} ${words === 1 ? "word" : "words"}]`;
@@ -323,6 +330,69 @@ export function appendMessageContextToDraft(
     },
     attachments,
   );
+}
+
+/** Adds a comment on its own line, or a tag right where the text ends. */
+export function appendPageNoteToDraft(
+  state: PromptDraftState,
+  text: string,
+): PromptDraftState {
+  const used = state.contexts ?? [];
+  const context = withUniqueLabel(
+    { label: contextLabel(text, null), text },
+    used,
+  );
+  const [space, hasSpace] =
+    parsePageNote(text)?.kind === "element"
+      ? [" ", /(?:^|\s)$/u]
+      : ["\n", /(?:^|\n)$/u];
+  const gap = hasSpace.test(state.text) ? "" : space;
+  return {
+    ...state,
+    text: `${state.text}${gap}${messageContextLine(context.label)}${space}`,
+    contexts: putContext(used, context),
+  };
+}
+
+/** The comments whose chips are still in the text. */
+export function pageCommentsInDraft({
+  text,
+  contexts = [],
+}: PromptDraftState): Extract<PageNote, { kind: "comment" }>[] {
+  const shown = new Set(findMessageContextLines(text).map(({ label }) => label));
+  return contexts.flatMap((context) => {
+    const note = shown.has(context.label) ? parsePageNote(context.text) : null;
+    return note?.kind === "comment" ? [note] : [];
+  });
+}
+
+/** In a sent message, a tag reads as one word of its sentence again. */
+export function showPageElementsInline(
+  text: string,
+  mentions: readonly PromptTextMention[],
+): { text: string; mentions: PromptTextMention[] } {
+  const tags = splitMessageContextSegments(text).flatMap((segment) => {
+    const note =
+      segment.kind === "context" ? parsePageNote(segment.text) : null;
+    if (note?.kind !== "element") return [];
+    const word = `@${note.name}`;
+    const resource = {
+      kind: "plugin" as const,
+      pluginId: PAGE_TAG,
+      icon: "Cursor",
+      itemId: note.selector || note.name,
+      label: note.name,
+    };
+    return [
+      {
+        start: segment.start,
+        end: segment.end,
+        text: word,
+        mentions: [{ start: 0, end: word.length, resource }],
+      },
+    ];
+  });
+  return replaceRanges({ text, mentions: [...mentions] }, tags);
 }
 
 /** A quote can land before its message number is known; this fills the number in later. */

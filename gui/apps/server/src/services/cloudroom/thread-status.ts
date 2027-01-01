@@ -44,7 +44,8 @@ export function cloudThreadStatus(rt: CloudRuntime, queue: CloudQueue, threadId:
     model: saved.model,
     reasoning,
     serviceTier,
-    error: saved.error ?? issues.find((issue) => !issue.reconnecting)?.message ?? null,
+    // While its server holds the thread back, that wait is the news, not an older error.
+    error: rt.sandboxes.held(sandbox ?? "") ? null : saved.error ?? issues.find((issue) => !issue.reconnecting)?.message ?? null,
     reconnecting: issues.some((issue) => issue.reconnecting),
     reconnectReason: sandbox && !saved.sessionId && entry?.connectionIssues?.delivery?.reconnecting
       ? rt.sandboxes.reconnectReason(sandbox) : undefined,
@@ -54,6 +55,7 @@ export function cloudThreadStatus(rt: CloudRuntime, queue: CloudQueue, threadId:
     awake: !sandbox || rt.sandboxes.isAwake(sandbox ?? ""),
     waking: Boolean(sandbox) && rt.sandboxes.isWaking(sandbox ?? ""),
     agentWaking: Boolean(entry?.agentWaking),
+    commandWaiting: Boolean(entry?.commandWaiting),
     vps: rt.sandboxes.onVps(sandbox ?? ""),
     move: rt.sandboxes.moveState(sandbox ?? ""),
     waiting: rt.sandboxes.waitNotice(sandbox ?? ""),

@@ -11,6 +11,7 @@ import {
   gitHostPullRequestSchema,
 } from "@cloudroom/domain";
 import { sanitizeInheritedChildProcessEnv } from "@cloudroom/process-utils";
+import { GIT_NO_FETCH_ENV, repoConfigSafety } from "room-environment-provider-host/git";
 import { runGit, type GitCommandResult, WorkspaceError } from "./git.js";
 
 const execFileAsync = promisify(execFile);
@@ -573,6 +574,15 @@ async function getPullRequestTarget(
   };
 }
 
+/** `gh` starts Git in the checkout, so it gets the same environment as our own Git reads (#3721). */
+async function ghEnv(args: GitHostCliOptions & { cwd: string }): Promise<NodeJS.ProcessEnv> {
+  const env = sanitizeInheritedChildProcessEnv({
+    env: process.env,
+    ...(args.shellPath !== undefined ? { shellPath: args.shellPath } : {}),
+  });
+  return (await repoConfigSafety(args.cwd, { env: { ...env, ...GIT_NO_FETCH_ENV } })).env;
+}
+
 export async function getPullRequestForCurrentBranch(
   args: GetPullRequestForCurrentBranchArgs,
 ): Promise<GitHostPullRequestLookup> {
@@ -592,10 +602,7 @@ export async function getPullRequestForCurrentBranch(
     ({ stdout } = await execFileAsync("gh", ghArgs, {
       cwd: args.cwd,
       encoding: "utf8",
-      env: sanitizeInheritedChildProcessEnv({
-        env: process.env,
-        ...(args.shellPath !== undefined ? { shellPath: args.shellPath } : {}),
-      }),
+      env: await ghEnv(args),
       timeout: GH_PR_VIEW_TIMEOUT_MS,
       maxBuffer: GH_PR_VIEW_MAX_BUFFER_BYTES,
       windowsHide: true,
@@ -628,10 +635,7 @@ export async function runPullRequestActionForCurrentBranch(
     await execFileAsync("gh", ghArgs, {
       cwd: args.cwd,
       encoding: "utf8",
-      env: sanitizeInheritedChildProcessEnv({
-        env: process.env,
-        ...(args.shellPath !== undefined ? { shellPath: args.shellPath } : {}),
-      }),
+      env: await ghEnv(args),
       timeout: GH_PR_ACTION_TIMEOUT_MS,
       maxBuffer: GH_PR_ACTION_MAX_BUFFER_BYTES,
       windowsHide: true,

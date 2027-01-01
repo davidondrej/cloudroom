@@ -44,7 +44,7 @@ export function TasksMarkdownEditor({
       extensions: [
         StarterKit,
         Placeholder.configure({ placeholder }),
-        Image.configure({ inline: false }),
+        Image.configure({ inline: false, HTMLAttributes: { "data-streamer-mode-hide": "Picture" } }),
         Table.configure({ resizable: false }),
         TableRow,
         TableHeader,

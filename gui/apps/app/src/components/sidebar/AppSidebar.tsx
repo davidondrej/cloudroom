@@ -41,7 +41,11 @@ import {
   useDirectorThreadWarmup,
   useShortcutTargetPreload,
 } from "./app-sidebar/warmup-hooks";
-import { ProjectList } from "./ProjectList";
+import {
+  PluginThreadListTopSlot,
+  ProjectList,
+  TopSlotAboveContext,
+} from "./ProjectList";
 import { SidebarResizeHandle, SidebarTopReserveRow } from "./SidebarChrome";
 import { SidebarNavigationRegion } from "./SidebarNavigationRegion";
 import { SidebarNeedsYou } from "./SidebarNeedsYou";
@@ -117,7 +121,12 @@ export function AppSidebar({
     revision,
     preloadOff,
   );
-  useDirectorThreadWarmup(sidebarRef, activeThreadId, preloadOff);
+  useDirectorThreadWarmup(
+    sidebarRef,
+    activeThreadId,
+    preloadOff,
+    replacement.kind === "plugin",
+  );
 
   const shortcutKeysById = useSidebarShortcutNavigation({
     sidebarRef,
@@ -168,6 +177,9 @@ export function AppSidebar({
         )}
         data-testid="app-sidebar-navigation-divider"
       />
+      {replacement.kind === "plugin" ? (
+        <PluginThreadListTopSlot hidden={customizeActive} />
+      ) : null}
       {customizeActive ? null : <SidebarNeedsYou onNavigate={closeOnMobile} />}
       <SidebarContent
         // The footer's Archived list shrinks before the threads do.
@@ -178,14 +190,16 @@ export function AppSidebar({
         onScroll={closePurposeCard}
       >
         {replacement.kind === "plugin" ? (
-          <Suspense fallback={defaultThreadList}>
-            <LazyPluginThreadList
-              replacement={replacement}
-              original={defaultThreadList}
-              searchQuery=""
-              onNavigate={closeOnMobile}
-            />
-          </Suspense>
+          <TopSlotAboveContext.Provider value>
+            <Suspense fallback={defaultThreadList}>
+              <LazyPluginThreadList
+                replacement={replacement}
+                original={defaultThreadList}
+                searchQuery=""
+                onNavigate={closeOnMobile}
+              />
+            </Suspense>
+          </TopSlotAboveContext.Provider>
         ) : (
           <>
             {defaultThreadList}

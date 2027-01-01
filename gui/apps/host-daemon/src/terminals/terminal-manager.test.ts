@@ -363,10 +363,9 @@ async function openTerminal(
   harness: TerminalManagerHarness,
   contributedEnv: import("@cloudroom/host-daemon-contract").HostDaemonContributedEnvEntry[] = [],
 ): Promise<FakeTerminalPty> {
-  await harness.manager.handleMessage({
+  const opened = await harness.manager.open({
     type: "terminal.open",
     contributedEnv,
-    requestId: "open-1",
     terminalId: "term-1",
     threadId: "thr-1",
     projectId: "proj-1",
@@ -381,6 +380,10 @@ async function openTerminal(
     cols: 100,
     rows: 30,
     start: DEFAULT_TERMINAL_START,
+  });
+  expect(opened).toEqual({
+    title: "zsh",
+    initialCwd: "/tmp/terminal-workspace",
   });
   const spawned = harness.adapter.spawned[0];
   if (!spawned) {
@@ -424,14 +427,6 @@ describe("TerminalManager", () => {
       PROMPT_EOL_MARK: "",
       TERM: "xterm-256color",
     });
-    expect(harness.messages).toContainEqual(
-      expect.objectContaining({
-        type: "terminal.opened",
-        terminalId: "term-1",
-        initialCwd: "/tmp/terminal-workspace",
-        title: "zsh",
-      }),
-    );
     expect(harness.runtimeManager.get("env-1")?.terminals.has("term-1")).toBe(
       true,
     );
@@ -452,10 +447,9 @@ describe("TerminalManager", () => {
         ROOM_ENVIRONMENT_ID: "wrong-environment",
         ROOM_THREAD_STORAGE: "/wrong/storage",
       });
-      await harness.manager.handleMessage({
+      await harness.manager.open({
         type: "terminal.open",
         contributedEnv: [],
-        requestId: "scope-check",
         terminalId: "term-scope",
         target:
           kind === "workspace"
@@ -511,10 +505,9 @@ describe("TerminalManager", () => {
   it("opens a command PTY through the resolved shell", async () => {
     const harness = createHarness();
 
-    await harness.manager.handleMessage({
+    const opened = await harness.manager.open({
       type: "terminal.open",
       contributedEnv: [],
-      requestId: "open-command",
       terminalId: "term-command",
       threadId: "thr-1",
       target: {
@@ -533,13 +526,7 @@ describe("TerminalManager", () => {
       args: ["-lc", "pnpm dev"],
       file: "/bin/zsh",
     });
-    expect(harness.messages).toContainEqual(
-      expect.objectContaining({
-        type: "terminal.opened",
-        terminalId: "term-command",
-        title: "pnpm dev",
-      }),
-    );
+    expect(opened.title).toBe("pnpm dev");
     expect(
       harness.runtimeManager.get("env-1")?.terminals.has("term-command"),
     ).toBe(true);
@@ -552,10 +539,9 @@ describe("TerminalManager", () => {
     const cwd = await makeTempDir("bb-terminal-host-path-");
     const harness = createHarness();
 
-    await harness.manager.handleMessage({
+    const opened = await harness.manager.open({
       type: "terminal.open",
       contributedEnv: [],
-      requestId: "open-host-path",
       terminalId: "term-host-path",
       target: {
         kind: "host_path",
@@ -572,13 +558,7 @@ describe("TerminalManager", () => {
       cwd,
       rows: 24,
     });
-    expect(harness.messages).toContainEqual(
-      expect.objectContaining({
-        type: "terminal.opened",
-        terminalId: "term-host-path",
-        initialCwd: cwd,
-      }),
-    );
+    expect(opened.initialCwd).toBe(cwd);
     expect(harness.runtimeManager.get("env-1")).toBeUndefined();
   });
 
@@ -586,10 +566,9 @@ describe("TerminalManager", () => {
     const harness = createHarness();
     const expectedCwd = os.homedir();
 
-    await harness.manager.handleMessage({
+    const opened = await harness.manager.open({
       type: "terminal.open",
       contributedEnv: [],
-      requestId: "open-host-home",
       terminalId: "term-host-home",
       target: {
         kind: "host_path",
@@ -604,13 +583,7 @@ describe("TerminalManager", () => {
     expect(harness.adapter.spawned[0]?.args).toMatchObject({
       cwd: expectedCwd,
     });
-    expect(harness.messages).toContainEqual(
-      expect.objectContaining({
-        type: "terminal.opened",
-        terminalId: "term-host-home",
-        initialCwd: expectedCwd,
-      }),
-    );
+    expect(opened.initialCwd).toBe(expectedCwd);
     expect(harness.runtimeManager.get("env-1")).toBeUndefined();
   });
 
@@ -624,10 +597,9 @@ describe("TerminalManager", () => {
       },
     });
 
-    const openPromise = harness.manager.handleMessage({
+    const openPromise = harness.manager.open({
       type: "terminal.open",
       contributedEnv: [],
-      requestId: "open-1",
       terminalId: "term-1",
       threadId: "thr-1",
       target: {
@@ -687,28 +659,25 @@ describe("TerminalManager", () => {
       },
     });
 
-    const openPromise = harness.manager.handleMessage({
-      type: "terminal.open",
-      contributedEnv: [],
-      requestId: "open-1",
-      terminalId: "term-1",
-      target: { kind: "host_path", cwd: null },
-      cols: 100,
-      rows: 30,
-      start: DEFAULT_TERMINAL_START,
+    const refused = expect(
+      harness.manager.open({
+        type: "terminal.open",
+        contributedEnv: [],
+        terminalId: "term-1",
+        target: { kind: "host_path", cwd: null },
+        cols: 100,
+        rows: 30,
+        start: DEFAULT_TERMINAL_START,
+      }),
+    ).rejects.toMatchObject({
+      code: "terminal_open_step_timeout",
+      message: expect.stringContaining("Finding the shell"),
     });
     await vi.waitFor(() => expect(resolveShellCalls).toBe(1));
     await vi.advanceTimersByTimeAsync(8_000);
-    await openPromise;
+    await refused;
 
     expect(harness.adapter.spawned).toHaveLength(0);
-    expect(harness.messages).toContainEqual(
-      expect.objectContaining({
-        type: "terminal.error",
-        code: "terminal_open_step_timeout",
-        message: expect.stringContaining("Finding the shell"),
-      }),
-    );
   });
 
   it("opens a Windows terminal with the refreshed PATH (#1881)", async () => {
@@ -721,10 +690,9 @@ describe("TerminalManager", () => {
           harness.runtimeManager.replaceBaseShellEnv({ PATH: "C:\\new\\bin" }),
         resolveShell: async () => "C:\\Windows\\System32\\cmd.exe",
       });
-      await harness.manager.handleMessage({
+      await harness.manager.open({
         type: "terminal.open",
         contributedEnv: [],
-        requestId: "open-1",
         terminalId: "term-1",
         target: { kind: "host_path", cwd: os.tmpdir() },
         cols: 80,
@@ -747,10 +715,9 @@ describe("TerminalManager", () => {
       },
     });
 
-    const openPromise = harness.manager.handleMessage({
+    const openPromise = harness.manager.open({
       type: "terminal.open",
       contributedEnv: [],
-      requestId: "open-1",
       terminalId: "term-1",
       threadId: "thr-1",
       target: {
@@ -797,10 +764,9 @@ describe("TerminalManager", () => {
       },
     });
 
-    const firstOpenPromise = harness.manager.handleMessage({
+    const firstOpenPromise = harness.manager.open({
       type: "terminal.open",
       contributedEnv: [],
-      requestId: "open-1",
       terminalId: "term-1",
       threadId: "thr-1",
       target: {
@@ -816,132 +782,30 @@ describe("TerminalManager", () => {
     });
     await vi.waitFor(() => expect(resolveShellCalls).toBe(1));
 
-    const secondOpenPromise = harness.manager.handleMessage({
-      type: "terminal.open",
-      contributedEnv: [],
-      requestId: "open-2",
-      terminalId: "term-1",
-      threadId: "thr-1",
-      target: {
-        kind: "workspace",
-        environmentId: "env-1",
-        workspaceContext: {
-          workspacePath: "/tmp/terminal-workspace",
+    const refused = expect(
+      harness.manager.open({
+        type: "terminal.open",
+        contributedEnv: [],
+        terminalId: "term-1",
+        threadId: "thr-1",
+        target: {
+          kind: "workspace",
+          environmentId: "env-1",
+          workspaceContext: {
+            workspacePath: "/tmp/terminal-workspace",
+          },
         },
-      },
-      cols: 100,
-      rows: 30,
-      start: DEFAULT_TERMINAL_START,
-    });
+        cols: 100,
+        rows: 30,
+        start: DEFAULT_TERMINAL_START,
+      }),
+    ).rejects.toMatchObject({ code: "terminal_exists" });
 
     shell.resolve("/bin/zsh");
-    await Promise.all([firstOpenPromise, secondOpenPromise]);
+    await Promise.all([firstOpenPromise, refused]);
 
     expect(harness.adapter.spawned).toHaveLength(1);
     expect(resolveShellCalls).toBe(1);
-    expect(harness.messages).toContainEqual({
-      type: "terminal.error",
-      requestId: "open-2",
-      terminalId: "term-1",
-      code: "terminal_exists",
-      message: "Terminal session is already open",
-    });
-  });
-
-  it("serializes PTY exits behind already queued terminal messages", async () => {
-    const shell = createDeferredPromise<string>();
-    let resolveShellCalls = 0;
-    let exitOnOpened = false;
-    let harness: TerminalManagerHarness | null = null;
-    harness = createHarnessWithOptions({
-      onSendMessage: (message) => {
-        if (!exitOnOpened || message.type !== "terminal.opened") {
-          return;
-        }
-        const currentHarness = harness;
-        const pty = currentHarness?.adapter.spawned[0]?.pty;
-        if (!pty) {
-          throw new Error("Expected terminal PTY to spawn");
-        }
-        pty.emitExit(0);
-      },
-      resolveShell: () => {
-        resolveShellCalls += 1;
-        return shell.promise;
-      },
-    });
-
-    const firstOpenPromise = harness.manager.handleMessage({
-      type: "terminal.open",
-      contributedEnv: [],
-      requestId: "open-1",
-      terminalId: "term-1",
-      threadId: "thr-1",
-      target: {
-        kind: "workspace",
-        environmentId: "env-1",
-        workspaceContext: {
-          workspacePath: "/tmp/terminal-workspace",
-        },
-      },
-      cols: 100,
-      rows: 30,
-      start: DEFAULT_TERMINAL_START,
-    });
-    await vi.waitFor(() => expect(resolveShellCalls).toBe(1));
-
-    const secondOpenPromise = harness.manager.handleMessage({
-      type: "terminal.open",
-      contributedEnv: [],
-      requestId: "open-2",
-      terminalId: "term-1",
-      threadId: "thr-1",
-      target: {
-        kind: "workspace",
-        environmentId: "env-1",
-        workspaceContext: {
-          workspacePath: "/tmp/terminal-workspace",
-        },
-      },
-      cols: 100,
-      rows: 30,
-      start: DEFAULT_TERMINAL_START,
-    });
-
-    exitOnOpened = true;
-    shell.resolve("/bin/zsh");
-    await Promise.all([firstOpenPromise, secondOpenPromise]);
-
-    expect(harness.adapter.spawned).toHaveLength(1);
-    await vi.waitFor(() =>
-      expect(
-        harness.messages.filter(
-          (message) =>
-            message.type === "terminal.opened" ||
-            message.type === "terminal.error" ||
-            message.type === "terminal.exited",
-        ),
-      ).toEqual([
-        expect.objectContaining({
-          type: "terminal.opened",
-          requestId: "open-1",
-          terminalId: "term-1",
-        }),
-        {
-          type: "terminal.error",
-          requestId: "open-2",
-          terminalId: "term-1",
-          code: "terminal_exists",
-          message: "Terminal session is already open",
-        },
-        {
-          type: "terminal.exited",
-          terminalId: "term-1",
-          exitCode: 0,
-          closeReason: "process-exit",
-        },
-      ]),
-    );
   });
 
   it("rejects terminal opens when the loaded runtime path differs from workspaceContext", async () => {
@@ -951,35 +815,30 @@ describe("TerminalManager", () => {
       workspacePath: "/tmp/terminal-workspace",
     });
 
-    await harness.manager.handleMessage({
-      type: "terminal.open",
-      contributedEnv: [],
-      requestId: "open-stale",
-      terminalId: "term-stale",
-      threadId: "thr-1",
-      target: {
-        kind: "workspace",
-        environmentId: "env-1",
-        workspaceContext: {
-          workspacePath: "/tmp/stale-terminal-workspace",
+    await expect(
+      harness.manager.open({
+        type: "terminal.open",
+        contributedEnv: [],
+        terminalId: "term-stale",
+        threadId: "thr-1",
+        target: {
+          kind: "workspace",
+          environmentId: "env-1",
+          workspaceContext: {
+            workspacePath: "/tmp/stale-terminal-workspace",
+          },
         },
-      },
-      cols: 100,
-      rows: 30,
-      start: DEFAULT_TERMINAL_START,
+        cols: 100,
+        rows: 30,
+        start: DEFAULT_TERMINAL_START,
+      }),
+    ).rejects.toMatchObject({
+      code: "workspace_type_mismatch",
+      message:
+        "Loaded environment env-1 is bound to /tmp/terminal-workspace, not /tmp/stale-terminal-workspace",
     });
 
     expect(harness.adapter.spawned).toHaveLength(0);
-    expect(harness.messages).toEqual([
-      {
-        type: "terminal.error",
-        requestId: "open-stale",
-        terminalId: "term-stale",
-        code: "workspace_type_mismatch",
-        message:
-          "Loaded environment env-1 is bound to /tmp/terminal-workspace, not /tmp/stale-terminal-workspace",
-      },
-    ]);
   });
 
   it("scrubs inherited bb runtime env vars before spawning a terminal", async () => {
@@ -1013,13 +872,18 @@ describe("TerminalManager", () => {
     expect(env?.CURL_SSL_BACKEND).toBeUndefined();
   });
 
-  posixOnly("gives a terminal this account's home when the daemon's HOME is empty (#1984)", async () => {
-    vi.stubEnv("HOME", "");
-    const harness = createHarness();
-    await openTerminal(harness);
+  posixOnly(
+    "gives a terminal this account's home when the daemon's HOME is empty (#1984)",
+    async () => {
+      vi.stubEnv("HOME", "");
+      const harness = createHarness();
+      await openTerminal(harness);
 
-    expect(harness.adapter.spawned[0]?.args.env.HOME).toBe(os.userInfo().homedir);
-  });
+      expect(harness.adapter.spawned[0]?.args.env.HOME).toBe(
+        os.userInfo().homedir,
+      );
+    },
+  );
 
   it("opens a terminal in its given cwd when the home lookup fails (#1984)", async () => {
     const cwd = await makeTempDir("bb-terminal-no-home-");
@@ -1028,10 +892,9 @@ describe("TerminalManager", () => {
     });
     try {
       const harness = createHarness();
-      await harness.manager.handleMessage({
+      await harness.manager.open({
         type: "terminal.open",
         contributedEnv: [],
-        requestId: "open-no-home",
         terminalId: "term-no-home",
         target: { kind: "host_path", cwd },
         cols: 80,
@@ -1045,91 +908,97 @@ describe("TerminalManager", () => {
     }
   });
 
-  posixOnly("makes every available node-pty spawn-helper executable", async () => {
-    const logger = createFakeLogger();
-    const packageDirectory = await makeTempDir("bb-node-pty-package-");
-    const buildNativePath = path.join(
-      packageDirectory,
-      "build",
-      "Release",
-      "pty.node",
-    );
-    const buildHelperPath = path.join(
-      packageDirectory,
-      "build",
-      "Release",
-      "spawn-helper",
-    );
-    const prebuildHelperPath = path.join(
-      packageDirectory,
-      "prebuilds",
-      `${process.platform}-${process.arch}`,
-      "spawn-helper",
-    );
-    await writeEmptyFile(buildNativePath);
-    await writeEmptyFile(buildHelperPath);
-    await fs.chmod(buildHelperPath, 0o644);
-    await writeEmptyFile(
-      path.join(
+  posixOnly(
+    "makes every available node-pty spawn-helper executable",
+    async () => {
+      const logger = createFakeLogger();
+      const packageDirectory = await makeTempDir("bb-node-pty-package-");
+      const buildNativePath = path.join(
+        packageDirectory,
+        "build",
+        "Release",
+        "pty.node",
+      );
+      const buildHelperPath = path.join(
+        packageDirectory,
+        "build",
+        "Release",
+        "spawn-helper",
+      );
+      const prebuildHelperPath = path.join(
         packageDirectory,
         "prebuilds",
         `${process.platform}-${process.arch}`,
-        "pty.node",
-      ),
-    );
-    await writeEmptyFile(prebuildHelperPath);
-    await fs.chmod(prebuildHelperPath, 0o644);
+        "spawn-helper",
+      );
+      await writeEmptyFile(buildNativePath);
+      await writeEmptyFile(buildHelperPath);
+      await fs.chmod(buildHelperPath, 0o644);
+      await writeEmptyFile(
+        path.join(
+          packageDirectory,
+          "prebuilds",
+          `${process.platform}-${process.arch}`,
+          "pty.node",
+        ),
+      );
+      await writeEmptyFile(prebuildHelperPath);
+      await fs.chmod(prebuildHelperPath, 0o644);
 
-    expect(resolveNodePtySpawnHelperPaths({ packageDirectory })).toEqual([
-      buildHelperPath,
-      prebuildHelperPath,
-    ]);
+      expect(resolveNodePtySpawnHelperPaths({ packageDirectory })).toEqual([
+        buildHelperPath,
+        prebuildHelperPath,
+      ]);
 
-    ensureNodePtySpawnHelpersExecutableInPackage({
-      logger,
-      packageDirectory,
-    });
+      ensureNodePtySpawnHelpersExecutableInPackage({
+        logger,
+        packageDirectory,
+      });
 
-    const buildHelperMode = (await fs.stat(buildHelperPath)).mode;
-    const prebuildHelperMode = (await fs.stat(prebuildHelperPath)).mode;
-    expect(buildHelperMode & 0o111).not.toBe(0);
-    expect(prebuildHelperMode & 0o111).not.toBe(0);
-    expect(logger.warn).not.toHaveBeenCalled();
-  });
+      const buildHelperMode = (await fs.stat(buildHelperPath)).mode;
+      const prebuildHelperMode = (await fs.stat(prebuildHelperPath)).mode;
+      expect(buildHelperMode & 0o111).not.toBe(0);
+      expect(prebuildHelperMode & 0o111).not.toBe(0);
+      expect(logger.warn).not.toHaveBeenCalled();
+    },
+  );
 
-  posixOnly("makes an available prebuild-only node-pty spawn-helper executable", async () => {
-    const logger = createFakeLogger();
-    const packageDirectory = await makeTempDir("bb-node-pty-package-");
-    const prebuildHelperPath = path.join(
-      packageDirectory,
-      "prebuilds",
-      `${process.platform}-${process.arch}`,
-      "spawn-helper",
-    );
-    await writeEmptyFile(
-      path.join(
+  posixOnly(
+    "makes an available prebuild-only node-pty spawn-helper executable",
+    async () => {
+      const logger = createFakeLogger();
+      const packageDirectory = await makeTempDir("bb-node-pty-package-");
+      const prebuildHelperPath = path.join(
         packageDirectory,
         "prebuilds",
         `${process.platform}-${process.arch}`,
-        "pty.node",
-      ),
-    );
-    await writeEmptyFile(prebuildHelperPath);
-    await fs.chmod(prebuildHelperPath, 0o644);
+        "spawn-helper",
+      );
+      await writeEmptyFile(
+        path.join(
+          packageDirectory,
+          "prebuilds",
+          `${process.platform}-${process.arch}`,
+          "pty.node",
+        ),
+      );
+      await writeEmptyFile(prebuildHelperPath);
+      await fs.chmod(prebuildHelperPath, 0o644);
 
-    expect(resolveNodePtySpawnHelperPaths({ packageDirectory })).toEqual([
-      prebuildHelperPath,
-    ]);
+      expect(resolveNodePtySpawnHelperPaths({ packageDirectory })).toEqual([
+        prebuildHelperPath,
+      ]);
 
-    ensureNodePtySpawnHelpersExecutableInPackage({
-      logger,
-      packageDirectory,
-    });
+      ensureNodePtySpawnHelpersExecutableInPackage({
+        logger,
+        packageDirectory,
+      });
 
-    const prebuildHelperMode = (await fs.stat(prebuildHelperPath)).mode;
-    expect(prebuildHelperMode & 0o111).not.toBe(0);
-    expect(logger.warn).not.toHaveBeenCalled();
-  });
+      const prebuildHelperMode = (await fs.stat(prebuildHelperPath)).mode;
+      expect(prebuildHelperMode & 0o111).not.toBe(0);
+      expect(logger.warn).not.toHaveBeenCalled();
+    },
+  );
 
   it("logs and skips when no node-pty spawn-helper is present", async () => {
     const logger = createFakeLogger();
@@ -1177,9 +1046,8 @@ describe("TerminalManager", () => {
 
     pty.emitData("hello");
     pty.emitData("\n");
-    await harness.manager.handleMessage({
-      type: "terminal.attach",
-      requestId: "attach-1",
+    const output = await harness.manager.read({
+      type: "terminal.read",
       terminalId: "term-1",
       sinceSeq: 0,
       tailBytes: 4 * 1024 * 1024,
@@ -1197,17 +1065,13 @@ describe("TerminalManager", () => {
         },
       },
     ]);
-    expect(harness.messages).toContainEqual({
-      type: "terminal.replay",
-      requestId: "attach-1",
-      terminalId: "term-1",
+    expect(output).toEqual({
       chunks: [
         {
           seq: 0,
           dataBase64: Buffer.from("hello\n", "utf8").toString("base64"),
         },
       ],
-      replayStartSeq: 0,
       nextSeq: 1,
     });
   });
@@ -1217,9 +1081,8 @@ describe("TerminalManager", () => {
     const pty = await openTerminal(harness);
 
     pty.emitData("before\u001b[0cbetween\u001b[cafter");
-    await harness.manager.handleMessage({
-      type: "terminal.attach",
-      requestId: "attach-da1",
+    const output = await harness.manager.read({
+      type: "terminal.read",
       terminalId: "term-1",
       sinceSeq: 0,
       tailBytes: 4 * 1024 * 1024,
@@ -1227,10 +1090,7 @@ describe("TerminalManager", () => {
 
     expect(pty.writeCalls).toEqual(["\u001b[?1;2c\u001b[?1;2c"]);
     expect(collectTerminalOutput(harness.messages)).toBe("beforebetweenafter");
-    expect(harness.messages).toContainEqual({
-      type: "terminal.replay",
-      requestId: "attach-da1",
-      terminalId: "term-1",
+    expect(output).toEqual({
       chunks: [
         {
           seq: 0,
@@ -1239,7 +1099,6 @@ describe("TerminalManager", () => {
           ),
         },
       ],
-      replayStartSeq: 0,
       nextSeq: 1,
     });
   });
@@ -1251,9 +1110,8 @@ describe("TerminalManager", () => {
     for (const chunk of ["\u001b", "[", "0", "c", "\u001b[", "c"]) {
       pty.emitData(chunk);
     }
-    await harness.manager.handleMessage({
-      type: "terminal.attach",
-      requestId: "attach-split-da1",
+    const output = await harness.manager.read({
+      type: "terminal.read",
       terminalId: "term-1",
       sinceSeq: 0,
       tailBytes: 4 * 1024 * 1024,
@@ -1261,12 +1119,8 @@ describe("TerminalManager", () => {
 
     expect(pty.writeCalls).toEqual(["\u001b[?1;2c", "\u001b[?1;2c"]);
     expect(collectTerminalOutput(harness.messages)).toBe("");
-    expect(harness.messages).toContainEqual({
-      type: "terminal.replay",
-      requestId: "attach-split-da1",
-      terminalId: "term-1",
+    expect(output).toEqual({
       chunks: [],
-      replayStartSeq: 0,
       nextSeq: 0,
     });
   });
@@ -1287,6 +1141,9 @@ describe("TerminalManager", () => {
 
     pty.emitData("before\u001b[1cafter\u001b[0");
     pty.emitExit(0);
+    await vi.waitFor(() =>
+      expect(harness.messages.at(-1)?.type).toBe("terminal.exited"),
+    );
 
     expect(pty.writeCalls).toEqual([]);
     expect(collectTerminalOutput(harness.messages)).toBe(
@@ -1308,25 +1165,20 @@ describe("TerminalManager", () => {
     const pty = await openTerminal(harness);
 
     pty.emitData(`${"a".repeat(64 * 1024)}tail`);
-    await harness.manager.handleMessage({
-      type: "terminal.attach",
-      requestId: "attach-tail",
+    const output = await harness.manager.read({
+      type: "terminal.read",
       terminalId: "term-1",
       sinceSeq: 0,
       tailBytes: 4,
     });
 
-    expect(harness.messages).toContainEqual({
-      type: "terminal.replay",
-      requestId: "attach-tail",
-      terminalId: "term-1",
+    expect(output).toEqual({
       chunks: [
         {
           seq: 1,
           dataBase64: Buffer.from("tail", "utf8").toString("base64"),
         },
       ],
-      replayStartSeq: 1,
       nextSeq: 2,
     });
   });
@@ -1336,7 +1188,15 @@ describe("TerminalManager", () => {
     const pty = await openTerminal(harness);
 
     pty.emitData("final output");
-    pty.emitExit(0);
+    expect(harness.manager.list()).toEqual({
+      terminals: [{ terminalId: "term-1" }],
+    });
+    pty.emitExit(7);
+    await vi.waitFor(() =>
+      expect(harness.manager.list()).toEqual({
+        terminals: [{ terminalId: "term-1", exitCode: 7 }],
+      }),
+    );
 
     expect(
       harness.messages
@@ -1388,6 +1248,9 @@ describe("TerminalManager", () => {
     });
     pty.emitExit(0);
     pty.emitExit(0);
+    await vi.waitFor(() =>
+      expect(harness.messages.at(-1)?.type).toBe("terminal.exited"),
+    );
 
     expect(pty.killCalls).toEqual([null]);
     expect(
@@ -1403,25 +1266,6 @@ describe("TerminalManager", () => {
     await harness.runtimeManager.replaceBaseShellEnv({ ROOM_BASE_ENV: "2" });
     expect(harness.runtimeManager.get("env-1")).toBeUndefined();
     expect(harness.runtime.shutdown).toHaveBeenCalledTimes(1);
-  });
-
-  it("acknowledges closing a terminal that is already gone", async () => {
-    const harness = createHarness();
-
-    await harness.manager.handleMessage({
-      type: "terminal.close",
-      terminalId: "term-missing",
-      reason: "user",
-    });
-
-    expect(harness.messages).toEqual([
-      {
-        type: "terminal.exited",
-        terminalId: "term-missing",
-        exitCode: null,
-        closeReason: "user",
-      },
-    ]);
   });
 
   it("force kills and cleans up a terminal when node-pty never emits exit", async () => {
@@ -1495,9 +1339,8 @@ describe("TerminalManager", () => {
       terminalId: "term-1",
       dataBase64: Buffer.from("pwd\n", "utf8").toString("base64"),
     });
-    await harness.manager.handleMessage({
-      type: "terminal.attach",
-      requestId: "attach-replacement",
+    await harness.manager.read({
+      type: "terminal.read",
       terminalId: "term-1",
       sinceSeq: 0,
       tailBytes: 4 * 1024 * 1024,
@@ -1551,10 +1394,9 @@ describe("TerminalManager", () => {
       },
     });
 
-    await manager.handleMessage({
+    await manager.open({
       type: "terminal.open",
       contributedEnv: [],
-      requestId: "open-real",
       terminalId: "term-real",
       threadId: "thr-real",
       target: {

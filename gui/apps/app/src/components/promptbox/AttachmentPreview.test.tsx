@@ -194,4 +194,27 @@ describe("AttachmentPreview", () => {
       vi.restoreAllMocks();
     }
   });
+
+  it("loads a restored image preview from its sourceProjectId while switching projects", () => {
+    const { getByRole } = render(
+      <AttachmentPreview
+        attachmentProjectId="proj_b"
+        attachments={[
+          {
+            type: "localImage",
+            path: "restored-3-xyz.png",
+            name: "restored.png",
+            mimeType: "image/png",
+            sizeBytes: 3,
+            sourceProjectId: "proj_a",
+          },
+        ]}
+        expandedImageIndex={null}
+        onExpandedImageIndexChange={() => {}}
+      />,
+    );
+    expect(getByRole("img").getAttribute("src")).toBe(
+      "/api/v1/projects/proj_a/attachments/content?path=restored-3-xyz.png",
+    );
+  });
 });

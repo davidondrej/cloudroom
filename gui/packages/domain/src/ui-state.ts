@@ -10,7 +10,7 @@ the name should contain unique things about that thread, like a specific name of
 export const DEFAULT_PROMPT_SUGGESTION_PROMPT = `Predict the next message this user will type to their coding agent: what they would type, not what they should do. The test: would they think "I was just about to type that"?
 
 Return:
-- suggestion: 2 to 12 words in this user's style, or an empty string.
+- suggestion: one sentence of 2 to 14 words in this user's style, or an empty string.
 
 Examples:
 - Bug fixed, tests not run yet: "run the tests"
@@ -20,7 +20,10 @@ Examples:
 - Task done, next step obvious: "commit and push"
 
 Never repeat the user's latest message. Never suggest praise, the agent's voice ("Let me...", "I'll..."), new ideas, or more than one sentence.
-Return an empty string when the next step isn't obvious.
+Anything over 14 words or one sentence is thrown away. So leave out style notes, like "answer in short".
+Never fall back on a stock request, like "rewrite this" or "explain it simply".
+Give the most likely next message, even when you aren't certain.
+Return an empty string when nothing points to a next message.
 Copy the user's length, tone, capitalization, and wording.`;
 
 export const THREAD_PURPOSE_CLAUDE_MODEL = "claude-code/claude-haiku-5-5";
@@ -122,7 +125,6 @@ const DEFINITIONS = [
   preference("deepSeekOffer.shownAt", count, 0),
   preference("search.smart", flag.nullable(), null),
   preference("appearance.theme", z.enum(["light", "dark", "system"]), "system"),
-  preference("appearance.showSubagentBar", flag, true),
   preference(
     "defaults.startingMachine",
     z.enum(["cloud", "local", "last"]),
@@ -246,8 +248,6 @@ const DESCRIPTIONS: Record<UiPreferenceKey, string> = {
     "Cmd+K search asks Jev to rank results, sending a short card for each open thread to the website. null is on for paid plans and off for Free.",
   "appearance.theme":
     "Light, dark, or system color mode for every Cloudroom window.",
-  "appearance.showSubagentBar":
-    "Show the bar of subagents (child threads) under a thread's title.",
   "defaults.startingMachine":
     "Where new threads start: last for Cloud, except a project where Local was picked in the last 24 hours, cloud for always Cloud, or local for always Local.",
   "defaults.showUltraEfforts":

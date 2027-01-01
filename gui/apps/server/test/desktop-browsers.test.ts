@@ -339,7 +339,7 @@ describe("desktop browser public API", () => {
     });
   });
 
-  it("creates an isolated automation profile by default and persists its desktop target", async () => {
+  it("gives a project's agent tabs one saved profile, a fresh tab its own, and persists the desktop target", async () => {
     await withBrowserTest(async (test) => {
       const response = await test.post("create");
       expect(response.status).toBe(200);
@@ -354,13 +354,12 @@ describe("desktop browser public API", () => {
         threadId: test.scope.threadId,
         url: "about:blank",
         presentation: "hidden",
-        profile: { kind: "automation", id: expect.any(String) },
+        profile: {
+          kind: "automation",
+          id: `project:${test.scope.hostId}:${test.project.id}`,
+        },
       });
       expect(tab.tabId).toMatch(/^[0-9a-f-]{36}$/u);
-      expect(tab.profile).toEqual({
-        kind: "automation",
-        id: expect.stringMatching(/^[0-9a-f-]{36}$/u),
-      });
       expect(test.stored()).toEqual([
         expect.objectContaining({
           id: tab.tabId,
@@ -386,6 +385,10 @@ describe("desktop browser public API", () => {
         (await test.post("close", { ...test.scope, tabId: tab.tabId })).status,
       ).toBe(200);
       expect(test.stored()).toEqual([]);
+      await test.post("create", { ...test.scope, fresh: true });
+      expect(test.responder.requests.at(-1)?.command).toMatchObject({
+        profile: { id: expect.stringMatching(/^[0-9a-f-]{36}$/u) },
+      });
     });
   });
 

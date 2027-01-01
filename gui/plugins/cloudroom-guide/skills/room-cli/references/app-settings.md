@@ -5,9 +5,11 @@ every window and client sees the same value.
 
 ## Setting values
 
-- `room-cli settings general <key> <value>` accepts any key listed under
+- `room-cli settings general <key> [value]` prints a preference, or sets it. It accepts any key listed under
   `generalSettings` in `room-cli settings show`. Boolean preferences take `true`,
   `false`, `on`, or `off`; `null` clears a preference that can be unset.
+- `timeZone` is the user's time zone. Agents write times in it, and loops on My time
+  move with it. Set a name like `Asia/Bangkok`, or `null` to follow this computer.
 - Unknown keys and values of the wrong shape are rejected; the error names the
   keys cloudroom knows.
 

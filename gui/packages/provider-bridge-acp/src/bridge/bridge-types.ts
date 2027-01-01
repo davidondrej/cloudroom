@@ -108,6 +108,7 @@ export interface AcpThreadSession {
   models: AcpSessionModels | undefined;
   supportsImageInput: boolean;
   supportsLoadSession: boolean;
+  manualRestoreError?: string;
   joinsSteering: boolean;
   pendingInstructions: string | undefined;
   lastExactContextWindow: number | undefined;

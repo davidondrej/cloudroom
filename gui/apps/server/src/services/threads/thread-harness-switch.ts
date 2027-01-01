@@ -14,7 +14,9 @@ import {
 import {
   HARNESS_SWITCH_CONTINUE_TEXT,
   DSH,
+  defuse,
   isStandaloneBuiltinCompactCommand,
+  promptInputSchema,
   SOFT_REFUSAL_CODE,
   SOFT_REFUSAL_CONTINUE_TEXT,
   THREAD_HARNESS_SWITCH_OPERATION,
@@ -26,6 +28,7 @@ import {
   type PromptInput,
   type ReasoningLevel,
   type Thread,
+  type ThreadEventType,
 } from "@cloudroom/domain";
 import type {
   RetryTurnRequest,
@@ -45,6 +48,7 @@ import { teleportBlocked } from "../cloudroom/store.js";
 import { emitPluginMessageCancelled } from "../plugins/plugin-thread-events.js";
 import { storeAttachment } from "../projects/attachments.js";
 import { resolveDeferredFirstTurnContext } from "./deferred-first-turn-context.js";
+import { workedSince } from "./first-message.js";
 import { findLatestJournalContextClearSequence } from "./history-timeline.js";
 import { withThreadContextClearGuard } from "./thread-context-mutation-guard.js";
 import {
@@ -81,6 +85,8 @@ interface SwitchOptions {
   agentSwitch?: AgentSwitch | undefined;
   /** Set when Never Stop bridges or returns this thread. */
   neverStop?: NeverStopBridge | undefined;
+  /** The user's own click gives the new agent more access than this thread has. */
+  permissionMode?: PermissionMode | undefined;
   /** Runs inside the context-clear guard before mutating, so stale automatic switches abort cleanly. */
   beforeSwitch?: ((thread: Thread) => void) | undefined;
   /** Returns true when a user Stop cancelled an automatic switch mid-flight. */
@@ -212,6 +218,8 @@ async function switchThenResend(
   // A Cloud thread whose start failed resends its own first message on the new agent; a nudge would come after it.
   let restarted = false;
   let softRefusal = false;
+  // The user's messages, when no agent did anything with them: there is no history yet, so they go again as they were sent.
+  let unanswered: PromptInput[] | null = null;
   const from = await withThreadContextClearGuard(threadId, async () => {
     if (run.late) throw switchTimeout();
     const thread = requireSwitchableThread(deps, threadId);
@@ -229,6 +237,14 @@ async function switchThenResend(
       !run.cloud &&
       thread.originKind === "fork" &&
       !threadHasProviderSession(deps.db, threadId);
+    const switchHistory = () => historyRows(deps, thread, [
+      "system/interaction/lifecycle",
+      "system/userQuestion/lifecycle",
+    ]);
+    const readUnanswered = (rows: ReturnType<typeof historyRows>) => {
+      // `workedSince` can't see the work of a thread whose events moved to its history file.
+      if (options.resend && !softRefusal && !thread.historyMigratedAt && !workedSince(deps.db, thread, 0)) unanswered = userMessages(rows);
+    };
     // A Core that switches the conversation itself builds the history (#237): no seed then.
     const prepare = async (
       seeded = true,
@@ -240,19 +256,19 @@ async function switchThenResend(
         to: target.providerId,
         ...(permissionMode ? { permissionMode } : {}),
       };
-      const seed = !seeded
+      const seed = !seeded || unanswered
         ? []
         : await historySeed(
             deps,
             thread,
             `[Cloudroom] This conversation started with another agent (${thread.providerId}). You are now continuing it as ${target.providerId}.`,
             thread.projectId,
-            history,
+            history ?? switchHistory(),
             softRefusal,
           );
       // An unstarted side chat gets no "Switched from" divider, only the hidden note a model pick writes, which tells
       // its queue that rows saved before it hold the old agent's model (#4018).
-      if (unstartedLocalFork && seed.length === 0) {
+      if (unstartedLocalFork && seed.length === 0 && !unanswered) {
         return (tx: DbTransaction) => {
           appendThreadEventInTransaction(tx, {
             threadId,
@@ -294,18 +310,28 @@ async function switchThenResend(
       };
     };
     if (run.cloud) {
+      readUnanswered(switchHistory());
       restarted = await cloudroom(deps).switchHarness(
         thread,
         {
           ...target,
           reasoningLevel: target.reasoningLevel ?? null,
           ...(softRefusal ? { omitLastReply: true } : {}),
+          ...(options.neverStop?.firstFailure ? { record: true } : {}),
+          ...(options.isCancelled ? { isCancelled: options.isCancelled } : {}),
         },
         prepare,
         (step) => { run.step = step; },
       );
       return thread;
     }
+    // Access first, once the target's modes are known: listing its models can start it in the thread's folder.
+    await deps.providerRegistry.whenProviderRegistered(target.providerId);
+    const permissionMode = resolveExistingThreadPermissionMode(
+      deps,
+      thread.id,
+      { providerId: target.providerId, requested: options.permissionMode },
+    );
     run.step = "override";
     const resolveOverride = await resolveHarnessSwitchOverride(
       deps,
@@ -314,11 +340,6 @@ async function switchThenResend(
     );
     if (run.late) throw switchTimeout();
     run.step = "validate";
-    const permissionMode = resolveExistingThreadPermissionMode(
-      deps,
-      thread.id,
-      { providerId: target.providerId },
-    );
     await requireReady(deps, thread, target, permissionMode);
     if (run.late) throw switchTimeout();
     if (options.isCancelled?.()) throw new ApiError(409, "never_stop_stale", "Harness switch cancelled.");
@@ -342,8 +363,9 @@ async function switchThenResend(
     }
     run.step = "save";
     // Read once the stop has saved the old agent's last reply: one read for the seed and the inherited effort (#2692).
-    const history = historyRows(deps, thread);
+    const history = switchHistory();
     const override = resolveOverride(lastTurnReasoningLevel(history));
+    readUnanswered(history);
     const record = await prepare(true, history, permissionMode);
     if (run.late) throw switchTimeout();
     if (options.isCancelled?.()) {
@@ -372,7 +394,18 @@ async function switchThenResend(
     replyBy,
     () => run.late || options.isCancelled?.() === true,
     softRefusal,
+    { input: unanswered, permissionMode: options.permissionMode },
   );
+}
+
+/** Everything the user sent so far, files included, for an agent that gets it as it was sent. */
+function userMessages(rows: readonly { type: string; data: string }[]): PromptInput[] | null {
+  const sent = rows
+    .filter(({ type }) => type === "client/turn/requested")
+    .map(({ data }) => promptInputSchema.array().parse(JSON.parse(data).input))
+    .filter((input) => input.some(({ visibility }) => visibility !== "agent-only"))
+    .flat();
+  return sent.length > 0 ? sent.map((block) => ({ ...block, visibility: "agent-only" })) : null;
 }
 
 /** An agent that can't build its launch options (say Cloudroom Agent, signed out) says why before the current one stops. */
@@ -399,13 +432,14 @@ async function requireReady(
   }
 }
 
-/** A hidden nudge, sent like any message so it carries the earlier conversation. */
+/** The unanswered messages again, or a hidden nudge, sent like any message so it carries the earlier conversation. */
 async function resendAfterSwitch(
   deps: LoggedPendingInteractionWorkSessionDeps,
   threadId: string,
   replyBy = Date.now() + RESEND_REPLY_WITHIN_MS,
   isLate = () => false,
   softRefusal = false,
+  resend: { input?: PromptInput[] | null; permissionMode?: PermissionMode | undefined } = {},
 ): Promise<HarnessSwitchResend> {
   const thread = getThread(deps.db, threadId);
   if (!thread) throw new ApiError(404, "thread_not_found", "Thread not found");
@@ -425,7 +459,11 @@ async function resendAfterSwitch(
   const settled = new Promise<Error | null>((resolve) => (settle = resolve));
   const sent = await acceptThreadSendRequest(deps, {
     thread,
-    payload: { input: [...seed, nudge], mode: "queue-if-active" },
+    payload: {
+      input: resend.input ?? [...seed, nudge],
+      mode: "queue-if-active",
+      ...(resend.permissionMode ? { permissionMode: resend.permissionMode } : {}),
+    },
     onStartSettled: settle,
     beforeDispatch: () => {
       if (isLate())
@@ -668,7 +706,7 @@ export async function recoverAntigravityMediaBudget(
     }
     return current;
   };
-  await retryFailedTurn(deps, {
+  const retried = await retryFailedTurn(deps, {
     thread: initial,
     request: {
       turnRequestId: initialFailed.request.requestId,
@@ -718,7 +756,8 @@ export async function recoverAntigravityMediaBudget(
         "This thread is recovering from a media limit error. Try again in a moment.",
       ),
   });
-  return true;
+  // Only a dispatched retry leaves the child running; a queued one still needs the parent's retry warning.
+  return retried.delivery === "sent";
 }
 
 export function requireSwitchableThread(
@@ -799,13 +838,14 @@ export async function historySeed(
 function historyRows(
   deps: Pick<LoggedPendingInteractionWorkSessionDeps, "db" | "historyStore">,
   thread: Thread,
+  extraTypes: ThreadEventType[] = [],
 ): ReturnType<typeof threadMessageRows> {
   const after = deps.historyStore?.hasHistory(thread.id)
     ? (findLatestJournalContextClearSequence(deps.db, thread.id, deps.historyStore) ?? undefined)
     : (getLatestCompletedThreadContextClearSequence(deps.db, {
         threadId: thread.id,
       }) ?? undefined);
-  return threadMessageRows(deps.db, thread.id, { after }, deps.historyStore);
+  return threadMessageRows(deps.db, thread.id, { after, extraTypes }, deps.historyStore);
 }
 
 /** The conversation so far, as hidden input for a fresh session: a short note with the latest messages, plus the full history as a file. */
@@ -824,7 +864,8 @@ export async function messagesSeed(
       type: "text/markdown",
     }),
   );
-  const tail = transcriptMarkdown(fit(messages, TAIL_CHARS, false));
+  // An earlier reply may quote a web page, so nothing in it may open the envelope Cloudroom's instructions come in.
+  const tail = defuse("cloudroom_custom_instructions", transcriptMarkdown(fit(messages, TAIL_CHARS, false)));
   return [
     {
       type: "text",

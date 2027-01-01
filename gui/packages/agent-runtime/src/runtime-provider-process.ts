@@ -70,6 +70,7 @@ interface RuntimeProviderProcessManagerArgs {
     providerId: string,
   ) => RuntimeProviderIdentityState;
   env: Record<string, string> | undefined;
+  providerEnv?: AgentRuntimeOptions["providerEnv"];
   getNextRequestId: () => number;
   handleStdoutLine: (args: RuntimeProviderProcessLineArgs) => void;
   onProcessExit: AgentRuntimeOptions["onProcessExit"];
@@ -403,6 +404,15 @@ export class RuntimeProviderProcessManager {
     }).then(async () => {
       if (hasChildProcessExited(providerProcess.child)) {
         await providerProcess.exitFinalized;
+      } else if (process.platform === "win32") {
+        // A busy PC can take a minute to end it. Let go now, so the next
+        // message starts a new bridge instead of dying with this one.
+        this.handleProviderProcessExit({
+          code: null,
+          providerId: args.providerId,
+          providerProcess,
+          signal: "SIGKILL",
+        });
       }
     });
     this.providerRetiring.set(args.processKey, retirement);
@@ -451,9 +461,10 @@ export class RuntimeProviderProcessManager {
       bridgeLaunch,
       bridgeBundleDir: this.args.bridgeBundleDir,
       bridgeTempDir,
-      ...(this.args.bridgeNodeEnv !== undefined
-        ? { bridgeNodeEnv: this.args.bridgeNodeEnv }
-        : {}),
+      bridgeNodeEnv: {
+        ...this.args.bridgeNodeEnv,
+        ...this.args.providerEnv?.[bridgeLaunch.pluginId],
+      },
       ...(this.args.bridgeNodeExecutablePath !== undefined
         ? { bridgeNodeExecutablePath: this.args.bridgeNodeExecutablePath }
         : {}),

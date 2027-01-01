@@ -1,4 +1,4 @@
-import { useReducer } from "react";
+import { useState } from "react";
 import { COMPUTER, type Thread } from "@cloudroom/domain";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
@@ -16,7 +16,7 @@ const megabytes = (bytes: number) => Math.max(1, Math.round(bytes / 1e6));
 export const timeLeft = (seconds: number) => seconds < 60 ? "under a minute left" : `about ${Math.round(seconds / 60)} min left`;
 
 export function ProjectCopyNotice({ thread }: { thread: Thread }) {
-  const [, rerender] = useReducer((count: number) => count + 1, 0);
+  const [dismissal, setDismissal] = useState<{ key: string; value: string }>();
   const retry = useRetryProjectCopy(thread.id);
   const computer = useThisComputer() === "this PC" ? "your PC" : `your ${COMPUTER}`;
   const progress = thread.projectCopy;
@@ -28,7 +28,8 @@ export function ProjectCopyNotice({ thread }: { thread: Thread }) {
   const failed = progress.phase === "error";
   const warned = progress.phase === "complete";
   const waiting = progress.phase === "waiting";
-  if ((failed || warned) && withLocalStorage((s) => s.getItem(dismissKey), null) === dismissed) return null;
+  const hidden = dismissal?.key === dismissKey && dismissal.value === dismissed;
+  if ((failed || warned) && (hidden || withLocalStorage((s) => s.getItem(dismissKey), null) === dismissed)) return null;
   if (!failed && !warned) {
     const cloning = progress.phase === "cloning";
     const [title, detail] = waiting
@@ -75,7 +76,7 @@ export function ProjectCopyNotice({ thread }: { thread: Thread }) {
         <BannerActionSlot hideInTiny={false}>
           {!thread.teleport && !warned && <PromptBannerActionButton disabled={retry.isPending} onClick={() => retry.mutate()}>Try again</PromptBannerActionButton>}
           {!warned && <FixPrompt iconOnly prompt={projectFilesFixPrompt(thread.id, progress.error)} />}
-          <button type="button" aria-label="Dismiss" className="flex size-5 cursor-pointer items-center justify-center text-muted-foreground transition-colors hover:text-foreground" onClick={() => { withLocalStorage((s) => s.setItem(dismissKey, dismissed), undefined); rerender(); }}>
+          <button type="button" aria-label="Dismiss" className="flex size-5 cursor-pointer items-center justify-center text-muted-foreground transition-colors hover:text-foreground" onClick={() => { withLocalStorage((s) => s.setItem(dismissKey, dismissed), undefined); setDismissal({ key: dismissKey, value: dismissed }); }}>
             <Icon name="X" className="size-3" aria-hidden />
           </button>
         </BannerActionSlot>

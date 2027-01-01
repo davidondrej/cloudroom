@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -92,6 +93,16 @@ const MAC_NEEDS_CLOUD =
 const LOGIN_FAILED =
   "This account's Claude login stopped working. Sign in again.";
 const OTHER_ACCOUNT = "This login belongs to another account. Sign in again.";
+// Turn failures a token OpenAI stopped accepting causes: a 401, Codex's `other` (as a workspace routing discovery 401),
+// a dropped stream or connection, or no reason given (#4704). Another known HTTP status is no rejected token.
+const TOKEN_FAILURES = new Set<string | undefined>([
+  undefined,
+  "unauthorized",
+  "unknown",
+  "stream-disconnected",
+  "connection-failed",
+  "too-many-failed-attempts",
+]);
 
 const storedSchema = z.object({
   id: z.string(),
@@ -148,12 +159,12 @@ export default async function plugin(room: RoomPluginApi) {
     commands: [],
     async run([id], ctx) {
       if (!id || !ctx.threadId) return { exitCode: 1 };
-      if (id === "supported") return { exitCode: 0 };
       const unattended = await room.sdk.plugins.callRpc({
         pluginId: "automations", method: "running_in_thread", input: { threadId: ctx.threadId },
         outputSchema: z.boolean(), signal: ctx.signal,
       }).catch(() => false);
       if (unattended) return { exitCode: 1 };
+      if (id === "supported") return { exitCode: 0 };
       const answer = await room.sdk.cloudroom.requestDeepapiConsent(ctx.threadId, id, ctx.signal);
       return { exitCode: answer.approved ? 0 : 1 };
     },
@@ -214,11 +225,12 @@ export default async function plugin(room: RoomPluginApi) {
   // Without a Keychain, agy keeps this computer's own login in the shared file, where an added account's login is
   // placed: then its status read names that account. The read is this computer's own only when it names that login.
   let agyMacReadOwn = true;
-  let cursorLocal: { signedIn: boolean; email: string | null; at: number } | null = null;
+  let cursorLocal: { signedIn: boolean; email: string | null; grokOnly?: boolean; at: number } | null = null;
   const refreshCursorLocal = async () => {
     const read = await localCursorStatus();
     cursorLocal = {
       signedIn: read.signedIn,
+      grokOnly: read.grokOnly,
       email: read.signedIn ? (read.email ?? cursorLocal?.email ?? null) : null,
       at: Date.now(),
     };
@@ -718,9 +730,10 @@ export default async function plugin(room: RoomPluginApi) {
     inUse[provider] = id;
     if (before === undefined || before === id) return;
     // Reading the models notices the new login, lists again, and updates every open picker.
-    void Promise.resolve()
-      .then(() => room.sdk.system.executionOptions({ providerId: provider }))
-      .catch(() => {});
+    for (const providerId of provider === "acp-cursor" ? [provider, "acp-grok"] : [provider])
+      void Promise.resolve()
+        .then(() => room.sdk.system.executionOptions({ providerId }))
+        .catch(() => {});
     await limited.switched(provider, id);
   };
   let codexResumed: Promise<void> = Promise.resolve();
@@ -806,7 +819,7 @@ export default async function plugin(room: RoomPluginApi) {
       if (status.state !== "connected") return "Cursor isn't connected in Cloud.";
       cursorInCloud = id;
       await kv.set("cursor-cloud:v1", id);
-      return null;
+      return followCursorInCloud(connect); // The user may have picked another account meanwhile.
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       room.log.warn(`Cloud could not switch Cursor accounts: ${message}`);
@@ -943,7 +956,10 @@ export default async function plugin(room: RoomPluginApi) {
     if (account.provider === "acp-cursor")
       return { windows: await cursorUsage(await readCursorKey(account)), credits: null };
     if (account.provider === "acp-antigravity") {
-      const read = await agyUsage(agyHome(account.id));
+      const read = await agyUsage(
+        agyHome(account.id),
+        room.server.experimental_dataDir,
+      );
       if (!read) return null;
       if (!read.windows.length) {
         if (previous?.windows.length) return null;
@@ -2085,7 +2101,7 @@ export default async function plugin(room: RoomPluginApi) {
     if (provider === "acp-cursor" && id === LOCAL) {
       if (!(await refreshCursorLocal()).signedIn)
         throw new Error(
-          "Sign in to Cursor on this Mac first: run `cursor-agent login`.",
+          "Sign in to Grok Build or Cursor on this Mac first: run `grok login` or `cursor-agent login`.",
         );
     }
     const before = [...order[provider]];
@@ -2106,7 +2122,9 @@ export default async function plugin(room: RoomPluginApi) {
     if (account) background(refreshUsage(account, true));
     else if (provider === "claude-code" && id === LOCAL && mac) background(refreshUsage(LOCAL, true));
     await follow.resumed;
-    const failed = cloud ? await following : null;
+    // Cloud can't use Grok Build's own login, so back on This Mac it may stay on the added account.
+    const grokOnly = provider === "acp-cursor" && id === LOCAL && cursorLocal?.grokOnly;
+    const failed = cloud || grokOnly ? await following : null;
     if (failed) throw new Error(`Cloud didn't switch accounts: ${failed}`);
     return { following };
   };
@@ -2237,6 +2255,15 @@ export default async function plugin(room: RoomPluginApi) {
         )
           throw new Error(
             "Cloud still runs on this account. Use your Mac's Claude login first (one approval), or Disconnect Claude Code.",
+          );
+        if (
+          provider === "acp-cursor" &&
+          id === cursorInCloud &&
+          !ids(provider).some((entry) => entry !== id && entry !== LOCAL) &&
+          (await refreshCursorLocal()).grokOnly
+        )
+          throw new Error(
+            "Cloud still runs on this account and can't use Grok Build's own login. Add another account first, or use Disconnect.",
           );
         const othersAgy = ids("acp-antigravity").filter((entry) => entry !== id && entry !== LOCAL);
         // This computer's own login added as an account hides "This Mac", so it can't be approved first. Removing the copy
@@ -2437,6 +2464,11 @@ export default async function plugin(room: RoomPluginApi) {
         }
       },
       "antigravity.start": async (input) => {
+        if (input?.mac && !input?.cloud) {
+          const started = await agyLogin.start(os.homedir(), true);
+          agyMacLogins.add(started.sessionId);
+          return started;
+        }
         // Before the local probe, so Approve for Cloud on Windows never asks for an `agy` sign-in it can't use (#3437).
         assertAgyLoginSupported();
         if (input?.mac && input?.cloud) {
@@ -2453,11 +2485,6 @@ export default async function plugin(room: RoomPluginApi) {
             await fs.rm(tempHome, { recursive: true, force: true });
             throw error;
           }
-        }
-        if (input?.mac) {
-          const started = await agyLogin.start(os.homedir(), true);
-          agyMacLogins.add(started.sessionId);
-          return started;
         }
         const add = { kind: "new" as const, startedAt: Date.now() };
         telemetry.add("acp-antigravity", add, "started", "login");
@@ -2598,23 +2625,56 @@ export default async function plugin(room: RoomPluginApi) {
     { name: "ANTHROPIC_API_KEY", value: "", reason },
   ];
 
+  // The server asks this check when the env fails or times out: true if an empty env would run another login.
+  type LoginContext = {
+    threadId?: string;
+    hostId?: string;
+    onLoginCheck?: (check: (primaryHostId: string | null) => boolean) => void;
+  };
+  // An added account's login that can't be read stops a new turn instead of running it on another login (#1190).
+  // A message joining a running turn keeps the login that turn began on (#1300), and a call outside a thread, such as
+  // naming one, keeps this computer's: both come with no `threadId` from newTurn.
+  const cantRead = (threadId: string | undefined, message: string) => {
+    if (threadId !== undefined) throw providerLoginError(message);
+  };
+  const claudeUnreadable = (account: Stored) =>
+    `Could not use Claude account ${account.email ?? account.id}: its saved login can't be read. Sign in again to it, or switch accounts, in Settings → Agents → Accounts.`;
+  // Null when no token was saved: another machine then runs on its own login (#531).
+  const accountToken = (threadId: string | undefined, account: Stored) =>
+    readSecret(account.id).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT")
+        cantRead(threadId, claudeUnreadable(account));
+      return null;
+    });
   room.providers.experimental_contributeEnv(
     "claude-code",
-    async (context: { threadId?: string; hostId?: string }) => {
+    async (context: LoginContext) => {
+      let selected: string | undefined;
+      context.onLoginCheck?.((primaryHostId) => {
+        const id = selected ?? current("claude-code");
+        const remote = context.hostId !== (primaryHostId ?? thisComputer);
+        if (id === LOCAL && (!remote || !macCloudReady())) return false;
+        // This computer runs an added account only on its own folder or token.
+        if (!remote) return true;
+        return existsSync(secretPath(id));
+      });
       const threadId = await newTurn(context.threadId);
       await refreshMac();
       const id = current("claude-code");
+      selected = id;
       const ran = noteThreadAccount(threadId, "claude-code", id);
       const account = accounts.find((entry) => entry.id === id);
       const reason = `Cloudroom account ${account?.email ?? account?.id ?? mac?.email ?? LOCAL}`;
       // A token-only account works on any machine, so it never waits for host-id (#2758).
       if (account && !account.profile) {
-        const secret = await readSecret(account.id).catch(() => null);
+        const secret = await accountToken(threadId, account);
         if (secret) {
           noteOwnLogin(threadId, false);
           return claudeTokenEnv(secret.accessToken, account.plan, reason);
         }
-        noteOwnLogin(threadId, await onAnotherMachine(context.hostId));
+        const remote = await onAnotherMachine(context.hostId);
+        if (!remote) cantRead(threadId, claudeUnreadable(account));
+        noteOwnLogin(threadId, remote);
         room.log.warn(`Claude account ${account.id}: its saved token can't be read`);
         return [];
       }
@@ -2623,8 +2683,11 @@ export default async function plugin(room: RoomPluginApi) {
       // Sign in again replaces the profile and paired machines' token together.
       if (account?.profile) ran.profile = account.profile;
       if (remote) {
-        const tokenId = account ? account.id : macCloudReady() ? LOCAL : null;
-        const secret = tokenId ? await readSecret(tokenId).catch(() => null) : null;
+        const secret = account
+          ? await accountToken(threadId, account)
+          : macCloudReady()
+            ? await readSecret(LOCAL).catch(() => null)
+            : null;
         if (secret) {
           noteOwnLogin(threadId, false);
           return claudeTokenEnv(
@@ -2661,31 +2724,52 @@ export default async function plugin(room: RoomPluginApi) {
     },
   );
 
-  room.providers.experimental_contributeEnv(
-    "acp-cursor",
-    async (context: { threadId?: string }) => {
-      const id = current("acp-cursor");
-      noteThreadAccount(await newTurn(context.threadId), "acp-cursor", id);
-      const account = accounts.find((entry) => entry.id === id);
-      const key = account ? await readCursorKey(account).catch(() => null) : null;
-      if (!account || !key) return [];
-      const reason = `Cloudroom account ${account.email ?? account.id}`;
-      return Object.entries(cursorEnv(key)).map(([name, value]) => ({
-        name,
-        value,
-        reason,
-      }));
-    },
-  );
+  const cursorLogin = async (context: LoginContext) => {
+    const id = current("acp-cursor");
+    // As for Claude, another machine runs on its own login when no key was saved (#531).
+    context.onLoginCheck?.(
+      (primaryHostId) =>
+        id !== LOCAL &&
+        (context.hostId === (primaryHostId ?? thisComputer) ||
+          existsSync(secretPath(id))),
+    );
+    const threadId = await newTurn(context.threadId);
+    noteThreadAccount(threadId, "acp-cursor", id);
+    const account = accounts.find((entry) => entry.id === id);
+    if (!account) return [];
+    const key = await readCursorKey(account).catch(
+      async (error: NodeJS.ErrnoException) => {
+        if (
+          error.code !== "ENOENT" ||
+          !(await onAnotherMachine(context.hostId))
+        )
+          cantRead(
+            threadId,
+            `Could not use Cursor account ${account.email ?? account.id}: its saved API key can't be read. Switch accounts, or remove it and add it again, in Settings → Agents → Accounts.`,
+          );
+        return null;
+      },
+    );
+    if (!key) return [];
+    const reason = `Cloudroom account ${account.email ?? account.id}`;
+    return Object.entries(cursorEnv(key)).map(([name, value]) => ({
+      name,
+      value,
+      reason,
+    }));
+  };
+  for (const agent of ["acp-cursor", "acp-grok"])
+    room.providers.experimental_contributeEnv(agent, cursorLogin);
 
   // An added Antigravity account runs agy in file-login mode, reading the login placeAgy put in place.
   // Fail closed if the selected account's login can't be placed: never silently run on This Mac's account.
   room.providers.experimental_contributeEnv(
     "acp-antigravity",
-    async (context: { threadId?: string; hostId?: string }) => {
+    async (context: LoginContext) => {
       const id = current("acp-antigravity");
       // Another machine runs on its own agy login: the account's file is only on this computer.
       if (await onAnotherMachine(context.hostId)) return [];
+      context.onLoginCheck?.(() => id !== LOCAL);
       const threadId = await newTurn(context.threadId);
       if (id === LOCAL) {
         await placeAgy().catch(() => {});
@@ -2713,15 +2797,55 @@ export default async function plugin(room: RoomPluginApi) {
     },
   );
 
+  // Cloud can still be on another account, for example when this computer's login isn't approved for Cloud.
+  const turnAccount = (provider: Provider, target?: string) => {
+    if (target === "cloud" && provider === "acp-cursor" && ids(provider).includes(cursorInCloud)) return cursorInCloud;
+    if (target !== "cloud" || provider !== "claude-code" || inCloud === null || cloudPending !== null)
+      return current(provider);
+    const known = inCloud === LOCAL
+      ? macCloudReady()
+      : accounts.some((account) => account.provider === provider && account.id === inCloud);
+    return known ? inCloud : current(provider);
+  };
+
   room.events.on("turn.failed", async (event) => {
     const category = event.errorInfo?.category;
     // Wait for a login switch without limiting the whole account.
     const modelCredits = category === "billing" && event.errorInfo?.providerCode === "usage_credits_required";
-    if (!modelCredits && category !== "rate-limit" && category !== "unauthorized") return;
     const observed = threadAccount.get(event.threadId);
+    // A Local Codex turn on an added account can fail on a token OpenAI stopped accepting, as after a plan change: the
+    // Cloudroom service checks the login that turn used now and renews it on a 401, so the next turn gets the new one
+    // (#4704). A turn Cloudroom itself ended (a restart) is no rejected token.
+    const codexCheck =
+      observed?.key.startsWith("codex:") &&
+      observed.id !== LOCAL &&
+      event.interruptionReason === null &&
+      TOKEN_FAILURES.has(category) &&
+      (event.errorInfo?.httpStatusCode ?? 401) === 401
+        ? observed.id
+        : null;
+    if (
+      !codexCheck &&
+      !modelCredits &&
+      category !== "rate-limit" &&
+      category !== "unauthorized"
+    )
+      return;
     const thread = await room.sdk.threads
       .get({ threadId: event.threadId })
       .catch(() => null);
+    if (
+      codexCheck &&
+      thread?.providerId === "codex" &&
+      thread.executionTarget !== "cloud"
+    )
+      await codex({ action: "check", id: codexCheck }).catch(() => {});
+    if (
+      !modelCredits &&
+      category !== "rate-limit" &&
+      category !== "unauthorized"
+    )
+      return;
     // Claude couldn't authenticate a Local turn on an account's full login, even after renewing it ("OAuth session
     // expired and could not be refreshed"): that login needs Sign in again (#1979). Cloud threads use the one-year
     // token, and an organization block is no login problem.
@@ -2756,9 +2880,9 @@ export default async function plugin(room: RoomPluginApi) {
     if (!provider.success || (modelCredits && provider.data !== "claude-code")) return;
     // The machine's own login hit its limit: no account here is limited, and no switch here moves the thread.
     if (onOwnLogin(thread)) return;
-    // Local turns started before plugin startup have no known account. Cloud uses the selected login.
+    // Local turns started before plugin startup have no known account.
     const ran = observed?.key.startsWith(`${provider.data}:`) ? observed : undefined;
-    const used = ran?.id ?? current(provider.data);
+    const used = ran?.id ?? turnAccount(provider.data, thread?.executionTarget);
     // Cloud Antigravity only matches the desktop pick once Cloud confirmed following it.
     if (thread?.executionTarget === "cloud" && provider.data === "acp-antigravity" && agyInCloud !== used)
       return;
@@ -2891,11 +3015,9 @@ export default async function plugin(room: RoomPluginApi) {
   // A turn already running when the limit hit proves nothing, so it never clears it.
   room.events.on("thread.active", ({ thread }) => {
     turnBegan.set(thread.id, Date.now());
-    if (
-      thread.executionTarget === "cloud" &&
-      (thread.providerId === "claude-code" || thread.providerId === "acp-antigravity")
-    )
-      noteThreadAccount(thread.id, thread.providerId, current(thread.providerId));
+    const provider = providerSchema.safeParse(thread.providerId);
+    if (thread.executionTarget === "cloud" && provider.success && provider.data !== "codex")
+      noteThreadAccount(thread.id, provider.data, turnAccount(provider.data, thread.executionTarget));
   });
   room.events.on("thread.failed", ({ thread }) => {
     turnBegan.delete(thread.id);

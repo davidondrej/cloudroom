@@ -1,6 +1,23 @@
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { BROWSER_HARNESS_LOCK } from "./browser-harness-lock.js";
+import {
+  BROWSER_HARNESS_VERSION,
+  NON_BROWSER_COMMANDS,
+  REMOTE_DEBUGGING_HINT,
+  renderWindowsSharedPatches,
+  UV_VERSION,
+  writeFileAtomically,
+  type CloudroomHintEntry,
+} from "./browser-harness-patches.js";
+
+const WINDOWS_HINTS: readonly CloudroomHintEntry[] = [
+  [["chrome://inspect/#remote-debugging"], REMOTE_DEBUGGING_HINT],
+  [
+    ["chrome-not-running"],
+    "No Chromium-based browser is running. Ask the user to open Chrome, Edge, Brave, or Vivaldi, then retry.",
+  ],
+];
 
 // browser-harness 0.1.16's own guide, its SKILL.md (MIT, Copyright (c) 2026 Browser Use), as `browser-harness skill`
 // prints it. The launcher serves it, so reading it never installs anything (#3120). Replace it whenever VERSION changes.
@@ -186,8 +203,8 @@ const LAUNCHER = String.raw`# Written by the Cloudroom host daemon (ADR 0190); e
 import hashlib, os, re, shutil, ssl, subprocess, sys, tempfile, time, urllib.request, zipfile, zlib
 from pathlib import Path
 
-VERSION = "0.1.16"  # Replace GUIDE and HELP with its own when this changes (#3120).
-UV_URL = "https://github.com/astral-sh/uv/releases/download/0.13.4/uv-x86_64-pc-windows-msvc.zip"
+VERSION = ${JSON.stringify(BROWSER_HARNESS_VERSION)}  # Replace GUIDE and HELP with its own when this changes (#3120).
+UV_URL = "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-pc-windows-msvc.zip"
 UV_SHA256 = "ccec7508a07d9933d7cb1261880633efcf1f30d6e6eddab21823f1dae6f23225"
 UV_SIZE = 15237259
 UV_EXE, SCRIPTS, EXE, SITE = "uv.exe", "Scripts", ".exe", ("Lib", "site-packages")
@@ -196,10 +213,14 @@ REQUIREMENTS = ${JSON.stringify(BROWSER_HARNESS_LOCK)}
 HOME = Path(__file__).resolve().parent.parent / "browser-harness"
 VENV = HOME / VERSION
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-# The default browser's https handler, to its profile folder under %LOCALAPPDATA%, as browser-harness names it.
-PROFILES = {"chromehtml": "Google/Chrome/User Data", "msedgehtm": "Microsoft/Edge/User Data",
-            "bravehtml": "BraveSoftware/Brave-Browser/User Data", "chromiumhtm": "Chromium/User Data",
-            "vivaldihtm": "Vivaldi/User Data"}
+# HTTPS handlers in browser-control.ts fallback order, with the install paths from browser-control-windows.ts.
+PROFILES = {
+    "chromehtml": ("Google/Chrome", "chrome.exe"),
+    "chromiumhtm": ("Chromium", "chrome.exe"),
+    "bravehtml": ("BraveSoftware/Brave-Browser", "brave.exe"),
+    "msedgehtm": ("Microsoft/Edge", "msedge.exe"),
+    "vivaldihtm": ("Vivaldi", "vivaldi.exe"),
+}
 
 
 def lock():
@@ -228,6 +249,13 @@ def unlock(held):
         held.close()
 
 
+def cut_short(path):
+    if os.path.getsize(path) >= UV_SIZE:
+        return False
+    with open(path, "rb") as f:
+        return f.read(2) == b"PK" and not zipfile.is_zipfile(f)
+
+
 def download(url, path):
     """Python's OpenSSL can't fetch a missing intermediate or a root Windows hasn't downloaded yet (#3128), so a failed
     certificate check retries with Windows' own curl.exe (Schannel), which can, and still verifies. Same proxy and
@@ -235,11 +263,15 @@ def download(url, path):
     try:
         with urllib.request.urlopen(url, timeout=120) as response, open(path, "wb") as out:
             shutil.copyfileobj(response, out)
-        return
     except OSError as e:
         python = getattr(e, "reason", e)
         if not isinstance(python, ssl.SSLCertVerificationError):
             raise
+    else:
+        # urllib can finish without an error halfway through the ZIP (#5861).
+        if not cut_short(path):
+            return
+        python = None
     # The proxy goes in curl's environment, never its command line, where a password in it would show to others.
     proxy = urllib.request.getproxies().get("https")
     env = dict({k: v for k, v in os.environ.items() if k.upper() != "HTTPS_PROXY"}, HTTPS_PROXY=proxy) if proxy else None
@@ -259,6 +291,8 @@ def download(url, path):
             windows = windows.replace(proxy, "<proxy>")
     except OSError as e:
         windows = str(e)
+    if python is None:
+        raise RuntimeError("The uv download stopped early and Windows' curl.exe retry failed.")
     raise RuntimeError(f"downloading {url} failed: Python couldn't verify its certificate ({python}), and Windows' "
                        f"curl.exe failed too ({windows})")
 
@@ -277,7 +311,7 @@ def install():
         if got != UV_SHA256:
             # Says what came instead (#3227): a cut-short download needs a retry, another file a look at the network.
             whole = zipfile.is_zipfile(archive)
-            short = not whole and data.startswith(b"PK") and len(data) < UV_SIZE
+            short = cut_short(archive)
             kind = "a ZIP" if whole else "a cut-short ZIP" if short else "not a ZIP"
             fix = ("The download stopped early; retry." if short else "A proxy, firewall or antivirus likely served "
                    "another file; open the URL in a browser to see it, or ask for GitHub downloads to be allowed.")
@@ -291,6 +325,9 @@ def install():
                    UV_PYTHON_PREFERENCE="only-managed", UV_NO_CONFIG="1", UV_SYSTEM_CERTS="1")
         # No stdin: it holds the agent's script, which browser-harness reads next.
         uv = lambda *args: subprocess.run([str(tmp / UV_EXE), *args], env=env, stdin=subprocess.DEVNULL, check=True)
+        # uv --clear refuses a venv interrupted before pyvenv.cfg. Move it into this install's cleanup folder.
+        if VENV.is_dir() and not (VENV / "pyvenv.cfg").exists():
+            VENV.rename(tmp / "incomplete")
         uv("venv", "--quiet", "--clear", "--python", "3.12", str(VENV))
         (tmp / "requirements.txt").write_text(REQUIREMENTS + "\n")
         uv("pip", "install", "--quiet", "--python", str(VENV / SCRIPTS / ("python" + EXE)), "--require-hashes", "--only-binary",
@@ -397,124 +434,13 @@ def patch(pkg):
         swap(daemon, [('"brave.exe", "helium.exe"))', '"brave.exe", "helium.exe", "vivaldi.exe"))'), *folder], '"vivaldi.exe"')
     # #1962: hidden tabs stay unfocused, so Chromium pauses frames and times out screenshots and input. Emulate focus,
     # and omit Runtime.enable (nothing listens to Runtime.* events, Runtime.evaluate works without it, and it leaks to bot detectors).
-    swap(pkg / "daemon.py", [
-        ('            *(send(f"{d}.enable") for d in ("Page", "DOM", "Runtime", "Network")),', '''            # Cloudroom (focus emulation): keep hidden tabs painting and taking input without raising the window.
-            # Omit Runtime.enable: nothing listens to Runtime.* events, Runtime.evaluate works without it, and enabling it leaks to bot detectors.
-            *(send(f"{d}.enable") for d in ("Page", "DOM", "Network")),
-            send("Emulation.setFocusEmulationEnabled", {"enabled": True}),'''),
-        ('                await _silent(asyncio.wait_for(self.cdp.send_raw(f"Network.{verb}", session_id=sid), timeout=2))', '''                await _silent(asyncio.wait_for(self.cdp.send_raw(f"Network.{verb}", session_id=sid), timeout=2))
-                await _silent(asyncio.wait_for(self.cdp.send_raw("Emulation.setFocusEmulationEnabled", {"enabled": verb == "enable"}, session_id=sid), timeout=2))'''),
-    ], "Cloudroom (focus emulation)")
+${renderWindowsSharedPatches("daemon.py", 'pkg / "daemon.py"')}
     # A snippet variable like "time" or "sys" replaced run.py's own module. Run each snippet in its own module.
     swap(pkg / "run.py", [("exec(code, globals())", 'snippet = __import__("types").ModuleType("browser_harness_snippet"); snippet.__dict__.update(globals(), __name__=snippet.__name__); sys.modules[snippet.__name__] = snippet; exec(code, snippet.__dict__)')])
     helpers = pkg / "helpers.py"
-    # press_key sent a printable key's text as a separate char event, so a page that cancels the keydown still got it.
-    swap(helpers, [
-        ('**({} if printable_char or not text else {"text": text})', '**({"text": text} if text else {})'),
-        ('''    if printable_char:
-        cdp("Input.dispatchKeyEvent", type="char", text=text, **{k: v for k, v in base.items() if k != "text"})
-''', ""),
-    ])
-    # #1233: a JS dialog freezes its tab, so calls only timed out. Name the dialog when the daemon saw one open.
-    swap(helpers, [('''    return _send(
-        {"method": method, "params": params, "session_id": session_id},
-        response_timeout=_response_timeout,
-    ).get("result", {})
-''', '''    try:
-        return _send(
-            {"method": method, "params": params, "session_id": session_id},
-            response_timeout=_response_timeout,
-        ).get("result", {})
-    except _IPCResponseTimeout as e:
-        # Cloudroom (#1233): a JS dialog blocks this tab; say so instead of a bare timeout. Each ask, connect included,
-        # gets 1 s; a missing or empty id on either side is no match.
-        def ask(req):
-            c, token = ipc.connect(NAME, timeout=1)
-            try:
-                return ipc.request(c, token, {**req, "owner": OWNER})
-            finally:
-                c.close()
-        try:
-            d = {} if session_id else ask({"meta": "pending_dialog"}).get("dialog") or {}
-            frame = d.get("frameId")
-            hit = bool(frame) and frame == ask({"meta": "current_tab"}).get("targetId")
-        except Exception:
-            hit = False
-        if hit:
-            raise _IPCResponseTimeout(f"{e}: a {d.get('type')} dialog is open on this tab and blocks it; answer it with cdp('Page.handleJavaScriptDialog', accept=True) (accept=False stays)") from None
-        raise
-''')], "Cloudroom (#1233)")
-    # #3763: a <select> menu left open stalled later mouse input. A mouse timeout with no dialog names that case and
-    # select_option, and sends nothing more.
-    swap(helpers, [('''(accept=False stays)") from None
-        raise
-''', '''(accept=False stays)") from None
-        # Cloudroom (#3763 timeout): a hint, not a check: a page call would outlive this timeout in the daemon and could
-        # take the one-time tab-closed warning meant for the next command.
-        if method == "Input.dispatchMouseEvent":
-            raise _IPCResponseTimeout(f"{e}. If a native <select> menu is open on this tab, it can hold mouse input: choose with select_option(selector, value) instead of clicking it, and if clicks keep timing out, ask the user to close that menu") from None
-        raise
-''')], "Cloudroom (#3763 timeout)")
-    # click_at_xy jumps straight to mousePressed+mouseReleased with zero mouse movement and 0 ms dwell,
-    # which behavioral WAFs flag as robotic. Move along a short curve first and hold briefly.
-    swap(helpers, [('''    cdp("Input.dispatchMouseEvent", type="mousePressed", x=x, y=y, button=button, clickCount=clicks)
-    cdp("Input.dispatchMouseEvent", type="mouseReleased", x=x, y=y, button=button, clickCount=clicks)''', '''    # Cloudroom (click approach): short curved mouseMoved trail + brief press dwell so clicks aren't zero-motion.
-    _rng = __import__("random")
-    _prev = globals().get("_cloudroom_last_mouse")
-    _sx, _sy = _prev if _prev else (max(1.0, x + _rng.uniform(-140, 140)), max(1.0, y + _rng.uniform(-90, 90)))
-    _cx = (_sx + x) / 2 + _rng.uniform(-25, 25)
-    _cy = (_sy + y) / 2 + _rng.uniform(-25, 25)
-    for _i in range(1, 6):
-        _t = _i / 5
-        _u = 1 - _t
-        _mx = max(0.0, round(_u * _u * _sx + 2 * _u * _t * _cx + _t * _t * x, 1)) if _i < 5 else x
-        _my = max(0.0, round(_u * _u * _sy + 2 * _u * _t * _cy + _t * _t * y, 1)) if _i < 5 else y
-        cdp("Input.dispatchMouseEvent", type="mouseMoved", x=_mx, y=_my)
-        time.sleep(_rng.uniform(0.004, 0.010))
-    globals()["_cloudroom_last_mouse"] = (x, y)
-    cdp("Input.dispatchMouseEvent", type="mousePressed", x=x, y=y, button=button, clickCount=clicks)
-    time.sleep(_rng.uniform(0.035, 0.065))
-    cdp("Input.dispatchMouseEvent", type="mouseReleased", x=x, y=y, button=button, clickCount=clicks)''')], "Cloudroom (click approach)")
-    # #3763: no helper for a native <select>, so agents clicked it open; in a background Mac browser that menu stalled
-    # mouse input. select_option chooses through the DOM and never opens the menu.
-    anchor = '\n_CREDENTIAL_HEADERS = {"authorization", "cookie", "proxy-authorization"}\n'
-    swap(helpers, [(anchor, '''
-def select_option(target, value):
-    """Choose a <select> option by value, else by its visible text, and fire input and change as a user's choice does,
-    without opening the native menu: in a background Mac browser it ignored keys and stalled mouse input (#3763).
-    target is a CSS selector or a backendNodeId, as in upload_file. A multiple select adds the option."""
-    if isinstance(target, str):
-        nid = cdp("DOM.querySelector", nodeId=cdp("DOM.getDocument")["root"]["nodeId"], selector=target)["nodeId"]
-        if not nid: raise RuntimeError(f"no element for {target}")
-        node = {"nodeId": nid}
-    else:
-        node = {"backendNodeId": target}
-    fn = ("function(v){if(this.localName!=='select')return 'not a <select>: '+this.nodeName;if(this.matches(':disabled'))return 'the <select> is disabled';"
-          "const all=[...this.options],ok=all.filter(o=>!o.matches(':disabled')),o=ok.find(o=>o.value===v)||ok.find(o=>o.label.trim()===v.trim());"
-          "if(!o)return 'no enabled option has value or text '+JSON.stringify(v)+'; options (value = text): '+JSON.stringify(all.slice(0,30).map(o=>o.value+' = '+o.label));"
-          "if(!o.selected){o.selected=true;this.dispatchEvent(new Event('input',{bubbles:true,composed:true}));this.dispatchEvent(new Event('change',{bubbles:true}))}}")
-    err = _runtime_value(cdp("Runtime.callFunctionOn", objectId=cdp("DOM.resolveNode", **node)["object"]["objectId"],
-                             functionDeclaration=fn, arguments=[{"value": str(value)}], returnByValue=True), fn)
-    if err: raise RuntimeError(f"select_option: {err}")
-
-''' + anchor)], "def select_option(")
+${renderWindowsSharedPatches("helpers.py", "helpers")}
     admin = pkg / "admin.py"
-    # #1115: add a fixed hint for known daemon startup failures.
-    early = '\n        raise RuntimeError(msg or f"daemon {name or NAME} didn' + "'" + 't come up -- check {ipc.log_path(name or NAME)}")\n'
-    early_new = '\n        raise RuntimeError((msg or f"daemon {name or NAME} didn' + "'" + 't come up -- check {ipc.log_path(name or NAME)}") + _cloudroom_hint(name, locals().get("cloudroom_log")))\n'
-    final = '\n    raise RuntimeError(f"daemon {name or NAME} didn' + "'" + 't come up -- check {ipc.log_path(name or NAME)}")\n'
-    swap(admin, [
-        ("\ndef ensure_daemon(wait=None, name=None, env=None):\n", "\n" + HINTS + "\n\ndef ensure_daemon(wait=None, name=None, env=None):\n"),
-        ("\n                p = subprocess.Popen(\n", "\n                cloudroom_log = _cloudroom_log_state(name)\n                p = subprocess.Popen(\n"),
-        (early, early_new),
-        (final, final[:-2] + ' + _cloudroom_hint(name, locals().get("cloudroom_log")))\n'),
-    ], "_CLOUDROOM_HINTS")
-    swap(admin, [
-        ('''    ((b"chrome://inspect/#remote-debugging",), "Chrome is running without remote debugging. Ask the user to open chrome://inspect/#remote-debugging in Chrome and tick 'Allow remote debugging for this browser instance', then retry."),''', '''    ((b"chrome://inspect/#remote-debugging",), "The browser is running without remote debugging. Run 'room-cli computer-use setup --browser' to show the one-click setup card (or ask the user to tick 'Allow remote debugging for this browser instance' on their browser's inspect/#remote-debugging page), then retry."),'''),
-        ('''                return ". " + hint''', '''                if os.environ.get("ROOM_CLOUD_MAC_RUN") == "1":
-                    hint = hint.replace("room-cli computer-use setup --browser", "room-cli mac computer-use setup --browser")
-                return ". " + hint'''),
-    ], "ROOM_CLOUD_MAC_RUN")
+${renderWindowsSharedPatches("admin.py", "admin", WINDOWS_HINTS)}
     # #1702: Chrome rejects a connection at once, with no popup, while it has no open window. Name the fix.
     swap(admin, [('\n                    "browser-harness did not retry or create another connection."\n', '\n                    "browser-harness did not retry or create another connection. Chrome rejects the connection at once, with no popup, when it has no open browser window. Ask the user to open a Chrome window and confirm, then retry once; they click Allow on the popup that appears. Do not retry before they confirm."\n')])
     # #2521: a wait on Chrome's Allow popup had no time limit. Give up after 90 s; the popup stays up for a later click.
@@ -540,43 +466,6 @@ def select_option(target, value):
         (hook, hook),
     ], "_cloudroom_here")
 
-
-HINTS = '''# Cloudroom (#1115): fixed hints for known daemon failures. Log text is never shown.
-_CLOUDROOM_HINTS = (
-    ((b"chrome://inspect/#remote-debugging",), "The browser is running without remote debugging. Run 'room-cli computer-use setup --browser' to show the one-click setup card (or ask the user to tick 'Allow remote debugging for this browser instance' on their browser's inspect/#remote-debugging page), then retry."),
-    ((b"chrome-not-running",), "No Chromium-based browser is running. Ask the user to open Chrome, Edge, Brave, or Vivaldi, then retry."),
-)
-
-
-def _cloudroom_log_state(name):
-    try:
-        st = ipc.log_path(name or NAME).stat()
-        return st.st_size, st.st_mtime_ns
-    except OSError:
-        return 0, None
-
-
-def _cloudroom_hint(name, before):
-    """Fixed hint for a known failure in the log bytes written since before, else ""."""
-    try:
-        size, mtime = before
-        log = ipc.log_path(name or NAME)
-        st = log.stat()
-        if (st.st_size, st.st_mtime_ns) == (size, mtime):
-            return ""
-        # The daemon truncates its log when it starts: a log that did not grow was rewritten.
-        start = size if st.st_size > size else 0
-        with open(log, "rb") as f:
-            f.seek(max(start, st.st_size - 65536))
-            data = f.read(65536)
-        for markers, hint in _CLOUDROOM_HINTS:
-            if all(m in data for m in markers):
-                if os.environ.get("ROOM_CLOUD_MAC_RUN") == "1":
-                    hint = hint.replace("room-cli computer-use setup --browser", "room-cli mac computer-use setup --browser")
-                return ". " + hint
-    except Exception:
-        pass
-    return ""'''
 
 SPAWN = '''# Cloudroom (#3134): Antigravity runs each command in a Windows Job Object that ends every process the command
 # started, so the daemon died with it and every call raised Chrome's Allow popup again. Cloudroom's host daemon, outside
@@ -686,7 +575,7 @@ def caller_runtime(environ):
 
 
 def default_profile():
-    """The default browser's profile folder, so it wins over other open browsers; "" when unknown."""
+    """Prefer the default browser, then the installed browser named by computer-use status (#5995)."""
     try:
         import winreg
     except ImportError:
@@ -715,7 +604,20 @@ def default_profile():
         version = sid and read(winreg.HKEY_LOCAL_MACHINE, key % sid[1], "HashVersion")
         if version and version.isdigit() and int(version) > 0:
             prog = newer
-    return PROFILES.get(prog.lower().split(".", 1)[0], "")
+    default = PROFILES.get(prog.lower().split(".", 1)[0])
+    if default:
+        return default[0] + "/User Data"
+    local = os.environ.get("LOCALAPPDATA")
+    roots = (os.environ.get("PROGRAMFILES"), os.environ.get("PROGRAMFILES(X86)"), local)
+    unopened = ""
+    for folder, exe in PROFILES.values():
+        if not any(root and os.path.isfile(Path(root, folder, "Application", exe)) for root in roots):
+            continue
+        profile = folder + "/User Data"
+        if local and os.path.isdir(Path(local, profile)):
+            return profile
+        unopened = unopened or profile
+    return unopened
 
 
 # 0.1.16's answers to skill, --help and --version, served before the lock so reading them installs nothing (#3120).
@@ -769,11 +671,12 @@ def main(args):
         sys.stdout.write(GUIDE if args[0] == "skill" else VERSION + "\n" if args[0] == "--version" else HELP + "\n")
         return 0
     exe = VENV / SCRIPTS / ("browser-harness" + EXE)
+    python = VENV / SCRIPTS / ("python" + EXE)
     # Under the lock, so parallel first runs install once and never patch the same file at the same time.
     held = lock()
     try:
         # .ready stays when antivirus or a cleanup tool removes an executable, so reinstall then too (#3606).
-        if not all(p.is_file() for p in (VENV / ".ready", exe, VENV / SCRIPTS / ("python" + EXE))):
+        if not all(p.is_file() for p in (VENV / ".ready", exe, python)):
             install()
         remove_old()
         patch(VENV.joinpath(*SITE, "browser_harness"))
@@ -808,8 +711,12 @@ def main(args):
         env["BU_CDP_WS"] = env.get("BU_CDP_WS") or env["BU_CDP_URL"]
         del env["BU_CDP_URL"]
     # Every command that may start the shared daemon gets the default browser, not only bare runs and -c (#4281).
-    browser = not args or args[0] not in {"skill", "--help", "-h", "--version", "-V", "--reload", "--doctor", "doctor", "stop", "auth",
-                                          "telemetry", "recordings", "video", "--update", "feedback", "mac-approve"}
+    browser = not args or args[0] not in {${NON_BROWSER_COMMANDS.map((cmd) => JSON.stringify(cmd)).join(", ")}}
+    # A failed lease lookup can leave an empty endpoint. Never fall back to the user's browser (#5111).
+    if browser and ("BU_CDP_WS" in env or "BU_CDP_URL" in env):
+        if not (env.get("BU_CDP_WS") or env.get("BU_CDP_URL", "")).strip():
+            print("browser-harness: set BU_CDP_WS or BU_CDP_URL to a non-empty endpoint.", file=sys.stderr)
+            return 1
     if browser and not (env.get("BU_CDP_WS") or env.get("BU_CDP_URL") or env.get("BU_NAME")):
         env["BH_CLOUDROOM_PREFER_PROFILE"] = default_profile()
     # One shared daemon for the user's local browser, with BH_OWNER per thread so parallel agents never act
@@ -833,7 +740,8 @@ def main(args):
                 except OSError:
                     pass
     try:
-        return subprocess.call([str(exe), *args], env=env)
+        # Smart App Control can block the unsigned console stub (#5717). -P keeps the working directory off the import path.
+        return subprocess.call([str(python), "-P", "-m", "browser_harness.run", *args], env=env)
     except KeyboardInterrupt:
         return 130
 
@@ -904,17 +812,7 @@ export async function installWindowsBrowserHarness(
     ["browser-harness.cmd", CMD],
     ["browser-harness", SH],
   ] as const) {
-    const file = join(bin, name);
-    if ((await readFile(file, "utf8").catch(() => "")) === text) continue;
-    // Renamed into place, so a running or concurrent reader never sees a cut-short file.
-    const temp = `${file}.${process.pid}.tmp`;
-    try {
-      await writeFile(temp, text);
-      await rename(temp, file);
-    } catch {
-      await rm(temp, { force: true }).catch(() => undefined);
-      await writeFile(file, text);
-    }
+    await writeFileAtomically(join(bin, name), text);
   }
   return bin;
 }

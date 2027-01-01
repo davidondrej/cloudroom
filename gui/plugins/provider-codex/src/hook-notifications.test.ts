@@ -66,6 +66,27 @@ describe("Codex lifecycle notification diagnostics", () => {
   );
 
   it.each([
+    ["sessionFlags", "<session-flags>", "Cloudroom Command Guard"],
+    ["user", String.raw`Users\me\.codex`, "preToolUse hook in config.toml"],
+  ])("identifies the %s hook that timed out", (source, folder, label) => {
+    const events = createHarness()("hook/completed", {
+      run: {
+        eventName: "preToolUse",
+        source,
+        sourcePath: `C:\\${folder}\\config.toml`,
+        status: "failed",
+        entries: [{ kind: "error", text: "hook timed out after 30s" }],
+      },
+    });
+    expect(events).toMatchObject([
+      {
+        type: "provider/warning",
+        summary: `${label} failed: hook timed out after 30s`,
+      },
+    ]);
+  });
+
+  it.each([
     ["failed", "error", "thread"],
     ["blocked", "feedback", "turn"],
     ["stopped", "stop", "thread"],

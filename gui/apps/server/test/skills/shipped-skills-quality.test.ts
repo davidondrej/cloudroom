@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
@@ -49,6 +50,31 @@ function lineCount(text: string): number {
 }
 
 describe("shipped skills", () => {
+  it.each([
+    ["darwin", "ps", "lsof"],
+    ["darwin", "lsof", "ps"],
+    ["linux", "ps", "ss"],
+    ["linux", "ss", "ps"],
+  ])(
+    "on %s malware-scan reports blocked %s only",
+    (platform, blocked, allowed) => {
+      const root = resolveSharedBuiltinSkillsRootPath(
+        resolveBuiltinSkillsRootPath(),
+      );
+      const fixture = path.join(import.meta.dirname, "scan-fixture.py");
+      const summary = execFileSync(
+        "python3",
+        ["-B", fixture, root, platform, blocked],
+        {
+          encoding: "utf8",
+        },
+      );
+      const unchecked = summary.split("## Not checked")[1]?.split("##")[0];
+      expect(unchecked).toContain(`${blocked} failed`);
+      expect(unchecked).not.toContain(`${allowed} failed`);
+    },
+  );
+
   it.each(SHIPPED_SKILLS)(
     "%s has loadable metadata and routed reference files",
     (expectedName, skillRoot) => {

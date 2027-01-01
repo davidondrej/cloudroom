@@ -72,6 +72,8 @@ def mac():
     f["sip"] = run(["csrutil", "status"])
     try:
         su = plistlib.load(open("/Library/Preferences/com.apple.SoftwareUpdate.plist", "rb"))
+        if not isinstance(su, dict):
+            raise plistlib.InvalidFileException()
         f["auto_updates"] = {k: su.get(k) for k in ("AutomaticCheckEnabled", "AutomaticDownload", "AutomaticallyInstallMacOSUpdates",
                                                     "CriticalUpdateInstall", "ConfigDataInstall")}
     except PLIST_ERRORS:
@@ -91,6 +93,8 @@ def apps():
     for path in sorted(glob.glob("/Applications/*.app") + glob.glob(os.path.join(HOME, "Applications/*.app"))):
         try:
             info = plistlib.load(open(os.path.join(path, "Contents/Info.plist"), "rb"))
+            if not isinstance(info, dict):
+                continue
         except PLIST_ERRORS:
             continue
         found.append(f"{os.path.basename(path)[:-4]} {info.get('CFBundleShortVersionString') or info.get('CFBundleVersion') or '?'}")
@@ -122,6 +126,8 @@ def startup_items():
                 continue
             try:
                 p = plistlib.load(open(path, "rb"))
+                if not isinstance(p, dict):
+                    raise plistlib.InvalidFileException()
                 program = p.get("Program") or (p.get("ProgramArguments") or ["?"])[0]
             except PLIST_ERRORS:
                 program = "unreadable"
@@ -194,8 +200,13 @@ def brew():
 
 # ---------- repos ----------
 
+# A repo's own config must not pick a program to run here: no file watcher, signature check or fetch of missing objects.
+GIT = ["git", "-c", "core.fsmonitor=false", "-c", "log.showSignature=false"]
+GIT_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "none"}
+
+
 def git(repo, *args, timeout=30):
-    return run(["git", "-C", repo, *args], timeout=timeout)
+    return run([*GIT, "-C", repo, *args], timeout=timeout, env=GIT_ENV)
 
 
 def github_name(url):
@@ -332,6 +343,8 @@ def active_repos(days, limit, limit_github):
                                              "private": r.get("private")}
         except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError) as e:
             errors.append(f"GitHub's repo list: failed to load ({e}), so repos only on GitHub were not checked")
+    else:
+        errors.append("The GitHub CLI (gh) was not found, so repos only on GitHub were not checked")
     # Every local repo active in the window; GitHub-only repos are capped (most recently pushed first).
     local = sorted((r for r in repos.values() if r["path"]), key=lambda r: -r["last"])
     remote = sorted((r for r in repos.values() if not r["path"]), key=lambda r: -r["last"])
@@ -490,7 +503,8 @@ def requirements(text):
 
 def repo_packages(path):  # None: git couldn't list the repo's files, so it wasn't checked (#3144)
     try:
-        p = subprocess.run(["git", "-C", path, "ls-files"], capture_output=True, text=True, timeout=30, errors="replace")
+        p = subprocess.run([*GIT, "-C", path, "ls-files"], capture_output=True, text=True, timeout=30, errors="replace",
+                           env={**os.environ, **GIT_ENV})
     except (OSError, subprocess.SubprocessError):
         return None
     if p.returncode:

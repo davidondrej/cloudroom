@@ -1,4 +1,4 @@
-import { DSH } from "@cloudroom/domain";
+import { DSH, followModel } from "@cloudroom/domain";
 import { BRIDGE_NOTIFICATION_METHODS } from "@cloudroom/provider-bridge-protocol";
 import { withoutBridgeRuntimeEnv } from "@cloudroom/provider-bridge-protocol/bridge-kit";
 import { setTimeout as delay } from "node:timers/promises";
@@ -94,6 +94,7 @@ export interface SelectAcpNativeModelResult {
 
 async function applyNativeReasoningSelection(args: {
   connection: AcpAgentConnection;
+  dialectId: string;
   sessionId: string;
   configOptions: readonly AcpConfigOption[] | undefined;
   modelSelection: Extract<
@@ -113,18 +114,24 @@ async function applyNativeReasoningSelection(args: {
   const value = acpNativeReasoningLevelToValue(level, option);
   if (value === undefined) return;
 
-  try {
-    await args.connection.request({
+  const set = (configId: string, next: string) =>
+    args.connection.request({
       method: "session/set_config_option",
-      params: {
-        sessionId: args.sessionId,
-        configId: option.id,
-        value,
-      },
+      params: { sessionId: args.sessionId, configId, value: next },
       resultSchema: acpConfigStateResultSchema,
     });
-  } catch (error) {
-    console.error(`ACP reasoning level ${value} was not applied:`, error);
+  try {
+    await set(option.id, value);
+  } catch (refused) {
+    if (args.dialectId !== "grok") {
+      console.error(`ACP reasoning level ${value} was not applied:`, refused);
+      return;
+    }
+    // Grok 5 Beta has Max only at its larger context window. Grok's own name `grok-5-beta-max` sets both.
+    // If that fails too, the user sees why, instead of a turn at a lower level.
+    await set("model", `${args.modelSelection.modelId}-${value}`).catch(() => {
+      throw refused;
+    });
   }
 }
 
@@ -159,6 +166,7 @@ async function applyNativeServiceTierSelection(args: {
 
 export async function selectAcpNativeModel(args: {
   connection: AcpAgentConnection;
+  dialectId: string;
   sessionId: string;
   configOptions: readonly AcpConfigOption[] | undefined;
   models: AcpSessionModels | undefined;
@@ -168,7 +176,7 @@ export async function selectAcpNativeModel(args: {
   unlistedModelConfigId: string | undefined;
   allowUnlistedSetModel?: boolean;
 }): Promise<SelectAcpNativeModelResult> {
-  const selection = args.modelSelection;
+  let selection = args.modelSelection;
   if (!selection || !("modelId" in selection)) {
     return {
       model:
@@ -183,6 +191,27 @@ export async function selectAcpNativeModel(args: {
   let models = args.models;
   const modelOption = findAcpModelConfigOption(args.configOptions);
   const availableSessionModels = args.models?.availableModels ?? [];
+  const offered = modelOption
+    ? (modelOption.options ?? []).map((entry) => entry.value)
+    : availableSessionModels.map((entry) => entry.modelId);
+  // A Local loop can reach agy with a family name before the picker has loaded its models.
+  if (
+    args.dialectId === "antigravity" &&
+    /^[a-z]+$/u.test(selection.modelId) &&
+    !offered.includes(selection.modelId)
+  ) {
+    selection = { ...selection, modelId: followModel(selection.modelId, offered) };
+  }
+  // Cursor's CLI still lists Auto as "auto", but newer ACP sessions call it "auto-smart".
+  if (
+    args.dialectId === "cursor" &&
+    selection.modelId === "default" &&
+    (modelOption?.currentValue ?? models?.currentModelId) !== "default" &&
+    !offered.includes("default") &&
+    offered.includes("auto-smart")
+  ) {
+    selection = { ...selection, modelId: "auto-smart" };
+  }
   const listedInModels = availableSessionModels.some(
     (entry) => entry.modelId === selection.modelId,
   );
@@ -232,10 +261,6 @@ export async function selectAcpNativeModel(args: {
           : error;
       }
     };
-
-    const offered = modelOption
-      ? (modelOption.options ?? []).map((entry) => entry.value)
-      : availableSessionModels.map((entry) => entry.modelId);
 
     let configState: AcpConfigStateResult | null = null;
     for (let attempt = 1; ; attempt += 1) {
@@ -293,6 +318,7 @@ export async function selectAcpNativeModel(args: {
 
   await applyNativeReasoningSelection({
     connection: args.connection,
+    dialectId: args.dialectId,
     sessionId: args.sessionId,
     configOptions,
     modelSelection: selection,
@@ -605,7 +631,7 @@ async function openOrRestoreProviderSession(args: {
     loadedConfigOptions = forked.configOptions;
     loadedModels = forked.models;
   } else if (request.kind === "resume" && session.supportsLoadSession) {
-    dialect.prepareRestore?.(
+    const manualRestoreError = dialect.prepareRestore?.(
       request.resumeProviderThreadId,
       params.cwd,
       session.env,
@@ -632,6 +658,7 @@ async function openOrRestoreProviderSession(args: {
       loadedConfigOptions = state?.configOptions;
       loadedModels = state?.models;
       sessionId = request.resumeProviderThreadId;
+      if (manualRestoreError) session.manualRestoreError = manualRestoreError;
     } catch (error) {
       if (requireRestore) {
         // Only a definitive refusal before any prompt was sent can restart with the transcript.
@@ -644,6 +671,8 @@ async function openOrRestoreProviderSession(args: {
       if (session.beforeTurnResume) {
         throwIfAgentUnreachable(dialect, error);
       }
+      const blocked = dialect.restoreError?.(String(error));
+      if (blocked) throw new Error(blocked, { cause: error });
       console.error(
         `ACP session restore failed for ${request.resumeProviderThreadId}; starting a new session:`,
         error,
@@ -693,6 +722,7 @@ async function openOrRestoreProviderSession(args: {
     session.contextEstimate?.reset();
     const selected = await selectAcpNativeModel({
       connection,
+      dialectId: dialect.id,
       sessionId,
       configOptions: created.configOptions,
       models: created.models,
@@ -715,6 +745,7 @@ async function openOrRestoreProviderSession(args: {
 
   const selected = await selectAcpNativeModel({
     connection,
+    dialectId: dialect.id,
     sessionId,
     configOptions: loadedConfigOptions,
     models: loadedModels,

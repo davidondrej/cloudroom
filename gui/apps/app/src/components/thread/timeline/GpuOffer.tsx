@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
   keepPreviousData,
   useQuery,
@@ -20,7 +20,7 @@ const SLOW_MS = 30_000;
 /** A job that took minutes before is on offer right away (David, 2026-12-21). */
 const REPEAT_MS = 2_000;
 
-function useRanFor(ms: number, startedAt: number): boolean {
+export function useRanFor(ms: number, startedAt: number): boolean {
   const [ran, setRan] = useState(() => Date.now() - startedAt >= ms);
   useEffect(() => {
     if (ran) return;
@@ -36,6 +36,8 @@ interface GpuOfferProps {
   itemId: string;
   startedAt: number;
   className?: string;
+  /** Shown while a GPU has nothing to offer. */
+  otherwise?: ReactNode;
 }
 
 /** "50x faster on a GPU" next to a running command. The server decides whether the job fits and what it says
@@ -45,16 +47,20 @@ export function GpuOffer({
   itemId,
   startedAt,
   className,
+  otherwise = null,
 }: GpuOfferProps) {
   const begun = useRanFor(REPEAT_MS, startedAt);
   const slow = useRanFor(SLOW_MS, startedAt);
   const queryClient = useQueryClient();
   const queryKey = ["gpu-offer", threadId, itemId, slow];
-  const { data } = useQuery({
+  const { data, isPending } = useQuery({
     queryKey,
     enabled: begun,
-    queryFn: ({ signal }) =>
-      sdk.cloudroom.gpuOffer({ threadId, itemId, early: !slow }, signal),
+    queryFn: ({
+      signal,
+    }): Promise<
+      Awaited<ReturnType<typeof sdk.cloudroom.gpuOffer>> & { taken?: boolean }
+    > => sdk.cloudroom.gpuOffer({ threadId, itemId, early: !slow }, signal),
     // An early chip stays while the 30-second check runs.
     placeholderData: keepPreviousData,
     staleTime: Number.POSITIVE_INFINITY,
@@ -63,10 +69,10 @@ export function GpuOffer({
     refetchOnReconnect: false,
   });
   const offer = data?.offer;
-  if (!offer) return null;
+  if (!offer) return isPending || data?.taken ? null : otherwise;
 
   const accept = () => {
-    queryClient.setQueryData(queryKey, { offer: null });
+    queryClient.setQueryData(queryKey, { offer: null, taken: true });
     sdk.cloudroom.acceptGpuOffer({ threadId, itemId }).catch((error) => {
       appToast.error("Couldn't move the job to a GPU", {
         description: getMutationErrorMessage({

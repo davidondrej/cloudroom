@@ -67,7 +67,7 @@ export function AccountOverview({ email: real, onSignOut }: { email: string; onS
           {paid
             ? <ActionRow icon="CreditCard" title="Manage plan" detail="Upgrade, change, or cancel" external onClick={openBilling} />
             : <ActionRow icon="Zap" title="Upgrade to Pro" detail="55,000 Cloud Credits every month" external onClick={openBilling} />}
-          <ActionRow icon="Plus" title="Buy credits" detail="From $10 · $1 = 1,000 credits" external onClick={openBilling} />
+          <ActionRow icon="Plus" title="Buy credits" detail="$1 = 1,000 credits" external onClick={openBilling} />
           <ActionRow icon="FileText" title="Invoices" detail="Receipts for every payment" external onClick={openBilling} />
         </>}
         {callEligible && <ActionRow icon="Calendar" title="Book a 1:1 call" detail="+20,000 credits if you show up" external onClick={() => openUrlInExternalBrowser(CALL_URL)} />}

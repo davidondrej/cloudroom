@@ -173,13 +173,15 @@ function Setup({ signedOut, fresh, close: closeSetup }: { signedOut: boolean; fr
   const [pickedExtra, setPickedExtra] = useState(false);
   const pickedExtraRef = useRef(false);
   useFirstAgentDefault(progress.agents, pickedExtraRef);
+  const client = useQueryClient();
   const first = done.findIndex((isDone) => !isDone);
   const [picked, setPicked] = useState<number | null>(null);
   const step = picked ?? (first === -1 ? 3 : first);
   const cancelPendingClaude = () => {
-    if (progress.claude.data?.state === "waiting" && !progress.claude.data.verification_url) {
-      cancelPendingClaudeSignIn(progress.claude.data.login_id);
-    }
+    const loginId = progress.claude.data?.state === "waiting" ? progress.claude.data.login_id : null;
+    void cancelPendingClaudeSignIn(loginId).then((cancelled) => {
+      if (cancelled) void client.invalidateQueries({ queryKey: ["claude-connection"] });
+    });
   };
   const skip = () => { cancelPendingClaude(); track(STEP_IDS[step] ?? "project", "closed"); close(); };
   const next = () => setPicked(nextStep(done, step));
@@ -646,8 +648,16 @@ function AgentStep({ progress, onDone, onPickExtra, stamped, left, choices, setC
     const extra = installed.filter((id) => id !== "claude" && id !== "codex").map(agentDetail);
     track("agent", "detected", claude && codexFound ? "both" : claude ? "claude" : codexFound ? "codex" : "none", extra);
   }, [installedMacAgents.isPending, installedMacAgents.data]);
+  const client = useQueryClient();
+  const cancelWaitingClaude = () => {
+    const loginId = claude.data?.state === "waiting" ? claude.data.login_id : null;
+    void cancelPendingClaudeSignIn(loginId).then((cancelled) => {
+      if (cancelled) void client.invalidateQueries({ queryKey: ["claude-connection"] });
+    });
+  };
   const setDefault = useSetDefaultAgent();
   const pick = (agent: string) => {
+    cancelWaitingClaude();
     onPickExtra();
     if (agent === defaultAgent) return;
     track("agent", "started", agentDetail(agent));
@@ -659,7 +669,6 @@ function AgentStep({ progress, onDone, onPickExtra, stamped, left, choices, setC
     startedAgents.current.add(agent);
     track("agent", "started", agent);
   };
-  const client = useQueryClient();
   const saveMacAccess = useSetMacAccess(undefined, { showErrorToast: false });
   const saveCopyLogins = useSetCopyLogins();
   const [askedAccess] = useState(() => ({ mac: account.data?.macAccessSupported !== false && account.data?.macAccess == null, logins: account.data?.copyLogins == null }));
@@ -701,10 +710,10 @@ function AgentStep({ progress, onDone, onPickExtra, stamped, left, choices, setC
   });
   const finish = useMutation({
     mutationFn: async () => {
-      // If the user picked another agent while Codex or Claude was still installing/starting, cancel the pending sign-in so it never opens a stray tab later.
+      await saveChoices();
+      // If the user picked another agent while Codex was still installing or Claude was still waiting, cancel it so it never times out or opens a stray tab later.
       if (codex.data?.installing_since != null) void sdk.cloudroom.cancelCodexLogin(codex.data.login_id ?? "mac").catch(() => {});
-      if (claude.data?.state === "waiting" && !claude.data.verification_url) cancelPendingClaudeSignIn(claude.data.login_id);
-      return saveChoices();
+      cancelWaitingClaude();
     },
     onSuccess: () => {
       onDone(agents.other ? agentDetail(agents.other) : agents.claude && agents.codex ? "both" : agents.claude ? "claude" : "codex");
@@ -736,10 +745,10 @@ function AgentStep({ progress, onDone, onPickExtra, stamped, left, choices, setC
         </div>
       ) : <Heading lead="Connect an" mark="agent" />}
       <div className="mt-8 flex flex-col gap-3">
-        <Card on={agents.claude} isDefault={agents.claude && defaultAgent === "claude-code"} logo={<AgentLogo id="claude-code" className="bg-[#f4e4d6] dark:border dark:border-[#523529] dark:bg-[#2f1f18]" />} name="Claude Code" detail={claudeLocal.data?.state === "connected" ? `Found on ${here}` : "Uses your Claude plan"}>
+        <Card on={agents.claude} isDefault={agents.claude && defaultAgent === "claude-code"} logo={<AgentLogo id="claude-code" className="bg-[#f4e4d6] dark:border dark:border-[#523529] dark:bg-[#2f1f18]" />} name="Claude Code" detail={claude.data?.state === "error" && claude.data.message ? <span role="alert" className="text-(--ob-error)">{claude.data.message}</span> : claudeLocal.data?.state === "connected" ? `Found on ${here}` : "Requires a paid Claude plan or API key"}>
           {action(agents.claude, <span onClickCapture={() => started("claude")}><ClaudeConnectionButton target="cloud" className={CONNECT} /></span>)}
         </Card>
-        <Card on={agents.codex} isDefault={agents.codex && defaultAgent === "codex"} logo={<AgentLogo id="codex" className="bg-black text-white dark:border dark:border-[#3d3d3d] dark:bg-[#121212]" />} name="Codex" detail={account.data?.localLogins?.codex ? `Found on ${here}` : "Uses your ChatGPT plan"}>
+        <Card on={agents.codex} isDefault={agents.codex && defaultAgent === "codex"} logo={<AgentLogo id="codex" className="bg-black text-white dark:border dark:border-[#3d3d3d] dark:bg-[#121212]" />} name="Codex" detail={account.data?.localLogins?.codex ? `Found on ${here}` : "Uses your ChatGPT account, free or paid"}>
           {action(agents.codex, codexBrowser && codexInstalling === null ? (
             <Note>
               Finish in your browser.{" "}
@@ -779,6 +788,7 @@ function AgentStep({ progress, onDone, onPickExtra, stamped, left, choices, setC
         )}
       </div>
       <MoreAgents agents={macAgents.data ?? []} picked={agents.other} pick={pick} />
+      <p className="mt-4 text-[12.5px] text-(--ob-muted)">If an agent can't answer your first message, DeepSeek does, via Cloudroom. Change it in Settings.</p>
       {offline && <CloudOffline />}
       {/* Hidden until an agent connects, so the choices don't distract from Connect. */}
       {showingChoices && (ask.mac || ask.logins) && (

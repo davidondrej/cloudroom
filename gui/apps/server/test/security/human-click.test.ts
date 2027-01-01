@@ -22,6 +22,7 @@ const SKILL_ID = "github.com/owner/repo/review";
 const MAC_ACCESS = "/api/v1/cloudroom/account/mac-access";
 const THREAD_ACCESS = "/api/v1/cloudroom/account/thread-access";
 const CLOUD_VPS = "/api/v1/cloudroom/account/vps";
+const TEAM_KEY = "/api/v1/cloudroom/account/team-key";
 const SOURCE = "npm:some-plugin@1.0.0";
 // What the phone relay sends: it runs in the server, so the harness's own token is on every request.
 const PHONE = { "x-bb-gate-auth": "session" };
@@ -431,6 +432,33 @@ describe("human clicks (ADR 0260)", () => {
     // Lowering never needs one.
     expect((await post(THREAD_ACCESS, {}, { level: "off" })).status).toBe(200);
     expect(saved).toBe("off");
+  });
+
+  it("lets only the user's own click copy a team API key", async () => {
+    const { harness, post, signer } = await start();
+    const website = vi
+      .spyOn(cloudroom(harness.deps).sandboxes, "teamKey")
+      .mockResolvedValue({ value: "sk-test" });
+    const copy = { op: "copy", id: "key-1" };
+
+    // An agent, a remote machine, and a click on something else.
+    const elsewhere = signer.sign("POST", MAC_ACCESS) ?? "";
+    const refused: Record<string, string>[] = [
+      {},
+      { "x-bb-gate-auth": "machine" },
+      { [HUMAN_CLICK_HEADER]: elsewhere },
+    ];
+    for (const headers of refused) {
+      expect((await post(TEAM_KEY, headers, copy)).status).toBe(403);
+    }
+    expect(website).not.toHaveBeenCalled();
+
+    // The desktop app's click, once, and a signed-in phone.
+    const click = { [HUMAN_CLICK_HEADER]: signer.sign("POST", TEAM_KEY) ?? "" };
+    expect((await post(TEAM_KEY, click, copy)).status).toBe(200);
+    expect((await post(TEAM_KEY, click, copy)).status).toBe(403);
+    expect((await post(TEAM_KEY, PHONE, copy)).status).toBe(200);
+    expect(website.mock.calls).toEqual([[copy], [copy]]);
   });
 
   it("refuses forged Origin and remote-machine answers to a GPU approval card, and accepts a desktop click or signed-in phone", async () => {

@@ -3,7 +3,7 @@ import {
   experimental_spawnPortableOutputProcess as spawnPortableOutputProcess,
 } from "@cloudroom/plugin-sdk/host";
 import { execFile } from "node:child_process";
-import { realpath, stat } from "node:fs/promises";
+import { access, lstat, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -45,6 +45,8 @@ export interface RunGitOptions extends GitProcessOptions {
   trustCheckoutConfig?: boolean;
   /** `-c` arguments kept out of error messages, since credential helpers can hold a token. */
   configArgs?: string[];
+  /** For `-z` output: keeps only the records it accepts, as they arrive, so a long list fits the output limit. */
+  keepRecords?: (record: string) => boolean;
 }
 
 /**
@@ -77,6 +79,9 @@ export function gitSafetyArgs(hooks = false): string[] {
           "-c",
           // Git LFS on Windows reads `/dev/null` as a folder in the checkout and writes its hooks there (#4283).
           `core.hooksPath=${process.platform === "win32" ? "NUL" : "/dev/null"}`,
+          // A checkout, reset or restore would start a Git in each submodule, under the submodule's own config.
+          "-c",
+          "submodule.recurse=false",
           ...[
             "post-checkout",
             "post-commit",
@@ -120,12 +125,16 @@ function hiddenProgram(key: string, value: string): string | undefined {
 }
 /** A config hook's key (Git 2.54+): `hook.<name>.command` runs on each `hook.<name>.event`. The name is the subsection. */
 const HOOK_KEY = /^hook\.(.*)\.[^.]+$/su;
+/** Any key of a remote, which defines it: the remote's name is the subsection. `remotes.<group>` lists names instead. */
+const REMOTE_KEY = /^remote\.(.*)\.[^.]+$/su;
 /** Git uses the first of these (or runs them all), so no later setting overrides the checkout's: turn off what would run them. */
 const FIRST_WINS_KEYS: [RegExp, string[]][] = [
   // Over SSH an upload or receive pack runs on the server; on this computer only for a remote that is a local path.
   [/^remote\..*\.(?:uploadpack|receivepack)$/su, ["protocol.file.allow=never"]],
   [/^gc\.recentobjectshook$/u, ["gc.auto=0", "maintenance.auto=false"]],
 ];
+/** Whether Git may read this URL, or one that starts with it, from this computer: no `host:` or `scheme:` in front. */
+const mayBeLocal = (url: string) => !/^(?!file:)[^/\\:]{2,}:/iu.test(url);
 /** What Git runs when these are unset; an empty value would run nothing and fail. */
 const UNSET_PROGRAMS = new Map([
   ["core.sshcommand", "ssh"],
@@ -152,6 +161,8 @@ interface RepoConfigSafety {
    * `core.unsetEnvVars` over the checkout's, which could make Git for Windows drop these settings for the Git it starts.
    */
   hookSettings: string;
+  /** Gives each local-path remote with an upload pack of the checkout's a transport Git doesn't have. */
+  packSettings: string;
   proxyOff: boolean;
   askPassOff: boolean;
   filtersOff: boolean;
@@ -163,6 +174,7 @@ interface RepoConfigSafety {
 const NO_SAFETY: RepoConfigSafety = {
   settings: "",
   hookSettings: "",
+  packSettings: "",
   proxyOff: false,
   askPassOff: false,
   filtersOff: false,
@@ -197,6 +209,9 @@ function withSafety(
   env: NodeJS.ProcessEnv,
   safety: RepoConfigSafety,
 ): { env: NodeJS.ProcessEnv; filtersOff: boolean; offFilters: string[]; requiredOff: string[] } {
+  // `file` in `GIT_ALLOW_PROTOCOL`, as when fetching a Cloud bundle, beats `protocol.file.allow=never`.
+  const allowsFile = env.GIT_ALLOW_PROTOCOL?.split(":").includes("file") === true;
+  const settings = [safety.settings, allowsFile ? safety.packSettings : ""].filter(Boolean);
   return {
     env: {
       ...env,
@@ -210,10 +225,10 @@ function withSafety(
       env.GIT_ASKPASS === undefined
         ? { GIT_ASKPASS: env.SSH_ASKPASS }
         : {}),
-      ...(safety.settings === ""
+      ...(settings.length === 0
         ? {}
         : {
-            GIT_CONFIG_PARAMETERS: [env.GIT_CONFIG_PARAMETERS, safety.settings]
+            GIT_CONFIG_PARAMETERS: [env.GIT_CONFIG_PARAMETERS, ...settings]
               .filter(Boolean)
               .join(" "),
           }),
@@ -257,8 +272,9 @@ async function stampFiles(
  * and the checkout's `core.unsetEnvVars`, which could drop them.
  * Reads the config with `git config`, which runs nothing, and keeps the answer for the folder until a config file or
  * `.git` changes. Throws for a hook, or a checkout program, whose key no setting can name ("=" in it, or not UTF-8),
- * and for a checkout entry that hides a program key from Git where Git LFS finds it. Git before 2.26 can't tell the
- * checkout's config apart, so it then runs unguarded, or throws when `strict`.
+ * for a checkout entry that hides a program key from Git where Git LFS finds it, and for a checkout remote, or remote
+ * group member, whose name starts with "-". Git before 2.26 can't tell the checkout's config apart, so it then runs
+ * unguarded, or throws when `strict`.
  */
 export async function repoConfigSafety(
   cwd: string,
@@ -385,6 +401,9 @@ export async function repoConfigSafety(
 
   const groups = new Map<string, { off: boolean; keep: string[] }>();
   const blocks = new Set<string>();
+  const packs = new Set<string>();
+  const remoteUrls = new Map<string, string[]>();
+  let rewritesToLocal = false;
   const hooks = new Set<string>();
   const home = env.HOME ?? homedir();
   // Stamped even when missing, as one that appears later can add hooks: the user's global and system files, and
@@ -463,6 +482,20 @@ export async function repoConfigSafety(
         `Cloudroom runs no Git in ${cwd}: its own Git config sets ${key}, which Git LFS reads as ${hidden}, a program Cloudroom can't turn off. Remove it from the repository's config.`,
       );
     }
+    // `git fetch --all`, and `git fetch <group>` for each name the group lists, put each remote's name on the command
+    // line of the Git they start for it, with no `--end-of-options`. A name that starts with "-" is an option there
+    // (`--upload-pack=<program>`), and no setting can rename it.
+    const remoteNames = trusted
+      ? []
+      : key.startsWith("remotes.")
+        ? value.split(/[ \t\n]/u)
+        : [REMOTE_KEY.exec(key)?.[1] ?? ""];
+    if (remoteNames.some((name) => name.startsWith("-"))) {
+      throw new WorkspaceError(
+        "untrusted_git_config",
+        `Cloudroom runs no Git in ${cwd}: its own Git config sets ${key}, which names a remote that starts with "-", and Git reads that as an option. Rename or remove the remote.`,
+      );
+    }
     const hook = HOOK_KEY.exec(key);
     if (hook !== null) {
       // Off whoever set it, as these calls run no hooks: the checkout's `hook.<name>.event` can put the user's own
@@ -476,6 +509,10 @@ export async function repoConfigSafety(
       hooks.add(`hook.${hook[1]}.enabled=false`);
       continue;
     }
+    const url = /^remote\.(.*)\.url$/su.exec(key);
+    if (url !== null) remoteUrls.set(url[1]!, [...(remoteUrls.get(url[1]!) ?? []), value]);
+    const rewrite = /^url\.(.*)\.insteadof$/su.exec(key);
+    if (rewrite !== null) rewritesToLocal ||= mayBeLocal(rewrite[1]!);
     if (!PROGRAM_KEY.test(key)) continue;
     // Every credential helper key feeds one list, and an empty one empties it.
     const name = key.startsWith("credential.") ? "credential.helper" : key;
@@ -488,14 +525,15 @@ export async function repoConfigSafety(
         group.keep.push(`${key}=${value}`);
         keepsCommandLine ||= file === undefined;
       }
-    } else if (firstWins !== undefined) {
-      for (const setting of firstWins[1]) blocks.add(setting);
     } else if (!nameable) {
       // No setting can name it.
       throw new WorkspaceError(
         "untrusted_git_config",
         `Cloudroom runs no Git in ${cwd}: its own Git config sets ${key}, a program Cloudroom can't turn off. Remove it from the repository's config.`,
       );
+    } else if (firstWins !== undefined) {
+      for (const setting of firstWins[1]) blocks.add(setting);
+      if (key.endsWith(".uploadpack")) packs.add(key.slice("remote.".length, -".uploadpack".length));
     } else {
       group.off = true;
     }
@@ -548,6 +586,15 @@ export async function repoConfigSafety(
       ...settings.filter((setting) => setting.startsWith("core.unsetenvvars=")),
       ...hooks,
     ]),
+    packSettings: quote(
+      [...packs]
+        // Git fetches from the first URL, or the name when there is none; from Git 2.46 an empty one restarts the list.
+        .filter((name) => {
+          const urls = remoteUrls.get(name) ?? [""];
+          return rewritesToLocal || urls.includes("") || mayBeLocal(urls[0]!);
+        })
+        .map((name) => `remote.${name}.vcs=off`),
+    ),
     proxyOff,
     askPassOff,
     filtersOff,
@@ -583,6 +630,79 @@ export async function withConfigHooksOff(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<NodeJS.ProcessEnv> {
   return (await repoConfigSafety(cwd, { env, hooksOnly: true })).env;
+}
+
+/**
+ * The first submodule or nested repository set up in `cwd` (a gitlink in its index, at any depth) with uncommitted or
+ * untracked files, or null. A status that looks inside one (`--ignore-submodules=none`) starts a Git there that runs
+ * its own config's programs, so each is read by its own Git under its own `repoConfigSafety()` (#5367). A link, a
+ * folder a link takes out of `cwd`, or one not set up is skipped. Throws when Git or the disk can't tell.
+ */
+export async function findDirtySubmodule(
+  cwd: string,
+  options: Pick<RunGitOptions, "shellPath" | "signal" | "timeoutMs"> = {},
+): Promise<string | null> {
+  const missing = (error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
+    throw error;
+  };
+  const root = await realpath(cwd);
+  // "<mode> <object> <stage>\t<path>"; only gitlinks are kept, so an index of any size fits the output limit.
+  const listed = await runGit(
+    ["--no-optional-locks", "ls-files", "--stage", "-z"],
+    {
+      ...options,
+      cwd: root,
+      // Git never answers for the folder around one: a broken `.git` fails instead.
+      env: { ...GIT_NO_FETCH_ENV, GIT_CEILING_DIRECTORIES: path.dirname(root) },
+      keepRecords: (record) => record.startsWith("160000 "),
+    },
+  );
+  const gitlinks = new Set(
+    listed.stdout
+      .split("\0")
+      .filter((record) => record !== "")
+      .map((record) => record.slice(record.indexOf("\t") + 1)),
+  );
+  for (const gitlink of gitlinks) {
+    // A name that isn't UTF-8 would read as another folder.
+    if (gitlink.includes("\uFFFD"))
+      throw new Error(`Can't read the submodule path ${gitlink}`);
+    const folder = path.join(root, gitlink);
+    const real = await realpath(folder).catch(missing);
+    const inside = path.relative(root, real ?? root);
+    if (
+      real === null ||
+      inside === "" ||
+      inside === ".." ||
+      inside.startsWith(`..${path.sep}`) ||
+      path.isAbsolute(inside) ||
+      !(await lstat(folder)).isDirectory() ||
+      (await stat(path.join(real, ".git")).catch(missing)) === null
+    )
+      continue;
+    const status = await runGit(
+      [
+        "--no-optional-locks",
+        "status",
+        "--porcelain",
+        "--untracked-files=normal",
+        "--ignore-submodules=dirty",
+      ],
+      {
+        ...options,
+        cwd: real,
+        env: {
+          ...GIT_NO_FETCH_ENV,
+          GIT_CEILING_DIRECTORIES: path.dirname(real),
+        },
+      },
+    );
+    if (status.stdout.trim() !== "") return gitlink;
+    const nested = await findDirtySubmodule(real, options);
+    if (nested !== null) return `${gitlink}/${nested}`;
+  }
+  return null;
 }
 
 /** Git for Windows' `helper-selector` opens its chooser window even with every no-prompt setting (#4262). */
@@ -629,6 +749,8 @@ export interface GitCommandResult {
   stdout: string;
   stderr: string;
   exitCode: number;
+  /** Set when Git never started, such as "spawn git ENOTCONN" (#2972). */
+  launchError?: string;
 }
 
 export type GitRepositoryState = "not_git" | "no_commits" | "has_commits";
@@ -646,7 +768,36 @@ export interface DefaultBranchRefs {
   originDefaultBranch: string | undefined;
 }
 
-type GitRepoKind = "work-tree" | "bare" | "none";
+export type GitRepoKind = "work-tree" | "bare" | "none";
+
+export type ActiveGitOperationKind =
+  | "rebase"
+  | "merge"
+  | "cherry-pick"
+  | "revert";
+
+const ACTIVE_GIT_OPERATION_MARKERS: ReadonlyArray<
+  readonly [ActiveGitOperationKind, readonly string[]]
+> = [
+  ["rebase", ["rebase-merge", "rebase-apply"]],
+  ["merge", ["MERGE_HEAD"]],
+  ["cherry-pick", ["CHERRY_PICK_HEAD"]],
+  ["revert", ["REVERT_HEAD"]],
+];
+
+export async function detectActiveGitOperationKind(
+  gitDir: string,
+): Promise<ActiveGitOperationKind | null> {
+  for (const [kind, markers] of ACTIVE_GIT_OPERATION_MARKERS) {
+    for (const marker of markers) {
+      try {
+        await access(path.join(gitDir, marker));
+        return kind;
+      } catch {}
+    }
+  }
+  return null;
+}
 
 interface GitOutputBuffer {
   append: (chunk: Buffer) => boolean;
@@ -661,7 +812,7 @@ function describeCommand(args: string[]): string {
   return `git ${args.join(" ")}`;
 }
 
-function createGitCommandCancelledError(
+export function createGitCommandCancelledError(
   args: string[],
   cause?: unknown,
 ): WorkspaceError {
@@ -683,7 +834,7 @@ export function describeGitFailure(args: string[], stderr: string): string {
   return `${describeCommand(args)} failed${stderr ? `: ${stderr}` : ""}`;
 }
 
-function createGitCommandFailedError(
+export function createGitCommandFailedError(
   args: string[],
   stderr: string,
   cause?: unknown,
@@ -821,7 +972,28 @@ export async function runGit(
       };
     };
 
-    child.stdout.on("data", readInto(stdout));
+    const keep = options.keepRecords;
+    const store = readInto(stdout);
+    let rest = Buffer.alloc(0);
+    child.stdout.on(
+      "data",
+      keep === undefined
+        ? store
+        : (chunk: Buffer) => {
+            const data = Buffer.concat([rest, chunk]);
+            let start = 0;
+            let end = data.indexOf(0);
+            while (end !== -1) {
+              if (keep(data.toString("utf8", start, end)))
+                store(data.subarray(start, end + 1));
+              start = end + 1;
+              end = data.indexOf(0, start);
+            }
+            rest = data.subarray(start);
+            // One record never ends: count it against the limit.
+            if (rest.length > MAX_OUTPUT_BYTES) store(rest);
+          },
+    );
     child.stderr.on("data", readInto(stderr));
 
     child.on("error", (error) => {
@@ -881,72 +1053,160 @@ export async function runGit(
   });
 }
 
-export async function getGitCommonDir(
-  cwd: string,
-  options: GitProcessOptions & { signal?: AbortSignal } = {},
-): Promise<string> {
-  const result = await runGit(["rev-parse", "--git-common-dir"], {
-    cwd,
-    ...options,
-  });
-  const commonDir = result.stdout.trim();
-  if (!commonDir) {
+interface GitRepoQueryRunner {
+  (
+    args: string[],
+    options: GitTimeoutOptions & {
+      cwd: string;
+      allowFailure?: boolean;
+      signal?: AbortSignal;
+    },
+  ): Promise<GitCommandResult>;
+}
+
+export function createGitRepoQueries({
+  runGit: execGit,
+}: {
+  runGit: GitRepoQueryRunner;
+}) {
+  async function getAbsoluteGitDir(
+    cwd: string,
+    options: GitProcessOptions = {},
+  ): Promise<string> {
+    const result = await execGit(["rev-parse", "--absolute-git-dir"], {
+      cwd,
+      ...options,
+    });
+    const gitDir = result.stdout.trim();
+    if (!gitDir) {
+      throw new WorkspaceError(
+        "git_command_failed",
+        `git rev-parse --absolute-git-dir returned no path for ${cwd}`,
+      );
+    }
+    return path.resolve(gitDir);
+  }
+
+  async function getGitCommonDir(
+    cwd: string,
+    options: GitProcessOptions & { signal?: AbortSignal } = {},
+  ): Promise<string> {
+    const result = await execGit(["rev-parse", "--git-common-dir"], {
+      cwd,
+      ...options,
+    });
+    const commonDir = result.stdout.trim();
+    if (!commonDir) {
+      throw new WorkspaceError(
+        "git_command_failed",
+        `git rev-parse --git-common-dir returned no path for ${cwd}`,
+      );
+    }
+    return path.resolve(cwd, commonDir);
+  }
+
+  async function probeGitRepoKind(
+    cwd: string,
+    options: GitTimeoutOptions = {},
+  ): Promise<{ kind: GitRepoKind; stderr: string; launchError?: string }> {
+    const result = await execGit(
+      ["rev-parse", "--is-inside-work-tree", "--is-bare-repository"],
+      { cwd, ...options, allowFailure: true },
+    );
+    if (result.exitCode !== 0) {
+      return {
+        kind: "none",
+        stderr: result.stderr,
+        launchError: result.launchError,
+      };
+    }
+    const [insideWorkTree, bare] = trimOutput(result.stdout).split(/\r?\n/u);
+    if (insideWorkTree === "true") {
+      return { kind: "work-tree", stderr: "" };
+    }
+    if (bare === "true") {
+      return { kind: "bare", stderr: "" };
+    }
+    return { kind: "none", stderr: result.stderr };
+  }
+
+  async function detectGitRepoKind(
+    cwd: string,
+    options: GitTimeoutOptions = {},
+  ): Promise<GitRepoKind> {
+    return (await probeGitRepoKind(cwd, options)).kind;
+  }
+
+  async function detectGitRepo(
+    cwd: string,
+    options: GitTimeoutOptions = {},
+  ): Promise<boolean> {
+    return (await detectGitRepoKind(cwd, options)) === "work-tree";
+  }
+
+  async function detectGitSource(
+    cwd: string,
+    options: GitTimeoutOptions = {},
+  ): Promise<boolean> {
+    return (await detectGitRepoKind(cwd, options)) !== "none";
+  }
+
+  async function ensureGitRepo(
+    cwd: string,
+    options: GitTimeoutOptions = {},
+  ): Promise<void> {
+    if (await detectGitSource(cwd, options)) {
+      return;
+    }
+
     throw new WorkspaceError(
-      "git_command_failed",
-      `git rev-parse --git-common-dir returned no path for ${cwd}`,
+      "not_git_repo",
+      `Path is not a git repository: ${cwd}`,
     );
   }
-  return path.resolve(cwd, commonDir);
-}
 
-async function detectGitRepoKind(
-  cwd: string,
-  options: GitTimeoutOptions = {},
-): Promise<GitRepoKind> {
-  const result = await runGit(
-    ["rev-parse", "--is-inside-work-tree", "--is-bare-repository"],
-    { cwd, ...options, allowFailure: true },
-  );
-  if (result.exitCode !== 0) {
-    return "none";
-  }
-  const [insideWorkTree, bare] = trimOutput(result.stdout).split(/\r?\n/u);
-  if (insideWorkTree === "true") {
-    return "work-tree";
-  }
-  if (bare === "true") {
-    return "bare";
-  }
-  return "none";
-}
+  async function getCurrentBranch(
+    cwd: string,
+    options: GitTimeoutOptions = {},
+  ): Promise<string | undefined> {
+    if (!(await detectGitRepo(cwd, options))) {
+      return undefined;
+    }
 
-export async function detectGitRepo(
-  cwd: string,
-  options: GitTimeoutOptions = {},
-): Promise<boolean> {
-  return (await detectGitRepoKind(cwd, options)) === "work-tree";
-}
+    const result = await execGit(["symbolic-ref", "--quiet", "--short", "HEAD"], {
+      cwd,
+      ...options,
+      allowFailure: true,
+    });
+    if (result.exitCode !== 0) {
+      return undefined;
+    }
 
-async function detectGitSource(
-  cwd: string,
-  options: GitTimeoutOptions = {},
-): Promise<boolean> {
-  return (await detectGitRepoKind(cwd, options)) !== "none";
-}
-
-async function ensureGitRepo(
-  cwd: string,
-  options: GitTimeoutOptions = {},
-): Promise<void> {
-  if (await detectGitSource(cwd, options)) {
-    return;
+    const branchName = trimOutput(result.stdout);
+    return branchName || undefined;
   }
 
-  throw new WorkspaceError(
-    "not_git_repo",
-    `Path is not a git repository: ${cwd}`,
-  );
+  return {
+    getAbsoluteGitDir,
+    getGitCommonDir,
+    probeGitRepoKind,
+    detectGitRepoKind,
+    detectGitRepo,
+    detectGitSource,
+    ensureGitRepo,
+    getCurrentBranch,
+  };
 }
+
+const {
+  getGitCommonDir,
+  detectGitRepo,
+  detectGitSource,
+  ensureGitRepo,
+  getCurrentBranch,
+} = createGitRepoQueries({ runGit });
+
+export { getGitCommonDir, detectGitRepo, getCurrentBranch };
 
 export async function readGitRepositoryState(
   cwd: string,
@@ -972,27 +1232,6 @@ export async function readGitRepositoryState(
     ...options,
   });
   return trimOutput(result.stdout).length > 0 ? "has_commits" : "no_commits";
-}
-
-export async function getCurrentBranch(
-  cwd: string,
-  options: GitTimeoutOptions = {},
-): Promise<string | undefined> {
-  if (!(await detectGitRepo(cwd, options))) {
-    return undefined;
-  }
-
-  const result = await runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], {
-    cwd,
-    ...options,
-    allowFailure: true,
-  });
-  if (result.exitCode !== 0) {
-    return undefined;
-  }
-
-  const branchName = trimOutput(result.stdout);
-  return branchName || undefined;
 }
 
 export const { readDefaultBranch, readDefaultBranchRefs, hasRef } =

@@ -6,6 +6,7 @@ import {
   lstatSync,
   openSync,
   readFileSync,
+  readlinkSync,
   readSync,
   realpathSync,
   statSync,
@@ -15,6 +16,7 @@ import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { resolveWindowsShim, windowsExecutableExtensions } from "./windows.js";
 
 export type KnownCli = "codex" | "claude" | "opencode" | "fx";
+export const CODEX_CLI = "codex";
 
 function isExecutableFile(candidate: string): boolean {
   try {
@@ -306,12 +308,42 @@ export function findCliExecutable(
   // OpenAI's official Codex wins over PATH: it is the one copy we can always
   // update, however tangled the Mac's npm or Homebrew copies are.
   const official =
-    cli === "codex" && process.getuid?.() !== 0 ? officialCodexPaths(env) : [];
+    cli === CODEX_CLI && process.getuid?.() !== 0
+      ? officialCodexPaths(env)
+      : [];
   const candidates = withWindowsExtensions(
     [...official, ...pathCandidates(cli, env), ...fallbackCandidates(cli, env)],
     env,
   );
-  return selectCliCandidate(cli, candidates);
+  const found = selectCliCandidate(cli, candidates);
+  // OpenCode Desktop's .deb puts its GUI on PATH and its CLI beside the app (#5139).
+  if (
+    process.platform === "linux" &&
+    cli === "opencode" &&
+    (found === "/usr/bin/opencode" ||
+      (found === "/bin/opencode" && realpathSync("/bin") === "/usr/bin"))
+  ) {
+    const bundled = "/usr/share/opencode/opencode-cli";
+    if (isExecutableFile(bundled)) return bundled;
+  }
+  if (found || process.platform !== "win32" || cli !== "hermes") return found;
+
+  const local = env.LOCALAPPDATA?.trim();
+  if (
+    !local ||
+    !isAbsolute(local) ||
+    !windowsExecutableExtensions(env).includes(".exe")
+  ) return null;
+  const alias = join(local, "Microsoft", "WindowsApps", "hermes.exe");
+  if (isExecutableFile(alias)) return alias;
+  // Node can deny stat on a Store alias (#5140, nodejs/node#36790).
+  // Check its target, but let Windows launch the alias.
+  try {
+    const target = readlinkSync(alias);
+    return isAbsolute(target) && isExecutableFile(target) ? alias : null;
+  } catch {
+    return null;
+  }
 }
 
 export function findBrokenCliLink(

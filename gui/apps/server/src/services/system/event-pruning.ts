@@ -13,6 +13,7 @@ import type { DbConnection } from "@cloudroom/db";
 import type { ThreadEventType } from "@cloudroom/domain";
 import { roundDurationMs } from "@cloudroom/process-utils";
 import type { AppDeps } from "../../types.js";
+import { weakMapGetOrCreate } from "../lib/per-db-registry.js";
 import { runEventLoopWorkSync } from "./event-loop-work.js";
 
 type ThreadEventPruningMode = "active" | "archived" | "idle";
@@ -85,12 +86,10 @@ const leftoverStreamPieceQueues = new WeakMap<
 >();
 
 function leftoverStreamPieceQueue(db: DbConnection): LeftoverStreamPieceQueue {
-  let queue = leftoverStreamPieceQueues.get(db);
-  if (!queue) {
-    queue = { backlogQueued: false, threadIds: new Set() };
-    leftoverStreamPieceQueues.set(db, queue);
-  }
-  return queue;
+  return weakMapGetOrCreate(leftoverStreamPieceQueues, db, () => ({
+    backlogQueued: false,
+    threadIds: new Set(),
+  }));
 }
 
 const AGE_PRUNABLE_THREAD_EVENT_TYPES: readonly ThreadEventType[] = [

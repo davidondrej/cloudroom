@@ -35,6 +35,9 @@ patchedDependencies:
   app-builder-lib@26.15.7:
     hash: 391118c6d62efcd45e06a2308270dc00dd8cf9e1760e7d3c926f144061546d4c
     path: patches/app-builder-lib@26.15.7.patch
+  electron-updater@6.8.11:
+    hash: bec3b262834f7b7b47b3ef94ab610db95d67174fad4e8f44df3ba0c825472cbc
+    path: patches/electron-updater@6.8.11.patch
   oniguruma-to-es@4.3.4:
     hash: c894e70dbf504d1ae06fcd4e714310092460e78f6804ab489ed066c151ee2817
     path: patches/oniguruma-to-es@4.3.4.patch
@@ -321,6 +324,9 @@ importers:
 
   apps/connect:
     dependencies:
+      '@cloudroom/domain':
+        specifier: workspace:*
+        version: link:../../packages/domain
       '@cloudroom/tunnel-contract':
         specifier: workspace:*
         version: link:../../packages/tunnel-contract
@@ -357,7 +363,7 @@ importers:
         version: link:../../packages/host-daemon-contract
       electron-updater:
         specifier: ^6.8.11
-        version: 6.8.11
+        version: 6.8.11(patch_hash=bec3b262834f7b7b47b3ef94ab610db95d67174fad4e8f44df3ba0c825472cbc)
       room-runtime:
         specifier: workspace:*
         version: link:../../packages/room-runtime
@@ -569,7 +575,7 @@ importers:
         version: 13.0.3
       cron-parser:
         specifier: ^5.5.0
-        version: 5.5.0
+        version: 5.10.6
       drizzle-orm:
         specifier: ^0.45.2
         version: 0.45.4(@cloudflare/workers-types@4.20260702.1)(@opentelemetry/api@1.9.0)(@types/better-sqlite3@7.6.13)(better-sqlite3@13.0.3)
@@ -1486,7 +1492,7 @@ importers:
         version: 13.0.3
       cron-parser:
         specifier: ^5.5.0
-        version: 5.5.0
+        version: 5.10.6
       esbuild:
         specifier: ^0.28.0
         version: 0.28.1
@@ -2052,7 +2058,7 @@ importers:
         version: link:../../packages/shared-ui
       cron-parser:
         specifier: ^5.5.0
-        version: 5.5.0
+        version: 5.10.6
       room-environment-provider-host:
         specifier: workspace:*
         version: link:../../packages/environment-provider-host
@@ -2636,6 +2642,10 @@ importers:
         version: 4.1.12(@opentelemetry/api@1.9.0)(@types/node@22.19.10)(jsdom@29.0.1(@noble/hashes@2.4.0))(vite@8.1.7(@types/node@22.19.10)(esbuild@0.28.1)(jiti@2.7.0)(tsx@4.23.1)(yaml@2.9.0))
 
   plugins/internet-watch:
+    dependencies:
+      zod:
+        specifier: 4.6.7
+        version: 4.6.7
     devDependencies:
       '@cloudroom/plugin-build':
         specifier: workspace:*
@@ -6681,8 +6691,8 @@ packages:
   cose-base@2.2.0:
     resolution: {integrity: sha512-AzlgcsCbUMymkADOJtQm3wO9S3ltPfYOFD5033keQn9NJzIbtnZj+UdBJe7DYml/8TdbtHJW3j58SOnKhWY/5g==}
 
-  cron-parser@5.5.0:
-    resolution: {integrity: sha512-oML4lKUXxizYswqmxuOCpgFS8BNUJpIu6k/2HVHyaL8Ynnf3wdf9tkns0yRdJLSIjkJ+b0DXHMZEHGpMwjnPww==}
+  cron-parser@5.10.6:
+    resolution: {integrity: sha512-kpoxgQyveO1l29nw+FWdvmotyV7eOSzGHQpxiXOEZIDOjqO1iR6kfgJ0PVHTuV26uBemKq3ppzma7dHFAG7viw==}
     engines: {node: '>=18'}
 
   cross-spawn@7.1.2:
@@ -11989,7 +11999,7 @@ snapshots:
     dependencies:
       layout-base: 2.0.1
 
-  cron-parser@5.5.0:
+  cron-parser@5.10.6:
     dependencies:
       luxon: 3.7.2
 
@@ -12363,7 +12373,7 @@ snapshots:
 
   electron-to-chromium@1.5.411: {}
 
-  electron-updater@6.8.11:
+  electron-updater@6.8.11(patch_hash=bec3b262834f7b7b47b3ef94ab610db95d67174fad4e8f44df3ba0c825472cbc):
     dependencies:
       builder-util-runtime: 9.7.0
       fs-extra: 10.1.0

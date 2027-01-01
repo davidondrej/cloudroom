@@ -4,7 +4,7 @@ import { useLocation, useSearchParams } from "react-router";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { AgentHoursSection } from "@/components/settings/AgentHoursSection";
-import { CreditsUsageSection, creditsWaveKey, creditsWaveQuery } from "@/components/settings/CreditsUsageSection";
+import { CreditsUsageSection, creditsMapKey, creditsMapQuery } from "@/components/settings/CreditsUsageSection";
 import { ModelsSection } from "@/components/settings/ModelsSection";
 import { PromptsSection } from "@/components/settings/PromptsSection";
 import { SkillUsageSection } from "@/components/settings/SkillUsageSection";
@@ -26,13 +26,13 @@ const TABS: { id: string; label: string; content: () => ReactNode }[] = [
   { id: "prompts", label: "Prompts", content: () => <PromptsSection /> },
   { id: "trajectory", label: "Trajectory", content: () => <TrajectorySection /> },
 ];
-const QUERY_KEYS: unknown[] = [creditsWaveKey("")[0], systemSkillUsageQueryKey("")[0], systemUsageAnalyticsQueryKey("", "")[0], TRAJECTORY_QUERY_KEY[0]];
+const QUERY_KEYS: unknown[] = [creditsMapKey("")[0], systemSkillUsageQueryKey("")[0], systemUsageAnalyticsQueryKey("", "")[0], TRAJECTORY_QUERY_KEY[0]];
 
 export function AnalyticsTabs() {
   const [params, setParams] = useSearchParams();
   // Cloud Credits needs an account. It loads in the background on any tab, so it is ready when opened.
   const accountId = useCloudroomAccount().data?.account?.id ?? "", signedIn = accountId !== "", client = useQueryClient();
-  useEffect(() => { if (accountId) void client.prefetchQuery(creditsWaveQuery(accountId)); }, [client, accountId]);
+  useEffect(() => { if (accountId) void client.prefetchQuery(creditsMapQuery(accountId)); }, [client, accountId]);
   const tabs = TABS.filter((tab) => tab.id !== "credits" || signedIn);
   // Settings search opens the tab it found: it passes the tab's label along (settings-search.ts).
   const state: unknown = useLocation().state;

@@ -15,8 +15,10 @@ import { getAppSettings, getInstalledPlugin, latestContextResetSequence, listThr
 import { renderTemplate } from "@cloudroom/templates";
 import { ApiError } from "../../errors.js";
 import { listPluginInstructionContributions } from "../plugins/plugin-agent-contributions.js";
+import { userTimeZone } from "../system/time-zone.js";
 import { appendTargetedSystemPromptRules } from "./targeted-system-prompts.js";
 
+export { defuseInstructions } from "@cloudroom/domain";
 export const CUSTOM_INSTRUCTIONS_PLUGIN_ID = "custom-instructions";
 const ORGANIZATION_PLUGIN_ID = "organization";
 export const ORGANIZATION_PLUGIN_INSTRUCTIONS_HEADER = `The following instructions come from the Cloudroom plugin "${ORGANIZATION_PLUGIN_ID}":\n`;
@@ -47,12 +49,12 @@ export function cloudroomSystemPrompt(
     sandbox: kind === "cloud" && !options.ownCore ? "on" : "",
     ownCore: kind === "cloud" && options.ownCore ? "on" : "",
     bugReports: settings.bugReportsEnabled ? "on" : "",
-    mac: process.platform === "win32" ? "" : "on",
     windows: process.platform === "win32" ? "on" : "",
     vps: options.vps ? "on" : "",
     director: getInstalledPlugin(db, DIRECTOR_PLUGIN_ID)?.enabled ? "on" : "",
     uncensored: options.uncensored ? "on" : "",
     free: options.free ? "on" : "",
+    timeZone: userTimeZone(db),
   });
   // Cloud applies targeted rules in Core at spawn time so loops, snapshots, and cross-harness children stay exact.
   return kind === "local"
@@ -78,6 +80,12 @@ export function pluginInstructionMetadata(
   return byPlugin;
 }
 
+/** A blank line before a plugin's header or one of Cloudroom's notes: where Core (children.rs `inherited_prompt`) and
+ *  the website (source-threads.ts `SECTION`) end the Director's role in a prompt they pass on. An edited role's own such
+ *  line gets a space on that blank line, so no part of the role reaches children (#5018). */
+const SECTION_START =
+  /(?<=^|\n)\n(?=The following instructions come from the Cloudroom plugin "|## Limited access(?:\n|$)|## Warm start(?:\n|$)|This project has no supported Git remote)/g;
+
 /** Plugins whose instructions also reach Cloud threads, in their system prompt. Local threads get every plugin's
  *  (thread-runtime-config.ts); others, like Connect's remote-viewing hint, only fit Local threads. */
 export function cloudPluginInstructions(
@@ -93,7 +101,14 @@ export function cloudPluginInstructions(
   const sections = contributions.flatMap(({ pluginId, provider }) => {
     let text: string | null = null;
     try { text = provider({ ...context, pluginMetadata: metadataByPlugin.get(pluginId) ?? EMPTY_PLUGIN_METADATA }); } catch { return []; }
-    return text?.trim() ? [`The following instructions come from the Cloudroom plugin "${pluginId}":\n${text.slice(0, pluginInstructionMaxChars(pluginId))}`] : [];
+    const body = text?.trim()
+      ? text.slice(0, pluginInstructionMaxChars(pluginId))
+      : "";
+    return body
+      ? [
+          `The following instructions come from the Cloudroom plugin "${pluginId}":\n${pluginId === DIRECTOR_PLUGIN_ID ? body.replace(SECTION_START, " \n") : body}`,
+        ]
+      : [];
   });
   return sections.length ? sections.join("\n\n") : undefined;
 }
@@ -117,10 +132,6 @@ export function resolveCustomInstructions(context: Context): string {
 const RESEND_AFTER_MESSAGES = 20;
 const REMOVED = "None now. The user removed them, so the earlier ones no longer apply.";
 const BLOCK = "<cloudroom_custom_instructions>";
-/** Another agent's words for a thread's prompt: every opening or closing tag of the envelope these instructions come
- *  in, in any case or spacing, becomes `<_cloudroom_custom_instructions`, since agents trust it and every chat hides it.
- *  As `defuse` in web/lib/model.ts; safe text comes back unchanged. */
-export const defuseInstructions = (text: string) => text.replace(/<\s*(?:\/\s*)?cloudroom_custom_instructions/gi, "<_cloudroom_custom_instructions");
 const hashOf = (text: string) => (text ? createHash("sha256").update(text).digest("hex").slice(0, 16) : "");
 
 /**
@@ -156,6 +167,9 @@ export function carriesCustomInstructions(input: readonly PromptInput[]): boolea
   return input.some((part) => part.type === "text" && part.text.includes(BLOCK));
 }
 
+/** Harnesses read everything after a leading command as arguments. A path like /tmp/file isn't a command. */
+export const SLASH_COMMAND = /^\s*\/[\w:-]+(?:\s|$)/u;
+
 /** Commands and empty messages never reach the agent as a message, so they carry no instructions. */
 export function takesInstructions(input: PromptInput[]): boolean {
   return input.length > 0 &&
@@ -188,7 +202,8 @@ export function prepareCustomInstructionInput(
   original: Input,
   fresh = false,
 ): Input {
-  const takes = takesInstructions(original.input);
+  const first = original.input[0];
+  const takes = takesInstructions(original.input) && !(first?.type === "text" && SLASH_COMMAND.test(first.text));
   // A new session that starts without a message gets them with its first one.
   if (fresh && !takes) markCustomInstructionsLost(db, context.threadId);
   const input = takes

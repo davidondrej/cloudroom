@@ -1,6 +1,7 @@
 export * from "./cli-locations.js";
 export * from "./event-loop-delay.js";
 export * from "./files-without-links.js";
+export * from "./local-mcp-servers.js";
 export * from "./plugin-process-paths.js";
 export * from "./process-info.js";
 export * from "./socket-type-of-service.js";
@@ -302,7 +303,8 @@ export interface ProcessStopResult {
   treeTermination: "confirmed" | "unverified";
 }
 
-const WINDOWS_TREE_KILL_TIMEOUT_MS = 2_000;
+// A busy PC needs seconds to run taskkill. Cut short, only the root ends and its children keep running.
+const WINDOWS_TREE_KILL_TIMEOUT_MS = 10_000;
 const WINDOWS_ROOT_EXIT_TIMEOUT_MS = 1_000;
 
 /** Ends each process and all its descendants with `taskkill /T /F`. */

@@ -59,7 +59,13 @@ type ActiveModelSpec = readonly [
   minimumCliVersion?: string,
 ];
 
+// Newest version of each family first (ADR 20261227-223000). Claude Code names 5.6 without [1m]: it has 1M context.
 const ACTIVE_MODEL_SPECS: readonly ActiveModelSpec[] = [
+  [
+    "claude-opus-5-6",
+    "high",
+    "Opus 5.6 with 1M context for complex long coding sessions",
+  ],
   [
     "claude-opus-5-5[1m]",
     "high",
@@ -91,6 +97,11 @@ const ACTIVE_MODEL_SPECS: readonly ActiveModelSpec[] = [
     "claude-opus-4-7[1m]",
     "medium",
     "Opus 4.7 with 1M context for complex long coding sessions",
+  ],
+  [
+    "claude-sonnet-5-6",
+    "high",
+    "Sonnet 5.6 with 1M context for everyday coding tasks",
   ],
   [
     "claude-sonnet-5",

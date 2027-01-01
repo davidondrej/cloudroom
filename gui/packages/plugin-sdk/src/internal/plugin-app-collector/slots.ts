@@ -310,12 +310,19 @@ function buildActionSlots(
 > {
   return {
     experimental_threadHeaderAction(registration) {
-      registerSimpleIdTitleComponent(
-        "slots.experimental_threadHeaderAction",
-        state.seenIds.threadHeaderAction,
-        state.collected.threadHeaderActions,
-        registration,
-      );
+      const scope = "slots.experimental_threadHeaderAction";
+      const id = requireSlotId(scope, registration?.id);
+      requireUniqueId(scope, state.seenIds.threadHeaderAction, id);
+      const { placement } = registration;
+      if (placement !== undefined && placement !== "share") {
+        throw new Error(`${scope}: placement must be "share"`);
+      }
+      state.collected.threadHeaderActions.push({
+        id,
+        title: requireNonEmptyString(scope, "title", registration.title),
+        ...(placement !== undefined ? { placement } : {}),
+        component: requireComponent(scope, registration.component),
+      });
     },
     experimental_projectAction(registration) {
       const scope = "slots.experimental_projectAction";

@@ -46,7 +46,7 @@ const STATUS_CODE_CATEGORIES: ReadonlyMap<number, ProviderErrorCategory> =
 const ERROR_TEXT_RULES: readonly (readonly [RegExp, ProviderErrorCategory])[] =
   [
     [
-      /\b429\b|rate[ _-]?limit|too many requests|usage limit|free limit reached|clinepass limit|FreeUsageLimitError|PROMOTION_MODEL_LIMIT_REACHED|free-models-per-day|USAGE_LIMIT|provider\.quota|(?:hit|reached) your (?:(?:weekly|daily|monthly|hourly|5-hour|session|usage|plan)\s+)?limit|out of usage|weekly (?:usage|pool|limit)/iu,
+      /\b429\b|rate[ _-]?limit|too many requests|usage limit|free limit reached|clinepass limit|FreeUsageLimitError|PROMOTION_MODEL_LIMIT_REACHED|free-models-per-day|USAGE_LIMIT|provider\.quota|(?:hit|reached) your (?:(?:weekly|daily|monthly|hourly|5-hour|session|usage|plan)\s+)?limit|hit (?:the credit limit|your spending cap)|out of usage|weekly (?:usage|pool|limit)/iu,
       "rate-limit",
     ],
     [

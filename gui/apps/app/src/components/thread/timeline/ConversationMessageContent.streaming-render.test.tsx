@@ -138,7 +138,7 @@ describe("assistant streaming Markdown rendering", () => {
     expect(
       screen.getByRole("img", { name: "preview" }).getAttribute("src"),
     ).toBe(
-      "/api/v1/threads/thr_stream/host-files/content?path=%2Fworkspace%2Fpreview.png",
+      "/api/v1/threads/thr_stream/host-files/content?path=%2Fworkspace%2Fpreview.png&message=msg_stream",
     );
   });
 

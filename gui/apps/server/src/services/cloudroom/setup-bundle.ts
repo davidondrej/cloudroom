@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { lstat, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { z } from "zod";
@@ -20,7 +21,7 @@ import type { PluginService } from "../plugins/plugin-service.js";
 import { invalidateCommandCatalog } from "../skills/skill-catalog.js";
 import { packageRefForSource, parseRegistrySkillId, REGISTRY_SKILL_NAME_PATTERN } from "../skills/registry-parse.js";
 import { installServerRegistrySkill } from "../skills/registry-skill-install.js";
-import { readRegistrySkillProvenance } from "../skills/registry-skill-provenance.js";
+import { readRegistrySkillProvenance, TEAM_SKILL_FILE_NAME } from "../skills/registry-skill-provenance.js";
 import { resolveRegistrySkillById } from "../skills/registry-proxy.js";
 import { readCustomThemeCss, resolveCustomThemeCssPath, resolveThemeRootPath } from "../system/custom-themes.js";
 import { readUiPreferences } from "../system/ui-preferences.js";
@@ -30,7 +31,7 @@ import { cloudroom } from "./commands.js";
 import { githubAuth } from "./github-login.js";
 import { macSignedInAgents } from "./mac-agents.js";
 import { macMcpServers, readMacVariables, type McpServer } from "./sandboxes.js";
-import { redactSecrets } from "./shares.js";
+import { REMOVED, redactSecrets } from "./shares.js";
 import { cloudSkills, setCloudSkills, skillInCloud, withCloudSkillChange } from "./sync.js";
 import { threadAccessSchema } from "./thread-access.js";
 
@@ -44,7 +45,7 @@ const PORTABLE_UI_PREFS: readonly UiPreferenceKey[] = [
   "sidebar.navigationProvider", "sidebar.threadListProvider", "threadNaming.model", "threadNaming.rules",
   "threadNaming.renameSensitivity", "threadPurpose.enabled", "threadPurpose.showInSidebar", "threadPurpose.model",
   "threadPurpose.reasoningEffort", "promptSuggestions.enabled", "promptSuggestions.model", "promptSuggestions.prompt", "skillSuggestions.enabled", "reviewOffers.enabled",
-  "projectNudge.enabled", "projectNudge.confidence", "search.smart", "appearance.showSubagentBar",
+  "projectNudge.enabled", "projectNudge.confidence", "search.smart",
   "defaults.startingMachine", "defaults.showUltraEfforts",
 ];
 const PORTABLE_UI_PREF_SET = new Set<string>(PORTABLE_UI_PREFS);
@@ -60,11 +61,12 @@ const cleanAuthor = (value: string | null | undefined) =>
   typeof value === "string" ? value.replace(/[\p{Cc}\s]+/gu, " ").trim().slice(0, 80) || null : null;
 const MAX_SETTING_LENGTH = 4_096;
 const SAFE_SETTING = z.union([z.string().max(MAX_SETTING_LENGTH), z.number(), z.boolean(), z.null()]);
-// Settings a setup never carries: this computer's machine server and Lite mode, and the user's safety, Git credential and privacy
-// switches. Apply drops them, so a shared setup can't turn off the command guard or Mac command review (#3694).
+// Settings a setup never carries: this computer's machine server and Lite mode, and the user's time zone, safety, Git credential and
+// privacy switches. Apply drops them, so a shared setup can't turn off the command guard or Mac command review (#3694).
 const LOCAL_SETTINGS = {
   machineServerUrl: true, defaultMachineAccess: true, commandGuardEnabled: true, macCommandReviewEnabled: true,
   machineGitCredentialsEnabled: true, telemetryEnabled: true, bugReportsEnabled: true, streamerMode: true, liteMode: true,
+  timeZone: true,
 } as const;
 // Plugin settings a setup never carries: arbitrary local commands (`provider-acp.customAgents` can replace shipped
 // ACP agents and hold local paths/env), `custom-instructions.instructions` (which would smuggle past
@@ -247,13 +249,15 @@ async function readSnippets(plugins: PluginService, known: readonly string[]): P
   } catch { return undefined; }
 }
 
-async function readUserSkills(skillsRoot: string, known: readonly string[]) {
+async function readUserSkills(skillsRoot: string, known: readonly string[], forLink: boolean) {
   const registryIds: string[] = [];
   const custom: { name: string; content: string }[] = [];
   let customBytes = 0;
   for (const entry of (await readdir(skillsRoot, { withFileTypes: true }).catch(() => [])).sort((a, b) => a.name.localeCompare(b.name))) {
     if (!entry.isDirectory() || !REGISTRY_SKILL_NAME_PATTERN.test(entry.name)) continue;
     const dir = join(skillsRoot, entry.name);
+    // A teammate shared this one with the team only (team-skills.ts), so it never goes into the public link, edited or not.
+    if (forLink && existsSync(join(dir, TEAM_SKILL_FILE_NAME))) continue;
     const provenance = readRegistrySkillProvenance(dir);
     if (provenance) { registryIds.push(provenance); continue; }
     const raw = await readFile(join(dir, "SKILL.md"), "utf8").catch(() => null);
@@ -279,7 +283,8 @@ function shareableMcpServer(name: string, server: McpServer, known: readonly str
   return { name, type: server.type, ...(personalMcp(full, [...known, ...own]) ? {} : full), ...names };
 }
 
-export async function exportSetupBundle(deps: AppDeps, plugins: PluginService, catalog?: PluginCatalogService): Promise<SetupBundle> {
+/** `forLink`: for the public share link. Else it stays a file on this computer, with everything this person has. */
+export async function exportSetupBundle(deps: AppDeps, plugins: PluginService, catalog?: PluginCatalogService, forLink = false): Promise<SetupBundle> {
   const macVars = await readMacVariables({ maxAgeMs: 60_000 }).catch(() => null);
   const known = macVars ? Object.values(macVars).filter((v) => v.length >= 12) : [];
 
@@ -332,7 +337,7 @@ export async function exportSetupBundle(deps: AppDeps, plugins: PluginService, c
   const [instructions, snippets, userSkills, cloudSkillPref, providers] = await Promise.all([
     readInstructions(plugins, known),
     readSnippets(plugins, known),
-    readUserSkills(deps.config.userSkillsRootPath, known),
+    readUserSkills(deps.config.userSkillsRootPath, known, forLink),
     cloudSkills(deps),
     macSignedInAgents().catch(() => [] as string[]),
   ]);
@@ -349,7 +354,8 @@ export async function exportSetupBundle(deps: AppDeps, plugins: PluginService, c
     const mcpMap = new Map(localMcp.flatMap(({ name, server }) => (server ? [[name, server] as const] : [])));
     const mcp = (env?.mcp ?? []).flatMap((name) => (mcpMap.has(name) ? [shareableMcpServer(name, mcpMap.get(name)!, known)] : []));
     const requiredEnvVars = (env?.variables ?? []).map((v) => v.name).filter((n) => ENV_NAME.test(n)).sort();
-    const setupScript = env?.setup?.trim() ? redactSecrets(env.setup, known) : undefined;
+    // Bash stops at `export DB_PASSWORD=[secret removed]`, so a script gets one plain word.
+    const setupScript = env?.setup?.trim() ? redactSecrets(env.setup, known).replaceAll(REMOVED, "secret-removed") : undefined;
     const threadLevel = threadAccessSchema.safeParse((access as { level?: unknown } | null)?.level);
     cloud = {
       ...(setupScript ? { setup: setupScript } : {}),
@@ -628,7 +634,7 @@ export async function shareSetupBundle(deps: AppDeps, plugins: PluginService, ca
   const sandboxes = cloudroom(deps).sandboxes;
   if (!await sandboxes.account().catch(() => null)) throw new ApiError(409, "cloudroom_signed_out", "Sign in to Cloudroom to share your setup.");
   try {
-    const payload = action === "save" ? { action: "save", rotate: opts.rotate === true, bundle: await exportSetupBundle(deps, plugins, catalog) } : { action };
+    const payload = action === "save" ? { action: "save", rotate: opts.rotate === true, bundle: await exportSetupBundle(deps, plugins, catalog, true) } : { action };
     const reply = await sandboxes.setupShare(payload) as { share?: { url: string; token: string; updatedAt: string; expiresAt: string } | null };
     return reply?.share ?? null;
   } catch (error) {

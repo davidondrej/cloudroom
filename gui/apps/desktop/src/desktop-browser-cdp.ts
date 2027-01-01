@@ -77,6 +77,13 @@ const filterSchema = z.array(
 );
 type TargetFilter = z.infer<typeof filterSchema>;
 
+// Chrome omits browser and tab targets unless the client asks for them.
+const DEFAULT_TARGET_FILTER: TargetFilter = [
+  { type: "browser", exclude: true },
+  { type: "tab", exclude: true },
+  { exclude: false },
+];
+
 function matchesFilter(type: string, filter: TargetFilter): boolean {
   return !(
     filter.find((entry) => entry.type === undefined || entry.type === type)
@@ -132,7 +139,8 @@ function buildTargetInfo(
     url: page.url,
     attached: false,
     canAccessOpener: false,
-    browserContextId: "",
+    // Playwright detaches targets without a context ID, even in the default context.
+    browserContextId: "default",
   };
 }
 
@@ -195,7 +203,7 @@ function createConnection(
   const controller = new AbortController();
   const deadlines = new Set<ReturnType<typeof setTimeout>>();
   let discover = false;
-  let discoveryFilter: TargetFilter = [{ exclude: false }];
+  let discoveryFilter = DEFAULT_TARGET_FILTER;
   const autoAttachments = new Map<string | undefined, TargetFilter>();
   let disposed = false;
   const browserTargetId = randomUUID();
@@ -556,6 +564,11 @@ function createConnection(
         throw new Error("CDP method is not supported for scoped page sessions");
       }
       refuseLocalFileAccess(method, params);
+      if (method === "Network.clearBrowserCookies") {
+        throw new Error(
+          "Refused: this would sign the project's agents out of every site. Delete one site's cookies with Network.deleteCookies, or open a new --fresh tab, which starts clean",
+        );
+      }
       return page.send(
         method,
         params,
@@ -582,6 +595,9 @@ function createConnection(
           userAgent: product,
           jsVersion: process.versions.v8,
         };
+      case "Browser.setDownloadBehavior":
+        // Acknowledge Playwright's setup without forwarding a download path to Electron.
+        return {};
       case "Target.getBrowserContexts":
         return { browserContextIds: [] };
       case "Target.getTargets":
@@ -621,7 +637,7 @@ function createConnection(
         discover = z.boolean().parse(params.discover);
         discoveryFilter =
           params.filter === undefined
-            ? [{ exclude: false }]
+            ? DEFAULT_TARGET_FILTER
             : filterSchema.parse(params.filter);
         knownTargets.clear();
         announceTargets();
@@ -633,7 +649,7 @@ function createConnection(
           autoAttachments.set(
             command.sessionId,
             params.filter === undefined
-              ? [{ exclude: false }]
+              ? DEFAULT_TARGET_FILTER
               : filterSchema.parse(params.filter),
           );
         } else {

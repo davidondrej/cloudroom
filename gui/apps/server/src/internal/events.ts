@@ -52,10 +52,14 @@ import {
   maybePruneActiveThreadEventHistory,
 } from "../services/system/event-pruning.js";
 import {
+  hasPendingChildThreadNotifications,
+  hasReportedChildThreadTurnEnd,
   queueChildThreadStuckNotice,
   queueChildThreadTurnNotificationBestEffort,
   releaseHeldChildThreadReport,
+  trackParentChildReportDelivery,
 } from "../services/threads/child-thread-notifications.js";
+import { getLastThreadOutput } from "../services/threads/thread-data.js";
 import {
   clearTurnEndDeadline,
   countHostInterruptionsSinceLastRequest,
@@ -267,6 +271,7 @@ interface AddParentTurnNotificationFollowUpArgs {
 
 interface ParentTurnNotificationFollowUp {
   kind: "parent-turn-notification";
+  mediaRecovery?: { result: Promise<boolean>; turnRequestId: string };
   childThreadId: string;
   projectId: string;
   parentThreadId: string;
@@ -286,6 +291,7 @@ interface QueuedMessageDispatchFollowUp {
 
 interface AntigravityMediaRecoveryFollowUp {
   kind: "antigravity-media-recovery";
+  settle?: (recovered: boolean) => void;
   threadId: string;
   turnRequestId: string;
   providerThreadId: string | null;
@@ -295,6 +301,32 @@ type EventEffectFollowUp =
   | ParentTurnNotificationFollowUp
   | QueuedMessageDispatchFollowUp
   | AntigravityMediaRecoveryFollowUp;
+
+const ATTEMPTED_ANTIGRAVITY_MEDIA_RECOVERIES_LIMIT = 1_000;
+const attemptedAntigravityMediaRecoveries = new WeakMap<
+  AppDeps["db"],
+  Set<string>
+>();
+
+/** Allow at most one automatic media-budget recovery per failed turn request so replays never revive a reported child. */
+function claimAntigravityMediaRecoveryAttempt(
+  db: AppDeps["db"],
+  threadId: string,
+  turnRequestId: string,
+): boolean {
+  let attempted = attemptedAntigravityMediaRecoveries.get(db);
+  if (!attempted) {
+    attempted = new Set();
+    attemptedAntigravityMediaRecoveries.set(db, attempted);
+  }
+  const key = `${threadId}:${turnRequestId}`;
+  if (attempted.has(key)) return false;
+  attempted.add(key);
+  if (attempted.size > ATTEMPTED_ANTIGRAVITY_MEDIA_RECOVERIES_LIMIT) {
+    attempted.delete(attempted.keys().next().value!);
+  }
+  return true;
+}
 
 function isRootTurnStartedEvent(
   event: Extract<HostDaemonEventEnvelope["event"], { type: "turn/started" }>,
@@ -410,7 +442,7 @@ function notifyInsertedEventThreads(
 
 function addParentTurnNotificationFollowUp(
   args: AddParentTurnNotificationFollowUpArgs,
-): void {
+): ParentTurnNotificationFollowUp | undefined {
   if (!isParentNotifiableChildThread(args.thread)) {
     return;
   }
@@ -427,7 +459,7 @@ function addParentTurnNotificationFollowUp(
     }
     args.failedParentNotificationThreadIds.add(args.thread.id);
   }
-  args.followUps.push({
+  const notice: ParentTurnNotificationFollowUp = {
     kind: "parent-turn-notification",
     childThreadId: args.thread.id,
     projectId: args.thread.projectId,
@@ -438,7 +470,9 @@ function addParentTurnNotificationFollowUp(
       : { failureReason: args.failureReason }),
     ...(args.turnId === undefined ? {} : { turnId: args.turnId }),
     turnStatus: args.turnStatus,
-  });
+  };
+  args.followUps.push(notice);
+  return notice;
 }
 
 async function applyEventEffects(
@@ -531,6 +565,7 @@ async function applyEventEffects(
               ? { error: event.error.message }
               : {}),
           });
+        let parentNotice: ParentTurnNotificationFollowUp | undefined;
         if (
           turnCompleted.thread &&
           turnCompleted.isRootTurnCompletion &&
@@ -549,8 +584,15 @@ async function applyEventEffects(
                 deps.db,
                 turnCompleted.thread.id,
               ) > 0);
-          if (!alreadyHandledByCommandFailure) {
-            addParentTurnNotificationFollowUp({
+          // A wake before archive cleanup can still carry a background job's result (#540).
+          const emptyWakeAfterArchive =
+            event.status === "completed" &&
+            start !== null &&
+            turnCompleted.thread.archivedAt !== null &&
+            start.startedAt > turnCompleted.thread.archivedAt &&
+            !getLastThreadOutput(deps.db, entry.threadId, turnId, true)?.trim();
+          if (!alreadyHandledByCommandFailure && !emptyWakeAfterArchive) {
+            parentNotice = addParentTurnNotificationFollowUp({
               failedParentNotificationThreadIds,
               followUps,
               ...(event.status === "failed" && event.error !== undefined
@@ -591,13 +633,33 @@ async function applyEventEffects(
                 );
               }
             }
-            if (detailMatched) {
-              followUps.push({
+            const canRecoverChild =
+              !isParentNotifiableChildThread(turnCompleted.thread) ||
+              (parentNotice !== undefined &&
+                !hasReportedChildThreadTurnEnd(entry.threadId, turnId, "failed"));
+            if (
+              detailMatched &&
+              canRecoverChild &&
+              claimAntigravityMediaRecoveryAttempt(
+                deps.db,
+                entry.threadId,
+                failed.request.requestId,
+              )
+            ) {
+              const recovery: AntigravityMediaRecoveryFollowUp = {
                 kind: "antigravity-media-recovery",
                 threadId: entry.threadId,
                 turnRequestId: failed.request.requestId,
                 providerThreadId: event.providerThreadId ?? null,
-              });
+              };
+              // Both follow-ups run together. The retry reports its own outcome if it starts.
+              if (parentNotice) {
+                parentNotice.mediaRecovery = {
+                  result: new Promise((resolve) => { recovery.settle = resolve; }),
+                  turnRequestId: recovery.turnRequestId,
+                };
+              }
+              followUps.push(recovery);
             }
           }
         }
@@ -738,17 +800,19 @@ async function executeEventFollowUpBestEffort(
             ? {}
             : { turnId: followUp.turnId }),
           turnStatus: followUp.turnStatus,
+          mediaRecovery: followUp.mediaRecovery,
         });
         return;
       case "queued-message-dispatch":
         await runQueuedMessageDispatch(deps, followUp.wake);
         return;
       case "antigravity-media-recovery": {
-        const { recoverAntigravityMediaBudget } = await import(
-          "../services/threads/thread-harness-switch.js"
-        );
+        let recovered = false;
         try {
-          await recoverAntigravityMediaBudget(deps, followUp.threadId, {
+          const { recoverAntigravityMediaBudget } = await import(
+            "../services/threads/thread-harness-switch.js"
+          );
+          recovered = await recoverAntigravityMediaBudget(deps, followUp.threadId, {
             turnRequestId: followUp.turnRequestId,
             providerThreadId: followUp.providerThreadId,
           });
@@ -765,6 +829,8 @@ async function executeEventFollowUpBestEffort(
               "Antigravity media-budget auto-recovery failed",
             );
           }
+        } finally {
+          followUp.settle?.(recovered);
         }
         return;
       }
@@ -797,6 +863,15 @@ function deferEventFollowUpBatch(
   if (followUps.length === 0) {
     return;
   }
+  const scheduled = followUps.map((followUp) => ({
+    followUp,
+    // Hold parent Hard Queue before any earlier deferred dispatch runs while media recovery is starting.
+    release:
+      followUp.kind === "parent-turn-notification" &&
+      followUp.mediaRecovery !== undefined
+        ? trackParentChildReportDelivery(followUp.parentThreadId)
+        : undefined,
+  }));
 
   deferAfterResponse({
     config: deps.config,
@@ -804,9 +879,23 @@ function deferEventFollowUpBatch(
     name: "Event follow-up scheduling",
     work: async () => {
       await Promise.all(
-        followUps.map((followUp) =>
-          executeEventFollowUpBestEffort(deps, followUp),
-        ),
+        scheduled.map(async ({ followUp, release }) => {
+          try {
+            await executeEventFollowUpBestEffort(deps, followUp);
+          } finally {
+            release?.();
+            if (
+              release &&
+              followUp.kind === "parent-turn-notification" &&
+              !hasPendingChildThreadNotifications(followUp.parentThreadId)
+            ) {
+              requestQueuedMessageDispatch(deps, {
+                kind: "thread-ready",
+                threadId: followUp.parentThreadId,
+              });
+            }
+          }
+        }),
       );
     },
   });

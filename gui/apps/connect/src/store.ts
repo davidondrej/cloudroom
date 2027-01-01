@@ -14,6 +14,8 @@ export const DESKTOP_SESSION_TTL_MS = 30 * 24 * 60 * 60_000;
 /** Most Macs on one account, and remote hosts on one Mac. Past these, a new one is refused. */
 export const MACS_PER_ACCOUNT = 100;
 const MACHINES_PER_MAC = 20;
+/** Most link names one Mac or remote host keeps. Past this, its oldest unused one goes. */
+const NAMES_PER_SERVER = 200;
 
 /**
  * Most sessions and codes of each kind one owner keeps (2026-11-07). Sessions last up to a year, so without these one
@@ -98,6 +100,12 @@ export interface ActiveSession {
   macName: string | null;
 }
 
+/** What a readable link opens: a port of a Mac or of its remote host. */
+export interface NamedShare {
+  server: Server;
+  port: string;
+}
+
 interface Cached<T> {
   value: T;
   expires: number;
@@ -105,6 +113,7 @@ interface Cached<T> {
 
 const servers = new Map<string, Cached<Server | null>>();
 const credentials = new Map<string, Cached<Server | null>>();
+const shareNames = new Map<string, Cached<NamedShare | null>>();
 const seenWrites = new Map<string, number>();
 const sessionSeenWrites = new Map<string, number>();
 
@@ -132,7 +141,7 @@ async function cached<T>(
 let drops = 0;
 
 /** Forgets a Mac or host whose row just changed (revoked, signed out, new key). */
-function drop(map: Map<string, Cached<Server | null>>, key: string): void {
+function drop<T>(map: Map<string, Cached<T>>, key: string): void {
   drops += 1;
   map.delete(key);
 }
@@ -241,6 +250,28 @@ export async function serverById(db: D1Database, id: string): Promise<Server | n
   );
 }
 
+/** A tunnel's key, read fresh as it opens, and for a remote host whether its Mac has Remote access off (#5633). */
+export async function tunnelKey(
+  db: D1Database,
+  handle: string,
+): Promise<{ credentialHash: string; ownerOff: boolean } | null> {
+  const row = await db
+    .prepare(
+      "SELECT server.credential_hash, server.owner_server_id, owner.credential_hash AS owner_hash FROM server LEFT JOIN server AS owner ON owner.id = server.owner_server_id WHERE server.handle = ?",
+    )
+    .bind(handle)
+    .first<{
+      credential_hash: string;
+      owner_server_id: string | null;
+      owner_hash: string | null;
+    }>();
+  if (!row) return null;
+  const ownerOff =
+    row.owner_server_id !== null &&
+    (row.owner_hash === null || isRetired(row.owner_hash));
+  return { credentialHash: row.credential_hash, ownerOff };
+}
+
 /** Every Mac on one Cloudroom account, oldest first. Remote hosts are not Macs you switch to. */
 export async function accountServers(db: D1Database, userId: string): Promise<Server[]> {
   const { results } = await db
@@ -321,30 +352,73 @@ export async function setServerName(db: D1Database, serverId: string, name: stri
 }
 
 // A random hash nobody holds the key for: the server keeps its address and phones, but its old key stops working.
-const RETIRED_HASH = "lower(hex(randomblob(32)))";
+// `retired:` (#5633) says the connections that key opened are closed too; `retiring:` keeps them pending until closed.
+const RETIRED = "retired:";
+const RETIRING = "retiring:";
+const RETIRED_HASH = `'${RETIRED}' || lower(hex(randomblob(32)))`;
 
-/** Retires keys (sign-out, or the Mac signed in to another account), so they can't list or open the account's Macs. */
-async function retire(db: D1Database, where: string, ...values: string[]): Promise<string[]> {
+/** Retires keys (sign-out, or the Mac signed in to another account), so they can't list or open the account's Macs.
+ *  Defaults to `retiring:` so a failed close (password reset or register's second check) is still cleaned up on the next
+ *  register; only `finishRetireMac` marks `retired:` once every connection has closed (#5633). */
+async function retire(
+  db: D1Database,
+  where: string,
+  values: string[],
+  mark: typeof RETIRING | typeof RETIRED = RETIRING,
+): Promise<string[]> {
   const { results } = await db
-    .prepare(`UPDATE server SET credential_hash = ${RETIRED_HASH} WHERE ${where} RETURNING handle`)
+    .prepare(`UPDATE server SET credential_hash = '${mark}' || lower(hex(randomblob(32))) WHERE ${where} RETURNING handle`)
     .bind(...values)
     .all<{ handle: string }>();
   for (const row of results) drop(servers, row.handle);
   return results.map((row) => row.handle);
 }
 
-export function retireServer(db: D1Database, serverId: string): Promise<string[]> {
-  return retire(db, "id = ?", serverId);
+/** Whether a Mac's key is retired or still retiring (#5633). One retired before that shipped looks current. */
+const isRetired = (hash: string) =>
+  hash.startsWith(RETIRING) || hash.startsWith(RETIRED);
+
+/**
+ * Remote access off, sign-out, or another account (#5633), step 1: the Mac's key stops working at once. Its row stays
+ * findable by the same key, so the app's retry after a failed close (`PhoneRelay.retirePending`) can still finish.
+ */
+export async function beginRetireMac(
+  db: D1Database,
+  credential: string,
+): Promise<Server | null> {
+  if (!credential) return null;
+  const hash = await sha256Hex(credential);
+  const row = await db
+    .prepare(
+      "UPDATE server SET credential_hash = ?1 WHERE credential_hash IN (?1, ?2) AND owner_server_id IS NULL AND kind IS NULL RETURNING *",
+    )
+    .bind(`${RETIRING}${hash}`, hash)
+    .first<ServerRow>();
+  if (row) drop(servers, row.handle);
+  return toServer(row);
+}
+
+/** Step 2, once its connections are closed: the key retires for good. A Mac that registered again meanwhile keeps its new key. */
+export async function finishRetireMac(
+  db: D1Database,
+  mac: Server,
+): Promise<void> {
+  await retire(
+    db,
+    "id = ? AND credential_hash = ?",
+    [mac.id, mac.credentialHash],
+    RETIRED,
+  );
 }
 
 export async function retireKey(db: D1Database, credential: string): Promise<string[]> {
-  return retire(db, "credential_hash = ?", await sha256Hex(credential));
+  return retire(db, "credential_hash = ?", [await sha256Hex(credential)]);
 }
 
 /** Retires every Mac key on the account (#1920). Each Mac registers again once its desktop app is signed in again.
  *  Mac-owned remote hosts keep theirs; password reset disconnects any BYO VPS separately via `/api/vps/revoke` (#4677). */
 export function retireAccountMacs(db: D1Database, userId: string): Promise<string[]> {
-  return retire(db, "user_id = ? AND owner_server_id IS NULL AND kind IS NULL", userId);
+  return retire(db, "user_id = ? AND owner_server_id IS NULL AND kind IS NULL", [userId]);
 }
 
 /** Retires an account's VPS relay credential before closing its tunnel (#2754).
@@ -400,7 +474,7 @@ export async function retireAccountServers(db: D1Database, userId: string): Prom
     .prepare("SELECT handle, credential_hash FROM server WHERE user_id = ?")
     .bind(userId)
     .all<{ handle: string; credential_hash: string }>();
-  const handles = await retire(db, "user_id = ?", userId);
+  const handles = await retire(db, "user_id = ?", [userId]);
   for (const row of before) {
     drop(servers, row.handle);
     drop(credentials, row.credential_hash);
@@ -426,13 +500,40 @@ export async function deleteAccountServers(db: D1Database, userId: string): Prom
   }
 }
 
-/** Null when this install is new and the account already has `MACS_PER_ACCOUNT` Macs. A known install always registers. */
+/** Before a Mac registers (#5633): its install's rows on other accounts start retiring, unless their connections were
+ *  closed already, and come back with its own row if that one's sign-out is unfinished. The caller closes their
+ *  connections before the Mac gets a new key, then `finishRetireMac`. Until then each old key can still retry its own
+ *  sign-out. */
+export async function retireStaleMacs(
+  db: D1Database,
+  userId: string,
+  installId: string,
+): Promise<Server[]> {
+  const [others, own] = await db.batch<ServerRow>([
+    db
+      .prepare(
+        `UPDATE server SET credential_hash = CASE WHEN credential_hash LIKE '${RETIRING}%' THEN credential_hash ELSE '${RETIRING}' || credential_hash END
+         WHERE install_id = ? AND user_id <> ? AND credential_hash NOT LIKE '${RETIRED}%' RETURNING *`,
+      )
+      .bind(installId, userId),
+    db
+      .prepare(
+        `SELECT * FROM server WHERE user_id = ? AND install_id = ? AND credential_hash LIKE '${RETIRING}%'`,
+      )
+      .bind(userId, installId),
+  ]);
+  const rows = [...others!.results, ...own!.results];
+  for (const row of rows) drop(servers, row.handle);
+  return rows.map((row) => toServer(row)!);
+}
+
+/** Null when this install is new and the account already has `MACS_PER_ACCOUNT` Macs. A known install always registers.
+ *  Call `retireStaleMacs` first. */
 export async function registerServer(
   db: D1Database,
   userId: string,
   installId: string,
 ): Promise<{ handle: string; credential: string } | null> {
-  await retire(db, "install_id = ? AND user_id <> ?", installId, userId);
   const credential = randomToken();
   const credentialHash = await sha256Hex(credential);
   const existing = await db
@@ -504,6 +605,63 @@ export async function markServerSeen(
 /** In an insert by a Mac: only while the key it asked with is still current. A key retired while its request waited
  *  (password reset, #1920) makes nothing. Binds the Mac's ID and key hash. */
 const KEY_CURRENT = "EXISTS (SELECT 1 FROM server WHERE id = ? AND credential_hash = ?)";
+
+/** What a readable link opens now. Null for a name nobody has, or whose port shows another app. */
+export async function shareByName(db: D1Database, name: string, fresh = false): Promise<NamedShare | null> {
+  const share = await cached(
+    shareNames,
+    name,
+    SERVER_CACHE_MS,
+    async () => {
+      const row = await db
+        .prepare(
+          "SELECT server.*, share_name.port AS share_port FROM share_name JOIN server ON server.id = share_name.server_id WHERE share_name.name = ? AND share_name.port IS NOT NULL AND server.kind IS NULL",
+        )
+        .bind(name)
+        .first<ServerRow & { share_port: string }>();
+      return row ? { server: toServer(row)!, port: row.share_port } : null;
+    },
+    fresh,
+  );
+  // A free name can be taken at any moment, so a miss is never kept.
+  if (share === null) shareNames.delete(name);
+  return share;
+}
+
+/** Points the first of `names` that is free, or this host's already, at its port. Null when others have them all. The
+ *  port's last name stops opening it, since another app runs there now. */
+export async function claimShareName(
+  db: D1Database,
+  mac: Server,
+  host: Server,
+  port: string,
+  names: string[],
+): Promise<string | null> {
+  const claimed = "EXISTS (SELECT 1 FROM share_name WHERE name = ? AND server_id = ? AND port = ?)";
+  for (const name of names) {
+    const mine = [name, host.id, port];
+    const [taken, parked] = await db.batch<{ name: string }>([
+      db
+        .prepare(
+          `INSERT INTO share_name (name, server_id, port, created_at) SELECT ?, ?, ?, ? WHERE ${KEY_CURRENT}
+           ON CONFLICT (name) DO UPDATE SET port = excluded.port WHERE share_name.server_id = excluded.server_id`,
+        )
+        .bind(...mine, Date.now(), mac.id, mac.credentialHash),
+      db
+        .prepare(`UPDATE share_name SET port = NULL WHERE server_id = ? AND port = ? AND name <> ? AND ${claimed} RETURNING name`)
+        .bind(host.id, port, name, ...mine),
+      db
+        .prepare(
+          `DELETE FROM share_name WHERE name IN (SELECT name FROM share_name WHERE server_id = ? AND name <> ? ORDER BY port IS NULL, created_at DESC LIMIT -1 OFFSET ?) AND ${claimed}`,
+        )
+        .bind(host.id, name, NAMES_PER_SERVER - 1, ...mine),
+    ]);
+    if (taken!.meta.changes !== 1) continue;
+    for (const changed of [name, ...parked!.results.map((row) => row.name)]) drop(shareNames, changed);
+    return name;
+  }
+  return null;
+}
 
 export async function createShareCode(
   db: D1Database,
@@ -604,7 +762,8 @@ export function deviceLabelFromUserAgent(userAgent: string | null, fallback = "P
   return device ?? browser ?? fallback;
 }
 
-/** A share ticket can only create a session for its specific port. */
+/** A share ticket can only create a session for its specific port. A share made from a desktop's 30-day sign-in ends
+ *  with it (#5633), so ending that sign-in can always find it; one made from a phone lasts a year. */
 export async function redeemShareCode(
   db: D1Database,
   code: string,
@@ -619,7 +778,9 @@ export async function redeemShareCode(
   const [created] = await db.batch([
     db
       .prepare(
-        "INSERT INTO session (token_hash, server_id, target, expires_at, created_at, user_id, id, last_seen_at, parent_session_id) SELECT ?, server_id, target, ?, ?, user_id, ?, ?, parent_session_id FROM code WHERE code_hash = ? AND server_id = ? AND target = ? AND expires_at > ?",
+        `INSERT INTO session (token_hash, server_id, target, expires_at, created_at, user_id, id, last_seen_at, parent_session_id)
+         SELECT ?, server_id, target, COALESCE((SELECT parent.expires_at FROM session AS parent WHERE parent.id = code.parent_session_id AND parent.target IS NULL AND parent.expires_at - parent.created_at <= ${DESKTOP_SESSION_TTL_MS}), ?), ?, user_id, ?, ?, parent_session_id
+         FROM code WHERE code_hash = ? AND server_id = ? AND target = ? AND expires_at > ?`,
       )
       .bind(tokenHash, now + SESSION_TTL_MS, now, crypto.randomUUID(), now, codeHash, server.id, port, now),
     db.prepare("DELETE FROM code WHERE code_hash = ? AND server_id = ? AND target = ?").bind(codeHash, server.id, port),
@@ -653,13 +814,14 @@ export async function createPhoneSession(
 
 /** The desktop app's sign-in from `issuer` to another Mac on its account. Replaces any active session from the same
  *  issuer so reconnects don't pile up or re-alert, while preserving its session id for revocation and port shares.
- *  Null if the issuer's key was retired. */
+ *  Null if the issuer's key was retired, "off" if the target's was (#5633): checked in the insert, so a sign-in can't
+ *  slip in after the target's sign-out revoked the others. */
 export async function createMacSession(
   db: D1Database,
   serverId: string,
   issuer: Server,
   label: string | null = null,
-): Promise<{ token: string; replaced: boolean } | null> {
+): Promise<{ token: string; replaced: boolean } | "off" | null> {
   const now = Date.now();
   const id = crypto.randomUUID();
   const token = randomToken();
@@ -675,7 +837,7 @@ export async function createMacSession(
              ?
            ),
            ?, ?, ?
-         WHERE ${KEY_CURRENT}`,
+         WHERE ${KEY_CURRENT} AND EXISTS (SELECT 1 FROM server WHERE id = ? AND credential_hash NOT LIKE '${RETIRING}%' AND credential_hash NOT LIKE '${RETIRED}%')`,
       )
       .bind(
         tokenHash,
@@ -691,6 +853,7 @@ export async function createMacSession(
         issuer.id,
         issuer.id,
         issuer.credentialHash,
+        serverId,
       ),
     db
       .prepare(
@@ -699,8 +862,13 @@ export async function createMacSession(
       .bind(serverId, issuer.id, now, tokenHash, tokenHash),
     keepNewest(db, "macToMac", serverId, tokenHash),
   ]);
-  if (created?.meta.changes !== 1) return null;
-  return { token, replaced: (removed?.meta.changes ?? 0) > 0 };
+  if (created?.meta.changes === 1)
+    return { token, replaced: (removed?.meta.changes ?? 0) > 0 };
+  const current = await db
+    .prepare("SELECT 1 FROM server WHERE id = ? AND credential_hash = ?")
+    .bind(issuer.id, issuer.credentialHash)
+    .first();
+  return current === null ? null : "off";
 }
 
 export async function endSession(db: D1Database, token: string): Promise<void> {
@@ -911,6 +1079,51 @@ export async function beginRevokeSession(
   return {
     sessionIds: [parentId, ...children.map((child) => child.sid)],
     tokenHashes: [target.token_hash, ...children.map((child) => child.token_hash)],
+  };
+}
+
+/**
+ * Phase 1 of ending a Mac's relay access (#5633), like `beginRevokeSession`: the Mac-to-Mac sign-ins it made to the
+ * account's other Macs, the ones they made to it, and their port shares are revoked, and their unused share codes go.
+ * Phones and their shares stay. Also returns the Mac's remote hosts, whose tunnels close too. One batch.
+ */
+export async function beginRevokeMacSessions(
+  db: D1Database,
+  mac: Server,
+): Promise<{ sessionIds: string[]; tokenHashes: string[]; hosts: string[] }> {
+  const now = Date.now();
+  // Only `createMacSession` sets `issuer_server_id`; older incoming ones are told from phones by their 30-day life. Both
+  // halves read the (server_id, issuer_server_id) index: the account's Macs bound `server_id` in the first. A top-level
+  // `user_id IS NULL` filter would pick its index instead, which holds every Mac-to-Mac sign-in on the relay.
+  const made = `WITH made AS (
+    SELECT token_hash, COALESCE(id, substr(token_hash, 1, 16)) AS sid FROM session
+    WHERE issuer_server_id = ?1 AND server_id IN (SELECT id FROM server WHERE user_id = ?2) AND closed_at IS NULL AND expires_at > ?3
+    UNION
+    SELECT token_hash, COALESCE(id, substr(token_hash, 1, 16)) FROM session
+    WHERE server_id = ?1 AND closed_at IS NULL AND expires_at > ?3
+    AND (issuer_server_id IS NOT NULL OR (user_id IS NULL AND target IS NULL AND expires_at - created_at <= ${DESKTOP_SESSION_TTL_MS})))`;
+  const [, revoked, hosts] = await db.batch([
+    db
+      .prepare(
+        `${made} DELETE FROM code WHERE parent_session_id IN (SELECT sid FROM made)`,
+      )
+      .bind(mac.id, mac.userId, now),
+    db
+      .prepare(
+        `${made} UPDATE session SET revoked_at = COALESCE(revoked_at, ?3), expires_at = MIN(expires_at, ?4)
+         WHERE token_hash IN (SELECT token_hash FROM made) OR (parent_session_id IN (SELECT sid FROM made) AND closed_at IS NULL)
+         RETURNING token_hash, COALESCE(id, substr(token_hash, 1, 16)) AS sid`,
+      )
+      .bind(mac.id, mac.userId, now, now + DESKTOP_SESSION_TTL_MS),
+    db
+      .prepare("SELECT handle FROM server WHERE owner_server_id = ?")
+      .bind(mac.id),
+  ]);
+  const rows = revoked!.results as { token_hash: string; sid: string }[];
+  return {
+    sessionIds: rows.map((row) => row.sid),
+    tokenHashes: rows.map((row) => row.token_hash),
+    hosts: (hosts!.results as { handle: string }[]).map((row) => row.handle),
   };
 }
 

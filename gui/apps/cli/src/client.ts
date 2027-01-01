@@ -1,4 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
+import { createSharedServerProofFetch } from "@cloudroom/config/app-runtime-file";
 import {
   canReplay,
   createCallerProofFetch,
@@ -172,8 +173,13 @@ async function retryRefused(
   }
 }
 
+// The user's own server must prove itself, when this shell can tell (#4456).
+// Retry refused connections outside the proof wrapper so a restart re-proves before resending.
+const serverProofFetch = createSharedServerProofFetch((input, init) =>
+  fetch(input, init),
+);
 const callerProofFetch = createCallerProofFetch((input, init) =>
-  retryRefused(input, init, () => fetch(input, init)).catch(
+  retryRefused(input, init, () => serverProofFetch(input, init)).catch(
     (error: unknown) => {
       noteLoopTransportFailure(input, error);
       throw error;
@@ -260,10 +266,29 @@ export function loopGrantFor(url: string): string | undefined {
   return grant && isLocalCallerProofTarget(url) ? grant : undefined;
 }
 
+const AUTOMATION_RUN_HEADER = "x-cloudroom-automation-run-id";
+
+/** Forward a script loop's run ID so scheduled ticks aren't grouped as spam. */
+function withAutomationRunHeader(
+  input: RequestInfo | URL,
+  init?: CliRequestInit,
+): CliRequestInit | undefined {
+  const runId = process.env.ROOM_AUTOMATION_RUN_ID?.trim();
+  if (!runId) return init;
+  const headers = new Headers(
+    init?.headers ?? (input instanceof Request ? input.headers : undefined),
+  );
+  if (!headers.has(AUTOMATION_RUN_HEADER)) {
+    headers.set(AUTOMATION_RUN_HEADER, runId);
+  }
+  return { ...init, headers };
+}
+
 export async function cliFetch(
   input: RequestInfo | URL,
   init?: CliRequestInit,
 ): Promise<Response> {
+  init = withAutomationRunHeader(input, init);
   const url = new URL(input instanceof Request ? input.url : String(input));
   const method =
     init?.method ?? (input instanceof Request ? input.method : "GET");
@@ -288,16 +313,27 @@ export async function cliFetch(
   return waitForHumanClick(url, method, await callerProofFetch(input, init));
 }
 
-export function createCliRoomSdk(baseUrl: string, timeoutMs?: number): RoomSdk {
+export function createCliRoomSdk(baseUrl: string, timeoutMs?: number, userAgent?: string): RoomSdk {
   if (timeoutMs === undefined) {
     return createNodeRoomSdk({ baseUrl, fetch: cliFetch });
   }
   const timeoutFetch = createRequestTimeoutFetch({ timeoutMs });
+  const proofFetch = createSharedServerProofFetch((input, init) =>
+    timeoutFetch(input, init),
+  );
   return createNodeRoomSdk({
     baseUrl,
     fetch: async (input, init) => {
+      if (userAgent) {
+        const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+        headers.set("user-agent", userAgent);
+        init = { ...init, headers };
+      }
+      const nextInit = withAutomationRunHeader(input, init);
       try {
-        return await retryRefused(input, init, () => timeoutFetch(input, init));
+        return await retryRefused(input, nextInit, () =>
+          proofFetch(input, nextInit),
+        );
       } catch (error) {
         noteLoopTransportFailure(input, error);
         if (error instanceof RoomRequestTimeoutError) {

@@ -8,11 +8,12 @@ import type { Thread } from "@cloudroom/domain";
 import { useRouteNavigate } from "@/components/ui/app-route-anchor";
 import { useCreateThread } from "@/hooks/mutations/thread-runtime-mutations";
 import { useArchiveThreadAndChildren } from "@/hooks/mutations/thread-state-mutations";
+import { callPluginRpc } from "@/lib/plugins/sdk-hooks";
 
 /**
- * "Fresh thread" on the context card: opens a new thread in the same folder
- * that continues this one and archives this one. Running children stay open.
- * The new thread is never pinned: only the user pins a thread.
+ * "Fresh thread" on the context card: opens a new thread that takes over from
+ * this one, with its subagents and loops, and archives this one (ADR
+ * 20270101-193103). The new thread is never pinned: only the user pins a thread.
  */
 export function useFreshThread({
   thread,
@@ -37,10 +38,18 @@ export function useFreshThread({
       requestId: crypto.randomUUID(),
     }).catch(() => null);
     if (fresh === null) return;
-    navigate(
-      getThreadRoutePath({ projectId: fresh.projectId, threadId: fresh.id }),
-    );
-    // The server keeps running children open; idle ones are archived with it.
+    // The server moved the rest. Without the Loops plugin there are none.
+    await callPluginRpc(fetch, "automations", "hand_over", {
+      from: thread.id,
+      to: fresh.id,
+    }).catch(() => {});
+    // Whoever left this thread meanwhile stays where they went.
+    if (window.location.pathname.includes(thread.id)) {
+      navigate(
+        getThreadRoutePath({ projectId: fresh.projectId, threadId: fresh.id }),
+      );
+    }
+    // A subagent still working in this thread's own sandbox can't move, so it stays open.
     archiveThread({ id: thread.id, includeLive: false });
   }, [
     archiveThread,

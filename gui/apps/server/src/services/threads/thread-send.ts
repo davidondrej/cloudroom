@@ -14,6 +14,7 @@ import type {
   TurnRequestTarget,
 } from "@cloudroom/domain";
 import {
+  defuseInstructions,
   flattenPromptInputGroups,
   directorSenderNote,
   isStandaloneBuiltinClearCommand,
@@ -361,7 +362,7 @@ export function formatAgentThreadInput(
     return {
       ...item,
       text: buildAgentThreadMessageText({
-        messageText: item.text,
+        messageText: defuseInstructions(item.text),
         senderNote,
         senderThreadId: args.senderThreadId,
       }),
@@ -371,16 +372,20 @@ export function formatAgentThreadInput(
 
 export function appendPluginMentionContext(
   prompt: GroupedPrompt,
+  plan?: string | null,
 ): Promise<GroupedPrompt>;
 export function appendPluginMentionContext(
   prompt: PromptWithGroups,
+  plan?: string | null,
 ): Promise<PromptWithGroups>;
 export async function appendPluginMentionContext(
   prompt: PromptWithGroups,
+  plan: string | null = null,
 ): Promise<PromptWithGroups> {
-  // A plugin command's rules lead the message; mention context follows it.
+  // A plugin command's rules lead the message; mention context follows it. On a paid plan a Local /swarm runs in Cloud;
+  // Free and signed-out accounts keep it on this computer (David, 2026-12-26).
   const [rules, context] = await Promise.all([
-    resolvePluginCommandInputs(prompt.input),
+    resolvePluginCommandInputs(prompt.input, plan !== null && plan !== "free"),
     resolvePluginMentionContextInputs(prompt.input),
   ]);
   if (rules.length + context.length === 0) return prompt;
@@ -590,10 +595,13 @@ async function sendThreadMessageWithoutContextClear(
             senderThreadId,
           })
         : payload.input;
-  ({ input, inputGroups } = await appendPluginMentionContext({
-    input,
-    ...(inputGroups !== undefined ? { inputGroups } : {}),
-  }));
+  ({ input, inputGroups } = await appendPluginMentionContext(
+    {
+      input,
+      ...(inputGroups !== undefined ? { inputGroups } : {}),
+    },
+    cloudroom(deps).sandboxes.currentPlan(),
+  ));
   const isCommand = !takesInstructions(input);
   const deferredFirstTurnContext = resolveDeferredFirstTurnContext(
     deps.db,

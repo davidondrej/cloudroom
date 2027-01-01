@@ -8,6 +8,7 @@ import {
   type ProviderRecoveryHint,
   type ThreadDelta,
 } from "@cloudroom/plugin-sdk/provider-bridge";
+import type { CodexProjectDocSettings } from "../project-docs.js";
 import type { CodexEventTranslator } from "../translator.js";
 import type { CodexAppServerConnection } from "./app-server-connection.js";
 import type { BridgeIoChannel } from "./bridge-protocol.js";
@@ -45,6 +46,13 @@ export interface CodexBridgeSession {
   readonly constructionSignature: string;
   /** Plain session field owning workspace-write git roots (Goal 1). */
   gitWritableRoots: string[];
+  /** True until the first turn runs, or again after context compaction in workspace mode. */
+  needsProjectDocs: boolean;
+  /** Settings for reading AGENTS.md at user-message priority on turn/start; null in Full access. */
+  projectDocsSource: {
+    settings: CodexProjectDocSettings | null | undefined;
+    dataDir: string | undefined;
+  } | null;
   readonly openCodexTurnIds: Set<string>;
   readonly turnSettledWaiters: Map<string, Array<() => void>>;
   awaitingReplayedUsage: boolean;
@@ -78,6 +86,8 @@ export interface CreateSessionArgs {
   constructionSignature: string;
   awaitingReplayedUsage: boolean;
   identityAnnounced?: boolean;
+  needsProjectDocs?: boolean;
+  projectDocsSource?: CodexBridgeSession["projectDocsSource"];
 }
 
 /** Single session factory used by both initial construction and resumable re-registration. */
@@ -91,6 +101,8 @@ export function createSession(args: CreateSessionArgs): CodexBridgeSession {
     construction: args.construction,
     constructionSignature: args.constructionSignature,
     gitWritableRoots: [],
+    needsProjectDocs: args.needsProjectDocs ?? false,
+    projectDocsSource: args.projectDocsSource ?? null,
     openCodexTurnIds: new Set(),
     turnSettledWaiters: new Map(),
     awaitingReplayedUsage: args.awaitingReplayedUsage,

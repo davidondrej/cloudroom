@@ -68,8 +68,8 @@ pub(super) const CURSOR: Flavor = Flavor {
     cumulative_text: false,
 };
 
-/// Cursor's own words when the account's usage is used up (its PRO_USER_USAGE_LIMIT-style errors). Not its short
-/// capacity limits, which retry on their own.
+/// Cursor's and Grok Build's own words when the account's usage is used up (their PRO_USER_USAGE_LIMIT-style errors).
+/// Not their short capacity limits, which retry on their own.
 fn cursor_plan_limit(message: &str) -> bool {
     // Error codes like PRO_USER_USAGE_LIMIT read as words.
     let text = message.to_ascii_lowercase().replace('_', " ");
@@ -79,6 +79,9 @@ fn cursor_plan_limit(message: &str) -> bool {
         "out of usage",
         "weekly usage",
         "weekly pool",
+        "weekly limit",
+        "credit limit",
+        "spending cap",
     ]
     .iter()
     .any(|words| text.contains(words))
@@ -87,7 +90,7 @@ fn cursor_plan_limit(message: &str) -> bool {
 pub(crate) fn capabilities(kind: Kind) -> Value {
     // Agent Zero can't take a prompt right after a cancel, so its follow-ups queue instead of steering.
     json!({"resume":true,"interrupt":true,"system_notice":false,"interactive_dialogs":false,
-        "steer":kind != Kind::AgentZero,"compact":matches!(kind, Kind::Antigravity | Kind::Omp | Kind::A0Lite),"rewind":true,"attachments":true,
+        "steer":kind != Kind::AgentZero,"compact":matches!(kind, Kind::Antigravity | Kind::Grok | Kind::Omp | Kind::A0Lite),"rewind":true,"attachments":true,
         "service_tier":kind.fast(),"subagents":false,"usage":kind != Kind::Cursor,"command_guard":false})
 }
 
@@ -202,6 +205,43 @@ pub(super) fn option_value<'a>(state: &'a Value, name: &str) -> Option<&'a str> 
         .as_str()
 }
 
+/// Sets the thread's model and effort through a session's `model` and `reasoning_effort` options. Like Local threads, the
+/// effort applies when the model offers it, and is skipped otherwise.
+pub(super) async fn choose(
+    handle: &Handle,
+    id: &str,
+    mut options: Value,
+    name: &str,
+) -> io::Result<()> {
+    let set = |option: &str, value: &str| {
+        handle.call(
+            "session/set_config_option",
+            json!({"sessionId":id,"configId":option,"value":value}),
+        )
+    };
+    let requested = handle.profile.model.as_str();
+    if requested != "default" && option_value(&options, "model") != Some(requested) {
+        options = set("model", requested).await.map_err(|error| {
+            invalid(&format!(
+                "{name} in this Cloud sandbox refused model {requested}: {error}"
+            ))
+        })?;
+    }
+    if let Some(level) = handle.reasoning.as_deref()
+        && offers(&options, "reasoning_effort", level)
+        && let Err(refused) = set("reasoning_effort", level).await
+    {
+        if handle.kind != Kind::Grok {
+            return Err(refused);
+        }
+        // Grok 5 Beta has Max only at its larger context window. Grok's own name `grok-5-beta-max` sets both.
+        let model = option_value(&options, "model").unwrap_or(requested);
+        let both = set("model", &format!("{model}-{level}")).await;
+        both.map_err(|_| refused)?;
+    }
+    Ok(())
+}
+
 /// Whether the ACP session lists `value` for config option `name`.
 pub(super) fn offers(state: &Value, name: &str, value: &str) -> bool {
     state["configOptions"]
@@ -224,13 +264,14 @@ pub(super) async fn send(handle: &Handle, request: &str, input: &Value) -> io::R
     }
     let inline = if matches!(
         handle.kind,
-        Kind::Antigravity | Kind::Hermes | Kind::Omp | Kind::A0Lite | Kind::Dsh
+        Kind::Antigravity | Kind::Grok | Kind::Hermes | Kind::Omp | Kind::A0Lite | Kind::Dsh
     ) {
         images(handle, input).await?
     } else {
         Vec::new()
     };
-    prompt(handle, request, input, false, inline).await
+    let instructed = handle.process.progress.borrow().agy_instructed;
+    prompt(handle, request, input, instructed, inline).await
 }
 
 /// Cloudroom's rules for the agent: plain-chat questions and the Cloudroom system prompt.
@@ -602,6 +643,14 @@ impl Protocol {
         let Some(usage) = usage_update(update).filter(|usage| *usage != state.last_usage) else {
             return Vec::new();
         };
+        // agy can compact on its own without a separate event. A small dip in usage is normal.
+        if state.agy_instructed
+            && let Some(previous) = self.usage["contextUsage"]["tokens"].as_u64()
+            && let Some(used) = update["used"].as_u64()
+            && used < previous.div_ceil(2)
+        {
+            state.agy_instructed = false;
+        }
         state.last_usage = usage.clone();
         self.usage["contextUsage"] = usage["contextUsage"].clone();
         vec![Event::Record {
@@ -800,8 +849,9 @@ impl Adapter for Protocol {
         }
         if request.is_some() {
             self.prompt = Some(id.into());
-            self.agy_retry = (self.flavor.harness == "antigravity" && method == "session/prompt")
-                .then(|| params.clone());
+            let agy_prompt = self.flavor.harness == "antigravity" && method == "session/prompt";
+            self.agy_retry = agy_prompt.then(|| params.clone());
+            state.agy_instructed = agy_prompt;
             self.replied = false;
             self.outputs = 0;
             self.tools.clear();
@@ -813,6 +863,7 @@ impl Adapter for Protocol {
             }
         }
         if method == "cloudroom/compact" {
+            state.agy_instructed = false;
             self.compaction = Some(id);
             self.compaction_text.clear();
             return json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":params});
@@ -961,6 +1012,7 @@ impl Adapter for Protocol {
                 native: state.native.clone(),
                 model: state.model.clone(),
                 last_usage: state.last_usage.clone(),
+                agy_instructed: state.agy_instructed,
                 request: Some(format!("auto_{}", super::claude::uuid()?)),
                 auto: true,
                 ..Progress::default()
@@ -1299,16 +1351,24 @@ impl Adapter for Protocol {
                             super::dsh::KEY_HINT.to_owned()
                         }
                         (None, Some(message))
-                            if self.flavor.harness == "cursor" && cursor_plan_limit(message) =>
+                            if matches!(self.flavor.harness, "cursor" | "grok")
+                                && cursor_plan_limit(message) =>
                         {
                             // Marks the session stopped by a plan limit, so a new Cursor login continues it (ADR 0117).
                             // Not reported: the website holds loops only at Claude and Codex limits.
-                            let mut limited = super::plan_limited("cursor", None);
+                            let mut limited = super::plan_limited(self.flavor.harness, None);
                             if let Event::Record { data, .. } = &mut limited {
                                 data["model_only"] = json!(true);
                             }
                             events.push(limited);
-                            super::plan_limit_error("Cursor", None, message)
+                            super::plan_limit_error(self.flavor.name, None, message)
+                        }
+                        (None, Some("Internal error")) if self.flavor.harness == "hermes" => {
+                            let details = &value["error"]["data"]["details"];
+                            super::hermes::turn_error(
+                                details.as_str().unwrap_or_default(),
+                                &state.last_text,
+                            )
                         }
                         (None, Some(message)) => (self.flavor.harness == "antigravity")
                             .then(|| antigravity::token_rejected(message))
@@ -1321,6 +1381,9 @@ impl Adapter for Protocol {
                         }
                     }
                 });
+                if status != "completed" {
+                    state.agy_instructed = false;
+                }
                 self.promote_background(status == "completed", &mut events);
                 if let Some(request) = state.request.clone() {
                     events.extend(state.started());

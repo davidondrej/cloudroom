@@ -173,5 +173,5 @@ export function useLaptopHint(place: LaptopPlace, { enabled, github = false, com
       if (owner?.id === id) setOwner(null);
     };
   }, [kind, id, commit]);
-  return { hint, vitals, drops, dropsAt, working, now, loading, dismiss: () => setOwner(null) };
+  return { hint, hidden, vitals, drops, dropsAt, working, now, loading, dismiss: () => setOwner(null) };
 }

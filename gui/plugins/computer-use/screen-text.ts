@@ -8,7 +8,7 @@ import { nested } from "./steps.js";
 type Args = Record<string, unknown>;
 type Line = [text: string, x: number, y: number];
 type State = { tree_markdown?: string; screenshot_file_path?: string; screenshot_width: number; screenshot_height: number };
-type Reply = State & { screenshot_png_b64?: string; observation?: { state?: State }; reads?: unknown };
+type Reply = State & { screenshot_png_b64?: string; observation?: { state?: State } };
 
 // macOS's own text reader, so there is nothing to install. x and y are the middle of the text, 0 to 1 from the top left.
 const READ_TEXT = `ObjC.import("Vision");
@@ -53,8 +53,8 @@ export async function withScreenText(stdout: string, args: Args): Promise<string
     const reply = parseDriverJson(stdout) as Reply;
     const state = reply.observation?.state ?? reply;
     const { tree_markdown: tree, screenshot_file_path: file } = state;
-    // Cloud threads on this Mac get the image inline. After `reads`, that one can be a zoomed part.
-    const inline = reply.reads ? undefined : reply.screenshot_png_b64;
+    // Cloud threads on this Mac get the image inline.
+    const inline = reply.screenshot_png_b64;
     if (tree === undefined || !(file ?? inline)) return stdout;
     const named = [...tree.matchAll(NAMED_CONTROL)].map(([, title, description]) => title ?? description);
     if (named.length >= 10 && !pixelApps.has(args.pid)) return stdout;

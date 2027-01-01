@@ -1,4 +1,4 @@
-import { environments, events, getAppSettings, getEnvironment, getThread, threads } from "@cloudroom/db";
+import { environments, events, getAppSettings, getEnvironment, getMcpScope, getThread, threads } from "@cloudroom/db";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import {
   PromptInput,
@@ -233,9 +233,15 @@ async function toRuntimeExecutionOptions(
     args.providerId === "codex"
       ? getAppSettings(args.deps.db).codexContextWindow
       : null;
+  const mcpScope =
+    getMcpScope(args.deps.db, args.threadId) ??
+    getMcpScope(args.deps.db, args.projectId);
   const providerOptions = {
     ...derivedProviderOptions,
     ...(codexContextWindow !== null ? { contextWindow: codexContextWindow } : {}),
+    ...(mcpScope && mcpScope.mode !== "all"
+      ? { mcpAllow: mcpScope.mode === "selected" ? mcpScope.allow : [] }
+      : {}),
     ...(provider?.pluginId === "provider-uncensored"
       ? { uncensored: await cloudroom(args.deps).sandboxes.uncensoredForTurn() }
       : {}),

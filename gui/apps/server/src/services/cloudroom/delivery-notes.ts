@@ -1,6 +1,6 @@
-import { LIMITED_NOTE, PERSONAL_PROJECT_ID, type Thread } from "@cloudroom/domain";
+import { isExperiment, limitedNote, PERSONAL_PROJECT_ID, type Thread } from "@cloudroom/domain";
 import { localProjectNote } from "./project-copy.js";
-import { resolveClaudeAutoCompactWindowForCloud } from "./host-bridge.js";
+import { resolveClaudeAutoCompactWindowForCloud, SLASH_COMMAND } from "./host-bridge.js";
 import { cloudPromptLimit, feature, type Capabilities } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { sandboxThread } from "./sandboxes.js";
@@ -16,10 +16,10 @@ export async function sessionSystemPrompt(
 ): Promise<string | undefined> {
   const rebuild = async () => {
     const project = rt.host.getProject(thread.projectId);
-    const limited = typeof initial?.secrets === "string" && initial.secrets !== "all";
+    const secrets = initial?.secrets;
     const note = [
-      project && project.id !== PERSONAL_PROJECT_ID ? await localProjectNote(rt.host.deps, project.id) : undefined,
-      limited && LIMITED_NOTE,
+      project && project.id !== PERSONAL_PROJECT_ID && !isExperiment(initial?.secrets as string | undefined) ? await localProjectNote(rt.host.deps, project.id) : undefined,
+      typeof secrets === "string" && secrets !== "all" && limitedNote(secrets),
     ].filter(Boolean).join("\n\n") || undefined;
     return rt.host.snapshotSystemPrompt(rt.host.db, thread, rt.sandboxes, note, !sandbox).system_prompt;
   };
@@ -31,8 +31,8 @@ export async function sessionSystemPrompt(
   const rules = legacy ? undefined : rt.host.organizationInstructions(thread.id, thread.projectId);
   if (!legacy && !rules) return base;
 
-  // sandboxReach reuses the wake response and only asks the website on a cache miss.
-  const reach = await rt.sandboxes.sandboxReach(sandbox).catch(() => undefined);
+  // sandboxReach reuses the wake response and only asks the website on a cache miss: the environment holds for the wake.
+  const reach = await rt.sandboxes.sandboxReach(sandbox, false, false).catch(() => undefined);
   if (reach?.environment !== null) return legacy ? rebuild() : base;
   return rules ? [base, rules].filter(Boolean).join("\n\n") : base;
 }
@@ -77,12 +77,11 @@ export function burnCoachNote(rt: CloudRuntime, threadId: string, sandbox?: stri
 }
 
 /** The agent-only text after a prompt: its workspace hint if it fits, then the Cloud Credits and Burn Guard notes if
- *  they fit too. A level counts as told only once its note goes out. A built-in command typed alone (`/clear`) gets
- *  no note: the four that skip custom instructions. Cloud refuses them as picked commands, so only their text can tell. */
+ *  they fit too. Credit notes wait for a non-command prompt so they don't become command arguments. */
 export function promptContext(rt: CloudRuntime, threadId: string, coreUrl: string, capabilities: Capabilities, typed: string, text: string, hint: string | null): string | null {
   const fits = (context: string) => Buffer.byteLength(`${text}\n\n${context}`, "utf8") <= cloudPromptLimit(capabilities);
   let context = hint && fits(hint) ? hint : null;
-  if (/^\/(?:compact|clear|teleport|context)$/.test(typed.trim())) return context;
+  if (SLASH_COMMAND.test(typed)) return context;
   const credits = creditsNote(rt, threadId, coreUrl, capabilities);
   const withCredits = credits && [context, credits.note].filter(Boolean).join("\n\n");
   if (credits && withCredits && fits(withCredits)) {

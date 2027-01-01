@@ -17,6 +17,7 @@ import {
   LiveStreamBuffer,
   registerThreadEventTruncateObserver,
   registerThreadSearchObserver,
+  turnOnAutoUpdateOnce,
 } from "@cloudroom/db";
 import {
   detectLocalInference,
@@ -35,6 +36,7 @@ import { createAppVersionService } from "./services/system/app-version.js";
 import { createRoomAppManagedConfigReloader } from "./services/system/app-managed-config.js";
 import { startEventLoopStallMonitor } from "./services/system/event-loop-stall-monitor.js";
 import { applyLiteMode } from "./services/system/lite-mode.js";
+import { timeZoneFollower } from "./services/system/time-zone.js";
 import { startRunningTurnDeadlinesAfterRestart } from "./internal/session-owner-side-effects.js";
 import {
   runPeriodicSweeps,
@@ -42,6 +44,7 @@ import {
 } from "./services/system/periodic-sweeps.js";
 import { installProviderModelCatalogPrewarm } from "./services/providers/provider-model-catalog-prewarm.js";
 import {
+  claudeUpdatesTurnedOff,
   PROVIDER_AUTO_UPDATE_INTERVAL_MS,
   runProviderAutoUpdates,
 } from "./services/system/provider-auto-update.js";
@@ -54,6 +57,7 @@ import { installAgentHoursTelemetry } from "./services/system/agent-hours-teleme
 import { installSkillTelemetry } from "./services/system/skill-telemetry.js";
 import { installTokenTelemetry } from "./services/system/token-telemetry.js";
 import { startOrgPlugin } from "./services/cloudroom/org-plugin.js";
+import { syncAllProjectsToCloud } from "./services/cloudroom/project-sync.js";
 import { setMacCommandReview } from "./services/cloudroom/previews.js";
 import { startSetupTelemetry } from "./services/cloudroom/setup-telemetry.js";
 import {
@@ -69,7 +73,6 @@ import { installProjectSummaries } from "./services/cloudroom/project-nudge.js";
 import { installAuthFailureTelemetry } from "./services/system/auth-failure-telemetry.js";
 import { installPlanLimitTelemetry } from "./services/system/plan-limit-telemetry.js";
 import { createTelemetryPrivacyFilter, createTelemetryService } from "./services/system/telemetry.js";
-import { TerminalSessionLifecycle } from "./services/terminals/terminal-session-lifecycle.js";
 import { createLifecycleDedupers } from "./lifecycle-dedupers.js";
 import type { ServerRuntimeConfig } from "./types.js";
 import { NotificationHub } from "./ws/hub.js";
@@ -100,6 +103,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     logger,
   });
   applyLiteMode(db);
+  if (!claudeUpdatesTurnedOff()) turnOnAutoUpdateOnce(db);
   const threeLayerEnabled = isThreeLayerStorageEnabled();
   const onSearchError = (error: unknown) =>
     logger.warn({ err: error }, "Async search index error");
@@ -205,19 +209,6 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   if (serverConfig.ROOM_SERVER_LAUNCH_ID !== undefined) {
     runtimeConfig.launchId = serverConfig.ROOM_SERVER_LAUNCH_ID;
   }
-  const terminalSessions = new TerminalSessionLifecycle({
-    cloudTerminal: (threadId) =>
-      cloudroom({
-        config: runtimeConfig,
-        db,
-        hub,
-        providerRegistry,
-      }).terminalConnection(threadId),
-    config: runtimeConfig,
-    db,
-    hub,
-    logger,
-  });
   const roomAppManagedConfig = await createRoomAppManagedConfigReloader({
     config: runtimeConfig,
     hub,
@@ -259,7 +250,6 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     aiServices,
     skillTreeRegistry,
     telemetry,
-    terminalSessions,
   });
   pendingInteractions.start();
 
@@ -294,7 +284,6 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
       aiServices,
       skillTreeRegistry,
       telemetry,
-      terminalSessions,
       watchInterests,
       sharedPorts,
       workspaceReadCaches,
@@ -346,7 +335,6 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     pluginSchedules: pluginService,
     plugins: pluginService,
     telemetry,
-    terminalSessions,
     historyStore,
     liveStreamBuffer,
     cloudHistoryCache,
@@ -425,10 +413,18 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     if (process.env.VITEST || process.env.NODE_ENV === "test") return;
     void detectLocalInference({ syncLmStudioFallbacks: true }).catch(() => {});
   };
+  const followTimeZone = timeZoneFollower(db, pluginService, () => {
+    hub.notifySystem(["config-changed"]);
+    // Cloud threads started from a phone use the prompt saved with their project.
+    syncAllProjectsToCloud(sweepDeps, cloud.sandboxes);
+  });
   // Wall time advances during sleep, even on hosts that pause Node's interval timers.
   let nextProviderCheck = Date.now() + PROVIDER_AUTO_UPDATE_INTERVAL_MS;
   const sweepInterval = setInterval(() => {
     void runPeriodicSweeps(sweepDeps);
+    void followTimeZone().catch((error: unknown) => {
+      logger.warn({ err: error }, "Time zone check failed");
+    });
     if (Date.now() >= nextProviderCheck) {
       nextProviderCheck = Date.now() + PROVIDER_AUTO_UPDATE_INTERVAL_MS;
       void runProviderAutoUpdates(sweepDeps);
@@ -450,10 +446,11 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
       return shutdownPromise;
     }
     shutdownPromise = (async () => {
-      // The last events get as long as shutdown takes, and at most 1.5 s.
+      // The last events and the requests still open get 1 s, about as long as the host daemon needs to stop. Requests that
+      // wait for that daemon held the quit until the launcher's 5 s kill. Unsent events wait on disk for the next start.
+      const limit = new Promise<void>((resolve) => setTimeout(resolve, 1_000));
       telemetry.flushHourly();
-      const sendEvents = () => Promise.race([telemetry.flush(), new Promise((resolve) => setTimeout(resolve, 1_500))]);
-      let lastEvents = sendEvents();
+      const lastEvents = telemetry.flush();
       providerModelCatalogPrewarm.stop();
       eventLoopStallMonitor.stop();
       cancelClaudeToken();
@@ -502,8 +499,6 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
       await pluginService.stop().catch((error: unknown) => {
         logger.warn({ err: error }, "Plugin shutdown failed");
       });
-      // Plugins send their last usage counts as they stop, after the first send took the queue.
-      lastEvents = lastEvents.then(sendEvents);
       const closeServer = new Promise<void>((resolve, reject) => {
         server.close((error) => {
           if (error) {
@@ -514,8 +509,8 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
         });
       });
       await closeWebSockets();
-      await closeServer;
-      await lastEvents;
+      await Promise.race([Promise.all([closeServer, lastEvents]), limit]);
+      telemetry.saveUnsent();
     })();
     return shutdownPromise;
   };

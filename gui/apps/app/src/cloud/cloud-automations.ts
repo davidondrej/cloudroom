@@ -414,14 +414,19 @@ export class CloudAutomations {
       rawInput !== null && typeof rawInput === "object" && !Array.isArray(rawInput)
         ? (rawInput as Json)
         : {};
+    // The computer keeps which loops follow the user (plugins/automations/src/my-time.ts). While it's off, they get this zone.
+    if (input.timezone === "mine")
+      input.timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
     try {
       if (method === "automations_overview") {
         return ok({ automations: [] });
       }
       if (method === "cloud_automations") {
         const action = typeof input.action === "string" ? input.action : "";
-        if (action !== "list" && action !== "experimental_agents") this.invalidateList();
-        const result = await cloudApi.automations(input);
+        // Also after an error: a Resume that failed again changed the loop before it answered.
+        const result = await cloudApi.automations(input).finally(() => {
+          if (action !== "list" && action !== "experimental_agents") this.invalidateList();
+        });
         return ok(action === "list" ? this.enrichList(result) : result);
       }
       if (method === "cloud_keys") {

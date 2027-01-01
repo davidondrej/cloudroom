@@ -21,6 +21,9 @@ export const PROVIDERS = [
 
 const providerSchema = z.enum(PROVIDERS);
 export type Provider = z.infer<typeof providerSchema>;
+// Grok Build runs on Cursor's accounts (the Accounts plugin).
+const accountsOf = (agent: string | undefined) =>
+  providerSchema.safeParse(agent === "acp-grok" ? "acp-cursor" : agent);
 
 const configSchema = z
   .object({
@@ -262,7 +265,7 @@ export function createBackupLoginPlugin(options: BackupLoginOptions = {}) {
       if (disposed || event.errorInfo?.category !== "rate-limit" || !config.riskAccepted) return;
       const v = version;
       const thread = await room.sdk.threads.get({ threadId: event.threadId }).catch(() => null);
-      const parsed = providerSchema.safeParse(thread?.providerId);
+      const parsed = accountsOf(thread?.providerId);
       if (!thread || !parsed.success) return;
       const provider = parsed.data;
       if (!allowed(provider, v) || switching.has(provider) || onCooldown(provider)) return;

@@ -11,12 +11,14 @@ use tokio::{process::Command, sync::watch};
 
 /// Agent helpers live beside Core's sockets: readable by the agent, writable only by Core's account.
 const AGENT_DIR: &str = "/run/cloudroom/agent";
-/// Sourced by every non-interactive bash a harness starts (BASH_ENV; Claude Code's command shells skip it and source
-/// CLAUDE_ENV_FILE instead), so each command an agent runs, and all it starts, is what the kernel kills first when
+/// Run by non-interactive bash through BASH_ENV and by Claude Code through CLAUDE_ENV_FILE,
+/// so each command an agent runs, and all it starts, is what the kernel kills first when
 /// memory runs out, never the agent or Core. A harness launched through a bash wrapper (its parent is Core) keeps 0.
 /// It runs after login startup files, so a Mac environment they set (#1034, #1033) can't hide tools or logins: the
-/// system tool folders go back on PATH, last, so the user's own folders still win. HOME, XDG_CONFIG_HOME and
-/// GH_CONFIG_DIR change only when they name a missing Mac folder. Plain sh, since CLAUDE_ENV_FILE may meet zsh.
+/// system tool folders go back on PATH, last, at login and in Claude's first shell. Nested non-login bash keeps
+/// the command's own PATH (#5641), unless that names Mac folders: Codex runs commands in one, with the PATH from its
+/// config. HOME, XDG_CONFIG_HOME and GH_CONFIG_DIR change only when they name a missing Mac folder. Plain sh, since
+/// CLAUDE_ENV_FILE may meet zsh.
 /// Commands Claude runs (CLAUDECODE, which Claude sets only for them) get back the Anthropic keys Core hid from Claude
 /// itself under CLOUDROOM_APP_ names, once and only where unset: deeper shells keep what the command set or unset,
 /// and a key the command's own settings set stays (#1340). Tracing (`bash -x`) pauses there, so it never prints them.
@@ -28,6 +30,12 @@ const AGENT_DIR: &str = "/run/cloudroom/agent";
 /// since PATH may still be the Mac's here.
 const BASH_ENV: &str = r#"{ read -r _cloudroom_parent < /proc/$PPID/comm; } 2>/dev/null
 [ "$_cloudroom_parent" = cloudroom ] || { echo 500 > /proc/$$/oom_score_adj; } 2>/dev/null
+if [ -z "${BASH_VERSION-}" ] || [ -z "${BASH_SOURCE-}" ] || [ -n "${CLOUDROOM_LOGIN_ENV-}" ] || shopt -q login_shell ||
+  case ":${PATH-}:" in *:/Users/*|*:/opt/homebrew/*) ;; *) false ;; esac; then
+  for _cloudroom_dir in /usr/local/bin /usr/bin /bin; do
+    case ":${PATH-}:" in *":$_cloudroom_dir:"*) ;; *) PATH="${PATH:+$PATH:}$_cloudroom_dir" ;; esac
+  done
+fi
 if [ -n "${CLAUDECODE-}" ]; then
   case $- in *x*) _cloudroom_x=1; { set +x; } 2>/dev/null ;; *) _cloudroom_x= ;; esac
   [ -n "${ANTHROPIC_API_KEY+x}" ] || [ -z "${CLOUDROOM_APP_ANTHROPIC_API_KEY+x}" ] || export ANTHROPIC_API_KEY="$CLOUDROOM_APP_ANTHROPIC_API_KEY"
@@ -45,9 +53,6 @@ if [ -n "${CLAUDECODE-}" ]; then
   done < /dev/fd/9; } 9<>"$_cloudroom_login" 2>/dev/null; unset _cloudroom_var _cloudroom_name' || :
   [ -z "$_cloudroom_x" ] || set -x
 fi
-for _cloudroom_dir in /usr/local/bin /usr/bin /bin; do
-  case ":${PATH-}:" in *":$_cloudroom_dir:"*) ;; *) PATH="${PATH:+$PATH:}$_cloudroom_dir" ;; esac
-done
 case "${HOME-}" in /Users/*|/Volumes/*)
   if [ ! -e "$HOME" ] && _cloudroom_dir=$(getent passwd "$(id -u)" | cut -d: -f6) && [ -d "$_cloudroom_dir" ]; then HOME=$_cloudroom_dir; fi ;;
 esac
@@ -893,6 +898,40 @@ pub(super) async fn reply<T>(
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_bash_keeps_an_explicit_search_path() {
+        let home = std::env::temp_dir().join(format!("bash-path-test-{}", std::process::id()));
+        fs::create_dir(&home).unwrap();
+        fs::write(home.join("hook.sh"), BASH_ENV).unwrap();
+        // Claude can restore a snapshot and paste CLAUDE_ENV_FILE after Bash already read BASH_ENV.
+        let script = format!(
+            r#"export PATH=/Users/me/bin
+{BASH_ENV}
+command -v ls >/dev/null && PATH="$HOME" /bin/bash -c 'printf %s "$PATH"'"#
+        );
+        let output = std::process::Command::new("/bin/bash")
+            .args(["-c", &script])
+            .env_clear()
+            .env("HOME", &home)
+            .env("CLAUDECODE", "1")
+            .env("CLOUDROOM_LOGIN_ENV", "1")
+            .env("BASH_ENV", home.join("hook.sh"))
+            .output()
+            .unwrap();
+        // Codex runs commands in a nested bash too, with a PATH its config may take from a Mac.
+        let codex = std::process::Command::new("/bin/bash")
+            .args(["-c", "command -v ls"])
+            .env_clear()
+            .env("PATH", "/opt/homebrew/bin:/Users/me/bin")
+            .env("BASH_ENV", home.join("hook.sh"))
+            .output()
+            .unwrap();
+        fs::remove_dir_all(&home).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, home.as_os_str().as_encoded_bytes());
+        assert!(codex.status.success());
+    }
 
     #[test]
     fn login_startup_files_never_hide_the_system_tools_or_home() {

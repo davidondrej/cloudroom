@@ -14,6 +14,8 @@ export function piProviderDeclaration(): PluginProviderDeclaration {
       iconTint: { light: "#6D5DFB", dark: "#6D5DFB" },
     },
     experimental_modelDiscoveryRestart: true,
+    // Pi 0.84 (the minimum) loads a folder's own settings and extensions only after the user trusts it in Pi.
+    models: { experimental_asksFolderTrust: true },
     maintenance: { health: true, usage: false, installation: true },
     env: {
       passthrough: [

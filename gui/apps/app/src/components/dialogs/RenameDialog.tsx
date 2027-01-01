@@ -16,6 +16,7 @@ import {
 } from "@cloudroom/shared-ui/dialog";
 import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
 import { Input } from "@cloudroom/shared-ui/input";
+import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { browserPlatform, presentAppShortcut } from "@/lib/settings/shortcuts";
 import { EmojiPicker } from "../ui/emoji-picker";
 
@@ -95,7 +96,8 @@ export function RenameDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         ref={contentRef}
-        className={shellClassName}
+        // Closes at once: its content is gone by then, so a fade would show an empty box.
+        className={cn(shellClassName, "data-[state=closed]:animate-none!")}
         hideCloseButton
         onOpenAutoFocus={handleOpenAutoFocus}
         onAfterCloseAutoFocus={handleAfterCloseAutoFocus}
@@ -141,6 +143,7 @@ export function RenameDialogContent({
   const shownMessage =
     validationMessage ?? (errorMessage === hiddenError ? null : errorMessage);
   const capitalizedLabel = capitalize(entityLabel);
+  const formRef = useRef<HTMLFormElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const emojiSearchRef = useRef<HTMLInputElement | null>(null);
   const [emojiOpenedBy, setEmojiOpenedBy] = useState<
@@ -179,6 +182,7 @@ export function RenameDialogContent({
         Enter a new {entityLabel} name.
       </DialogDescription>
       <form
+        ref={formRef}
         className={compact ? "space-y-3" : "space-y-4"}
         onSubmit={handleSubmit}
         onKeyDown={(event) => {
@@ -204,6 +208,7 @@ export function RenameDialogContent({
         <div className={compact ? "space-y-1.5" : "space-y-2"}>
           <div className="flex items-center gap-1.5 border-b-2 pb-2 [border-image:linear-gradient(90deg,color-mix(in_oklab,var(--ink)_55%,transparent)_60%,transparent)_1]">
             <EmojiPicker
+              anchorRef={formRef}
               open={emojiOpenedBy !== null}
               autoFocusSearch={emojiOpenedBy === "shortcut"}
               onOpenChange={(open) => {
@@ -224,7 +229,7 @@ export function RenameDialogContent({
             <Input
               ref={inputRef}
               aria-label={`${capitalizedLabel} name`}
-              className="h-auto min-w-0 flex-1 rounded-none border-0 px-0 py-0 text-lg font-medium tracking-tight selection:bg-foreground/15 focus-visible:ring-0"
+              className="h-auto min-w-0 flex-1 rounded-none border-0 px-0 py-0 text-lg font-medium tracking-tight selection:bg-foreground/15 focus-visible:ring-0 disabled:opacity-100"
               value={nextName}
               autoCapitalize={autoCapitalize}
               autoCorrect="off"
@@ -268,11 +273,11 @@ export function RenameDialogContent({
               Cancel
             </Button>
           </DialogClose>
-          {/* Gray until you reach for it, then lime (David, 2026-12-24). */}
+          {/* Gray until you reach for it, then lime (David, 2026-12-24). Fades both ways, and stays lime while it saves. */}
           <Button
             type="submit"
             size="sm"
-            className="rounded-full border-0 bg-foreground/20 px-4 text-[13px] font-semibold text-foreground hover:bg-primary hover:text-primary-foreground active:bg-primary active:text-primary-foreground"
+            className="rounded-full border-0 bg-foreground/20 px-4 text-[13px] font-semibold text-foreground hover:bg-primary hover:text-primary-foreground hover:duration-150 active:bg-primary active:text-primary-foreground disabled:bg-primary disabled:text-primary-foreground disabled:opacity-100"
             disabled={pending}
           >
             Save

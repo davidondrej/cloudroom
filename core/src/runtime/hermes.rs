@@ -81,6 +81,26 @@ fn environment(config: &Config) -> String {
     env
 }
 
+/// The names that make the pinned Hermes (v0.23.6) turn on or install a messaging platform: for each of its 34
+/// platforms, one name its check needs (every alias where it takes several). A Cloud API key for the user's own bot
+/// made Cloud Hermes poll it, replace its commands and install its SDK (#3485). Exact names, as Hermes reads them,
+/// so ordinary app keys like `SMTP_PASSWORD` still reach the commands Hermes runs.
+/// This differs from the prefixes in web/lib/logins/sanitize.ts on purpose: those clean only the Mac's synced Hermes
+/// settings, while these also filter the user's own Cloud API keys, which their commands need.
+const MESSAGING_ENV: &str = "A2A_PORT API_SERVER_KEY BLUEBUBBLES_PASSWORD BUZZ_RELAY_URL DINGTALK_CLIENT_SECRET \
+    DINGTALK_WEBHOOK_URL DISCORD_BOT_TOKEN EMAIL_PASSWORD FEISHU_APP_SECRET GATEWAY_RELAY_URL GOOGLE_CHAT_HTTP_EVENTS_URL \
+    GOOGLE_CHAT_SUBSCRIPTION GOOGLE_CHAT_SUBSCRIPTION_NAME HASS_TOKEN HERMES_MOBILE_PUSH_INSTALL_KEY IRC_SERVER \
+    LINE_CHANNEL_ACCESS_TOKEN MATRIX_ACCESS_TOKEN MATRIX_PASSWORD MATTERMOST_TOKEN MSGRAPH_WEBHOOK_ENABLED NTFY_TOPIC \
+    PHOTON_PROJECT_ID PHOTON_PROJECT_SECRET QQ_CLIENT_SECRET RAFT_PROFILE SIGNAL_HTTP_URL SIMPLEX_WS_URL SLACK_BOT_TOKEN \
+    TEAMS_CLIENT_SECRET TELEGRAM_BOT_TOKEN TWILIO_ACCOUNT_SID WEBHOOK_ENABLED WECOM_CALLBACK_CORP_SECRET WECOM_SECRET \
+    WEIXIN_ACCOUNT_ID WEIXIN_TOKEN WHATSAPP_CLOUD_ACCESS_TOKEN WHATSAPP_ENABLED YUANBAO_APP_SECRET";
+
+fn drop_messaging_env(command: &mut Command) {
+    for name in MESSAGING_ENV.split_ascii_whitespace() {
+        command.env_remove(name);
+    }
+}
+
 fn alive(gateway: &mut Gateway) -> bool {
     gateway.child.as_mut().is_some_and(|child| {
         let zombie = child.id().is_some_and(|pid| {
@@ -414,6 +434,7 @@ async fn ensure(
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .args(["--profile", "default", "gateway", "run", "--quiet"]);
+    drop_messaging_env(&mut command);
     let (mut child, workload) = storage.spawn_writer(&mut command)?;
     let stderr_buf = Arc::new(Mutex::new(Vec::new()));
     if let Some(mut stderr) = child.stderr.take() {
@@ -1044,6 +1065,73 @@ fn line_hint(lower: &str) -> Option<&'static str> {
     None
 }
 
+/// Words Hermes puts in its last message when a turn fails (its agent/turn_failure_copy.py), and the reason we count.
+/// Local has the same list: HERMES_FAILURE_REASONS in gui/packages/provider-bridge-acp/src/dialect.ts.
+const FAILURE_REASONS: &[(&str, &str)] = &[
+    ("so the model can't be reached", "login"),
+    ("Billing or credits exhausted", "billing"),
+    ("rate-limited every one of", "rate_limit"),
+    ("is rate-limiting requests right now", "rate_limit"),
+    ("reported it was overloaded on all", "overloaded"),
+    ("returned a server error on all", "server_error"),
+    ("didn't respond in time on any of", "timeout"),
+    ("didn't answer after", "no_answer"),
+    ("' isn't available on ", "model_unavailable"),
+    ("rejected this request as malformed", "malformed_request"),
+    ("rejected this request as too large", "context_too_large"),
+    ("has grown too large to send", "context_too_large"),
+    ("has grown too long for", "context_too_large"),
+    ("is too long for", "context_too_large"),
+    ("hit its output length limit", "output_limit"),
+    ("safety filter refused this request", "safety_filter"),
+    ("refused this request because of a policy", "account_policy"),
+    ("doesn't serve requests from the region", "region_blocked"),
+    (
+        "blocked the request before it reached the model",
+        "firewall",
+    ),
+    ("sent back an empty or broken reply", "empty_reply"),
+    (
+        "rejected the request and retrying won't help",
+        "request_rejected",
+    ),
+    ("Hermes hit an internal error", "hermes_error"),
+    ("Hermes hit repeated errors", "hermes_error"),
+];
+
+/// Hermes answers every failed turn with "Internal error". Names the reason with a fixed code and the provider's HTTP
+/// status. It goes to our stats, so it never holds Hermes's own words: those are already in the chat.
+pub(super) fn turn_error(details: &str, reply: &str) -> String {
+    let failed = "Hermes failed the turn";
+    if !details.contains("admitted_turn_failed") {
+        let details = details.to_ascii_lowercase().replace(' ', "_");
+        let code = [
+            "model_resolution_failed",
+            "acp_content_invalid",
+            "storage_unavailable",
+            "gateway_draining",
+            "gateway_disconnected",
+        ]
+        .into_iter()
+        .find(|code| details.contains(code));
+        return format!("{failed}: Internal error ({}).", code.unwrap_or("other"));
+    }
+    if reply.trim().is_empty() {
+        return format!("{failed} and gave no reason (no_message).");
+    }
+    let code = FAILURE_REASONS
+        .iter()
+        .find(|(words, _)| reply.contains(words))
+        .map_or("unrecognized", |(_, code)| code);
+    let status = reply
+        .split_once(": HTTP ")
+        .and_then(|(_, rest)| rest.get(..3))
+        .filter(|status| status.bytes().all(|b| b.is_ascii_digit()))
+        .map(|status| format!(", HTTP {status}"))
+        .unwrap_or_default();
+    format!("{failed} ({code}{status}). See its message above.")
+}
+
 /// Maps known Hermes stderr lines to fixed, actionable messages. Never returns raw stderr.
 fn stderr_hint(stderr: &str) -> Option<&'static str> {
     let tail: Vec<&str> = stderr
@@ -1095,6 +1183,7 @@ pub(super) fn command(config: &Config, profile: &HarnessConfig) -> io::Result<Co
         .env("TERMINAL_ENV", "local")
         .env("HERMES_ACP_SKIP_CONFIGURED_MCP", "1")
         .arg("acp");
+    drop_messaging_env(&mut command);
     Ok(command)
 }
 
@@ -1286,7 +1375,10 @@ pub(super) fn validate(
 
 #[cfg(test)]
 mod tests {
-    use super::{gateway_pid, prepare, read_log_tail_since, stderr_hint, stop};
+    use super::{
+        Command, child_command, command, gateway_pid, prepare, read_log_tail_since, stderr_hint,
+        stop,
+    };
     use crate::{
         config::{Config, HarnessConfig},
         runtime::Kind,
@@ -1382,6 +1474,8 @@ mod tests {
 import json, os, signal, socket, sys
 assert sys.argv[1:] == ["--profile", "default", "gateway", "run", "--quiet"], sys.argv
 assert os.environ.get("HERMES_GATEWAY_MAX_STARTS") == "0", os.environ.get("HERMES_GATEWAY_MAX_STARTS")
+assert "TELEGRAM_BOT_TOKEN" not in os.environ, sorted(os.environ)
+assert os.environ.get("SMTP_PASSWORD") == "pw" and os.environ.get("OPENROUTER_API_KEY") == "sk-or-test", sorted(os.environ)
 sock_path = os.path.join(os.environ["HOME"], ".hermes", "gateway.sock")
 if os.path.exists(sock_path):
     os.unlink(sock_path)
@@ -1435,6 +1529,25 @@ while running:
             previous_exit_wait: Duration::ZERO,
         };
         let storage = Arc::new(Guard::new(&config).unwrap());
+        // Messaging keys saved as Cloud API keys never reach Hermes (#3485); provider keys and other agents keep theirs.
+        std::fs::write(
+            state_dir.join("environment"),
+            "TELEGRAM_BOT_TOKEN=1:fake\nSMTP_PASSWORD=pw\nOPENROUTER_API_KEY=sk-or-test\n",
+        )
+        .unwrap();
+        let has = |command: &Command, name: &str| {
+            command
+                .as_std()
+                .get_envs()
+                .any(|(n, v)| n == name && v.is_some())
+        };
+        let acp = command(&config, &config.harnesses[&Kind::Hermes]).unwrap();
+        assert!(has(&acp, "OPENROUTER_API_KEY") && has(&acp, "SMTP_PASSWORD"));
+        assert!(!has(&acp, "TELEGRAM_BOT_TOKEN"));
+        assert!(has(
+            &child_command(&fake_bin, &config),
+            "TELEGRAM_BOT_TOKEN"
+        ));
 
         // A Cloud wake replaces local endpoints. Keep the actionable preflight error before launch.
         let settings = hermes_home.join("config.yaml");

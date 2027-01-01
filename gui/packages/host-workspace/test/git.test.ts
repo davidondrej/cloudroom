@@ -518,6 +518,51 @@ describe("a checkout's own config programs (#3721)", () => {
     ).rejects.toMatchObject({ code: "untrusted_git_config" });
   });
 
+  it("keeps normal remotes and groups, and the user's own remote named like an option", async () => {
+    const repoPath = await initEmptyRepo();
+    vi.stubEnv("GIT_CONFIG_COUNT", "0");
+    const global = path.join(repoPath, ".git", "user.gitconfig");
+    await fs.writeFile(
+      global,
+      '[remote "-mine"]\n\turl = /tmp/mine\n[remotes]\n\tmine = -mine origin\n',
+    );
+    vi.stubEnv("GIT_CONFIG_GLOBAL", global);
+    for (const name of ["origin", "upstream", "my-fork", "team.-b"]) {
+      await runGit(["remote", "add", name, `/tmp/${name}`], { cwd: repoPath });
+    }
+    await runGit(["config", "remotes.all", "origin upstream\tmy-fork"], {
+      cwd: repoPath,
+    });
+    const { stdout } = await runGit(["remote"], { cwd: repoPath });
+    expect(stdout.split("\n").filter(Boolean).sort()).toEqual([
+      "-mine",
+      "my-fork",
+      "origin",
+      "team.-b",
+      "upstream",
+    ]);
+  });
+
+  // `git fetch --all` fetches a remote with any key, and `git fetch <group>` each name the group lists: both put the
+  // name on the command line of the Git they start for it.
+  it.each([
+    ["a remote in its own config", ".git/config", '[remote "-x"]\n\tfetch = +refs/heads/*:refs/remotes/x/*\n'],
+    ["a remote in a file its config includes", ".git/more.gitconfig", '[remote "-x"]\n\tfetch = +refs/heads/*:refs/remotes/x/*\n'],
+    ["a name a remote group lists", ".git/config", "[remotes]\n\torigin = up -x\n"],
+  ])("refuses a checkout remote named like an option: %s", async (_label, file, entry) => {
+    const repoPath = await initEmptyRepo();
+    vi.stubEnv("GIT_CONFIG_COUNT", "0");
+    await fs.appendFile(path.join(repoPath, file), entry);
+    if (file !== ".git/config") {
+      await runGit(["config", "include.path", path.join(repoPath, file)], {
+        cwd: repoPath,
+      });
+    }
+    await expect(
+      runGit(["remote"], { cwd: repoPath, allowFailure: true }),
+    ).rejects.toMatchObject({ code: "untrusted_git_config" });
+  });
+
   it.each([
     ["a line separator", Buffer.from("x\u2028y")],
     ["a byte that isn't UTF-8", Buffer.from([0x78, 0xff, 0x79])],

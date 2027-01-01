@@ -16,6 +16,7 @@ import {
 } from "../lib/entity-lookup.js";
 import { listSystemProviderInfos } from "./execution-options.js";
 import { resolveSystemLookupHostId } from "./host-lookup.js";
+import { isPrimaryHost } from "../hosts/primary-host.js";
 import { resolveBridgeLaunchForProviderId } from "./provider-bridge-launch.js";
 import { mapProviderMaintenanceRequests } from "./provider-maintenance-concurrency.js";
 import { resolvePluginProviderEnvHealth } from "../plugins/plugin-agent-contributions.js";
@@ -162,13 +163,13 @@ export async function getProviderStates(
       ),
     };
   }
-  return {
-    providers: await mapProviderMaintenanceRequests(providers, (provider) =>
-      getProviderState(deps, {
-        hostId,
-        provider,
-        ...(cwd === undefined ? {} : { cwd }),
-      }),
-    ),
-  };
+  const states = await mapProviderMaintenanceRequests(providers, (provider) =>
+    getProviderState(deps, {
+      hostId,
+      provider,
+      ...(cwd === undefined ? {} : { cwd }),
+    }),
+  );
+  if (isPrimaryHost(deps, hostId)) deps.telemetry.recordAgentStates(states);
+  return { providers: states };
 }

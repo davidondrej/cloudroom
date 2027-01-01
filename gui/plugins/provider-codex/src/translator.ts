@@ -81,7 +81,7 @@ class CodexEventTranslatorEngine {
   private readonly commandOutput: CodexCommandOutputTracker;
   private readonly gitRootStaging: WorkspaceGitRootStaging;
   private readonly queuedTurnStarts = new Map<string, ClientTurnRequestId[]>();
-  private readonly delegation: CodexDelegationTracker;
+  readonly delegation: CodexDelegationTracker;
   private rateLimitSeedPending = false;
 
   constructor(options: CreateCodexEventTranslatorOptions) {

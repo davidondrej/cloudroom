@@ -1,9 +1,9 @@
 import { execFile } from "node:child_process";
+import { realpathSync } from "node:fs";
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { execPortableFile } from "./index.js";
 
@@ -20,9 +20,9 @@ export const AGY_NO_AUTO_UPDATE = {
 // finally ends that whole group (#3564). execFile's timeout and the bridge's stop send SIGTERM: it only sets `stop`,
 // so it can't interrupt starting agy, and the finally still runs.
 const STATUSLINE_PTY_SCRIPT = `
-import json, os, pty, select, signal, subprocess, sys, time
+import json, os, pty, select, shlex, signal, subprocess, sys, time
 cmd, out_file, cwd, quota_wait = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
-settings = json.dumps({"statusLine": {"type": "command", "command": f"cat > {json.dumps(out_file)}"}})
+settings = json.dumps({"statusLine": {"type": "command", "command": f"cat > {shlex.quote(out_file)}"}})
 master, slave = pty.openpty()
 env = dict(os.environ)
 stop = []
@@ -79,9 +79,13 @@ if data is not None:
 
 // Windows lacks the Unix PTY used below. agy 1.5.22+ can report quota without starting a conversation.
 // Index the buckets by ID so both callers can keep using their statusLine schemas (#3904).
-async function readWindowsUsage(command: string, env: NodeJS.ProcessEnv) {
+async function readWindowsUsage(
+  command: string,
+  env: NodeJS.ProcessEnv,
+  cwd: string,
+) {
   const { stdout } = await execPortableFile(command, ["usage", "--json"], {
-    cwd: os.tmpdir(),
+    cwd,
     env: { ...env, ...AGY_NO_AUTO_UPDATE },
     timeoutMs: 15_000,
     maxBuffer: 1024 * 1024,
@@ -120,19 +124,27 @@ async function readWindowsUsage(command: string, env: NodeJS.ProcessEnv) {
 
 /** Reads live quotas for the login selected by `env` (the Accounts plugin passes an added account's HOME).
  *  On Windows `agy usage` returns only quotas. On Unix a session-only statusLine hook can also return an email.
- *  The hook waits up to `quotaWaitMs` after the email, within a 10 s deadline, and returns null for no output. */
+ *  The hook waits up to `quotaWaitMs` after the email, within a 10 s deadline, and returns null for no output.
+ *  agy runs outside any sandbox and loads `.agents/` hooks and MCP servers from its working folder up to the repository
+ *  root, and the hook writes through a path. So both live in a fresh folder in `tempRoot`, a private folder only
+ *  Cloudroom writes (a bridge's temp folder, or ensureDataTempDir), never the OS temp folder: sandboxed agents and
+ *  other Linux accounts can write that (#5667). */
 export async function readAntigravityStatus(
   command: string,
+  tempRoot: string,
   env: NodeJS.ProcessEnv = process.env,
   quotaWaitMs = 2_000,
 ): Promise<unknown> {
-  if (process.platform === "win32") return readWindowsUsage(command, env);
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cloudroom-agy-usage-"));
+  const dir = await fs.mkdtemp(path.join(tempRoot, "agy-usage-"));
   const outFile = path.join(dir, "status.json");
   try {
+    if (process.platform === "win32")
+      return await readWindowsUsage(command, env, dir);
     const { stdout } = await execFileAsync(
       "python3",
       [
+        // Isolated: Python imports nothing from its working folder or PYTHON* variables.
+        "-I",
         "-c",
         STATUSLINE_PTY_SCRIPT,
         command,
@@ -161,6 +173,14 @@ export function moveAntigravityWorkspace(
   from: string | undefined,
   to: string,
 ): Buffer {
+  return rewriteAntigravityWorkspace(blob, from, to).data;
+}
+
+function rewriteAntigravityWorkspace(
+  blob: Uint8Array,
+  from: string | undefined,
+  to: string,
+) {
   let root = from?.replace(/\/+$/, "");
   const move = (value: Buffer, folder = true) => {
     if (!value.toString().startsWith("file://")) return value;
@@ -222,15 +242,38 @@ export function moveAntigravityWorkspace(
       ? Buffer.concat([...parts, data.subarray(copied)])
       : data;
   };
-  return rewrite(Buffer.from(blob), (field, value) =>
+  // agy can save both the given path and its real path. Manual checks exactly those two paths.
+  const destination = path.resolve(to);
+  let realDestination: string | undefined;
+  let hasFolder = false;
+  let hasListing = false;
+  let matches = true;
+  const folder = (uri: Buffer, listing: boolean) => {
+    const moved = move(uri);
+    if (listing) hasListing = true;
+    else hasFolder = true;
+    try {
+      const saved = path.resolve(fileURLToPath(moved.toString()));
+      if (saved !== destination) {
+        realDestination ??= realpathSync.native(destination);
+        matches &&= saved === realDestination;
+      }
+    } catch {
+      matches = false;
+    }
+    return moved;
+  };
+  const data = rewrite(Buffer.from(blob), (field, value) =>
     field === 7
-      ? move(value)
+      ? folder(value, true)
       : field === 1
-        ? rewrite(value, (inner, uri) =>
-            inner === 1 || inner === 2 ? move(uri, inner === 1) : uri,
-          )
+        ? rewrite(value, (inner, uri) => {
+            if (inner === 1) return folder(uri, false);
+            return inner === 2 ? move(uri, false) : uri;
+          })
         : value,
   );
+  return { data, verified: hasFolder && hasListing && matches };
 }
 
 /** Writes the moved workspace into an agy conversation file only when it is exactly the layout agy 1.5 makes: anything
@@ -269,7 +312,7 @@ export function moveAntigravityConversation(
         .prepare("SELECT 1 FROM trajectory_meta WHERE cascade_id=? LIMIT 1")
         .get(id)
     )
-      return;
+      return false;
     db.exec("BEGIN IMMEDIATE");
     try {
       const row = db
@@ -279,13 +322,15 @@ export function moveAntigravityConversation(
         .get();
       const moved =
         row?.data instanceof Uint8Array
-          ? moveAntigravityWorkspace(row.data, from, to)
+          ? rewriteAntigravityWorkspace(row.data, from, to)
           : null;
-      if (moved && !moved.equals(row!.data as Uint8Array))
+      // Never commit a partial move if another saved workspace still points elsewhere.
+      if (moved?.verified && !moved.data.equals(row!.data as Uint8Array))
         db.prepare(
           "UPDATE trajectory_metadata_blob SET data=? WHERE id='main'",
-        ).run(moved);
+        ).run(moved.data);
       db.exec("COMMIT");
+      return moved?.verified ?? false;
     } catch (error) {
       db.exec("ROLLBACK");
       throw error;

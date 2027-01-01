@@ -136,27 +136,32 @@ function SitesPage() {
     <div className="h-full min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto w-full max-w-5xl space-y-9 px-4 pt-4 pb-10 md:px-10">
         <Section title="Sites" icon="Globe" half={view?.sites ?? null} onRetry={() => void load()}
-          add={{ label: "New site", prompt: "Publish this project as a private site on cloudroom.page." }}
-          empty={"Ask any agent to “publish this site”, and it goes online at your-name.cloudroom.page."}
+          add={{ label: "New site", prompt: "Deploy this project as a private site on cloudroom.page." }}
+          empty={"Ask any agent to “deploy this site”, and it goes online at your-name.cloudroom.page."}
           row={(site) => {
             const isPublic = site.visibility === "public";
+            const isApp = site.target === "metal";
+            const tierLabel = site.tier ? ({ s256: "256m", s512: "512m", s1024: "1g", s2048: "2g", s4096: "4g" }[site.tier] ?? site.tier) : null;
+            const runtimeLabel = site.runtime && site.runtime !== "unknown" ? site.runtime[0]!.toUpperCase() + site.runtime.slice(1) : null;
+            const appMeta = [tierLabel, runtimeLabel, site.sleepMinutes === 0 ? "Always on" : null].filter(Boolean).join(" · ");
             return (
               <ResourceRow key={site.slug} className={ROW} leading={<Tile icon="Globe" />}
                 title={<>{site.slug}<span className="font-normal text-subtle-foreground">.cloudroom.page</span></>}
-                description={site.status === "active" ? undefined : (
+                description={site.status === "active" ? (isApp ? (appMeta ? `Full-stack · ${appMeta}` : "Full-stack") : undefined) : (
                   <span className="flex"><ResourceStatus tone={site.status === "killed" ? "error" : "warning"}>{STATUS[site.status]}</ResourceStatus></span>
                 )}
                 openLabel={`Open ${site.slug}`} onOpen={() => navigate.openUrl(site.url)}
-                trailingMeta={<Meta text={isPublic ? "Public" : "Only you"} bright={isPublic} at={site.updatedAt} />}
+                trailingMeta={<Meta text={isPublic ? "Public" : "Private"} bright={isPublic} at={site.updatedAt} />}
                 persistentActions={
                   <ResourceOverflowMenu label={`${site.slug} options`} items={[
                     { label: "Open", icon: "ArrowUpRight", onSelect: () => navigate.openUrl(site.url) },
                     { label: "Copy link", icon: "Link", onSelect: () => void copyLink(site.url, "Link copied") },
+                    ...(!isPublic ? [{ label: "Copy private share link", icon: "UserRoundPlus", onSelect: () => void rpc.call("shareLink", { slug: site.slug }).then(({ shareUrl }) => copyLink(shareUrl, "Private share link copied"), (error: unknown) => toast.error(say(error))) }] : []),
                     { label: isPublic ? "Make private" : "Make public", icon: isPublic ? "Lock" : "Globe",
-                      onSelect: () => act(isPublic ? "Only you can open it now." : "Anyone with the link can open it now.", () => rpc.call("setVisibility", { slug: site.slug, visibility: isPublic ? "private" : "public" })) },
+                      onSelect: () => act(isPublic ? "Only you and invited viewers can open it now." : "Anyone with the link can open it now.", () => rpc.call("setVisibility", { slug: site.slug, visibility: isPublic ? "private" : "public" })) },
                     { kind: "separator" },
                     { label: "Delete", icon: "Trash2", tone: "destructive",
-                      onSelect: () => setAsking({ title: `Delete ${site.slug}?`, text: "The site goes offline and its files are deleted. This can't be undone.", run: () => rpc.call("deleteSite", { slug: site.slug }) }) },
+                      onSelect: () => setAsking({ title: `Delete ${site.slug}?`, text: isApp ? "The app goes offline and its files, database, and backups are deleted. This can't be undone." : "The site goes offline and its files are deleted. This can't be undone.", run: () => rpc.call("deleteSite", { slug: site.slug }) }) },
                   ]} />
                 } />
             );

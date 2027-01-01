@@ -71,6 +71,7 @@ export interface DesktopBrowserWindow extends StatefulBrowserWindow {
   isMinimized(): boolean;
   loadURL(url: string): Promise<void>;
   maximize(): void;
+  minimize(): void;
   on(
     eventName:
       | "close"
@@ -83,10 +84,11 @@ export interface DesktopBrowserWindow extends StatefulBrowserWindow {
       | "unmaximize",
     listener: () => void,
   ): void;
-  once(eventName: "ready-to-show", listener: () => void): void;
+  once(eventName: "ready-to-show" | "restore", listener: () => void): void;
   restore(): void;
   setFullScreen(isFullScreen: boolean): void;
   show(): void;
+  showInactive(): void;
   webContents: DesktopWindowWebContents;
 }
 
@@ -99,10 +101,13 @@ interface OpenExternalUrlArgs {
 }
 
 interface CreateDesktopWindowFactoryArgs {
+  backgroundColor?: () => string;
   browserWindowCreator: DesktopBrowserWindowCreator;
   createWindowStateKey(): WindowStateKey;
   displayWorkAreas: DisplayWorkArea[] | null;
   hideWindows?: boolean;
+  /** The windows restored at start wait in the taskbar: an idle update must not open them over a film or a game. */
+  startMinimized?: boolean;
   icon: DesktopWindowIcon;
   isLinuxTransparent: boolean;
   isMac: boolean;
@@ -163,6 +168,7 @@ interface LoadUrlIntoWindowArgs {
 }
 
 interface CreateWindowOptionsArgs {
+  backgroundColor?: string;
   bounds: WindowBounds;
   icon: DesktopWindowIcon;
   isLinuxTransparent: boolean;
@@ -206,7 +212,9 @@ function createWindowOptions(
     ...(args.isLinuxFrameless ? { frame: false } : {}),
     ...(args.isLinuxTransparent
       ? { backgroundColor: "#00000000", transparent: true }
-      : {}),
+      : args.backgroundColor !== undefined
+        ? { backgroundColor: args.backgroundColor }
+        : {}),
     ...(args.isMac
       ? {
           frame: false,
@@ -256,7 +264,6 @@ export function applyRoute(url: string, route: string): string {
 }
 
 async function loadUrlIntoWindow(args: LoadUrlIntoWindowArgs): Promise<void> {
-  args.browserWindow.webContents.setZoomFactor(1);
   try {
     await args.browserWindow.loadURL(args.url);
   } catch (error) {
@@ -398,6 +405,7 @@ export function createDesktopWindowFactory(
       }
       const browserWindow = args.browserWindowCreator.create(
         createWindowOptions({
+          backgroundColor: args.backgroundColor?.(),
           bounds: restoredState.bounds,
           icon: args.icon,
           isLinuxTransparent: args.isLinuxTransparent,
@@ -416,18 +424,23 @@ export function createDesktopWindowFactory(
       activeWindows.set(stateKey, record);
       args.registerWindow?.(browserWindow);
 
-      // On macOS, maximize() and setFullScreen() also show a hidden window.
+      const minimized = args.startMinimized === true && restoreState === "restoring";
+      // maximize() and setFullScreen() also show a hidden window.
       if (restoredState.isMaximized && !args.hideWindows) {
-        browserWindow.maximize();
+        if (minimized) browserWindow.once("restore", () => browserWindow.maximize());
+        else browserWindow.maximize();
       }
-      if (restoredState.isFullScreen && !args.hideWindows) {
+      if (restoredState.isFullScreen && !args.hideWindows && !minimized) {
         browserWindow.setFullScreen(true);
       }
 
       browserWindow.once("ready-to-show", () => {
-        if (!args.hideWindows) {
-          browserWindow.show();
-        }
+        if (args.hideWindows) return;
+        if (minimized) {
+          // minimize() alone still takes the focus from whatever is on screen.
+          browserWindow.showInactive();
+          browserWindow.minimize();
+        } else browserWindow.show();
       });
       const scheduleIfNormal = () => {
         if (!browserWindow.isMinimized()) {
@@ -463,9 +476,9 @@ export function createDesktopWindowFactory(
         if (args.isQuitting() || restoreState !== "idle") {
           return;
         }
-        // Snapshot the last open window before destruction: on Linux/Windows closing it
-        // triggers app.quit() after `closed` (when activeWindows is empty), and on macOS
-        // reopening from the Dock should reuse its geometry.
+        // Snapshot the last open window before destruction: on Linux closing it triggers
+        // app.quit() after `closed` (when activeWindows is empty), and on macOS reopening
+        // from the Dock should reuse its geometry. Windows mostly just hides it.
         if (
           activeWindows.size === 1 &&
           activeWindows.get(stateKey) === record

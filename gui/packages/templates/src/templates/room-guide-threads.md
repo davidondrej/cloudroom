@@ -43,6 +43,8 @@ Spawning:
     --request-id <id>              Stable creation ID; after an unanswered spawn, re-run with it to get that thread, not a duplicate
     --service-tier <tier>          Service tier: fast, default
     --permission-mode <mode>       Permission mode: accept-edits, auto, or full
+    --experiment                   A Cloud thread that reads the code but can't ship it: no GitHub login, .env files, API keys or computer
+    --mcp <servers>                MCP servers for this thread: none, all, or comma-separated names (overrides project MCP settings)
     --plan                         Send the prompt as the provider's /plan action (plan first, execute after approval)
     --section <id>                 Create the thread in a section
     --visibility <visibility>      visible or hidden; a child inherits its parent by default
@@ -61,7 +63,13 @@ Spawning:
   --base-branch BRANCH starts it from that pushed GitHub branch. Native
   environment options, worktrees, scheduling, and forks remain unsupported.
   A Local parent's Cloud child gets its own sandbox and reports back like a Local
-  child. It starts from GitHub, so push work it needs first.
+  child. It starts with a copy of the parent's folder, uncommitted changes
+  included. `room-cli thread take THREAD` merges its edits into that folder,
+  which it saves first. With --base-branch or --secrets, or when that folder
+  has no Git commits, it starts from GitHub instead and shares work there.
+  --experiment starts it from GitHub too, as plain files. It keeps only the login
+  of its own agent. Hand it a key with --secrets KEY. Read what it changed with
+  `room-cli thread show THREAD --git-diff`. It can't fork, move or switch agent.
   An idle status does not prove a queued message completed; verify its output.
 
   Execution defaults resolve from explicit flags, live parent execution, and
@@ -483,7 +491,7 @@ Lifecycle:
   `room-cli cloud retry-start <id>`; otherwise check `thread show` and
   `thread output` first, and send a follow-up only if work is really unfinished.
 
-  room-cli thread archive [ids...]               Archive a thread (and children/hidden forks), or several at once
+  room-cli thread archive [ids...]               Archive a thread and stop everything under it (children, hidden forks), or several at once
     --self                                 Archive current thread
 
   `thread stop` preserves the thread history, metadata, environment, and future

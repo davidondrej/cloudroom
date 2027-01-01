@@ -1,6 +1,6 @@
 import { useCallback } from "react";
 import type { ThreadTimelineResponse, TimelineRow } from "@cloudroom/server-contract";
-import type { PromptDraftState } from "@cloudroom/client-core";
+import { withoutLoopNote, type PromptDraftState } from "@cloudroom/client-core";
 import { appToast } from "@/components/ui/app-toast";
 import { threadTimelineQueryKey } from "@/hooks/queries/query-keys";
 import { appQueryClient } from "@/lib/net/app-query";
@@ -21,7 +21,7 @@ export function findLastAssistantMessageText(
       row.role === "assistant" &&
       row.text.trim().length > 0
     ) {
-      return row.text;
+      return withoutLoopNote(row.text);
     }
   }
   return null;

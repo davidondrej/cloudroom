@@ -23,6 +23,7 @@ import type {
   ListModelsArgs,
 } from "../types.js";
 import {
+  modelListRpcTimeoutMs,
   requireRequestCommandPlan,
   resolveProviderProcessKey,
 } from "./provider-policy.js";
@@ -68,6 +69,7 @@ export class RuntimeProviderMaintenance {
       message: plan,
       proc,
       resultSchema: ignoredJsonRpcResultSchema,
+      timeoutMs: modelListRpcTimeoutMs(providerId),
     });
     const { warnings, ...models } =
       proc.adapter.parseModelListResult(rawResult);

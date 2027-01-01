@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useAtom, type WritableAtom } from "jotai";
 import { Button } from "@cloudroom/shared-ui/button";
 import { COARSE_POINTER_ICON_SIZE_CLASS } from "@cloudroom/shared-ui/coarse-pointer-sizing";
+import { useConfirm } from "@cloudroom/shared-ui/confirm-dialog";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -35,6 +36,7 @@ import {
   projectNudgeConfidenceAtom,
 } from "@/components/promptbox/ProjectNudge";
 import { reviewOffersEnabledAtom } from "@/components/promptbox/ReviewOffer";
+import { appToast } from "@/components/ui/app-toast";
 import { useCloudroomAccount, useSetDeepapi } from "@/hooks/queries/cloudroom-queries";
 import { sdk } from "@/lib/net/sdk";
 import { createSyncedPreferenceAtom } from "@/lib/settings/synced";
@@ -364,25 +366,77 @@ export function SmartSearchSettingsSection() {
  *  is the same on every computer. Hidden while signed out, before the website offers it, or when this computer uses its
  *  own DeepAPI setup. */
 export function DeepapiSettingsSection() {
-  const enabled = useCloudroomAccount().data?.deepapi?.enabled;
+  const account = useCloudroomAccount().data;
   const save = useSetDeepapi();
-  if (enabled === undefined) return null;
+  const { ask, popup } = useConfirm();
+  if (!account?.deepapi) return null;
+  const { enabled, capPercent } = account.deepapi;
+  // The website's rule (DAILY_CAP_MIN_PLAN in web/lib/deepapi.ts): Free counts as 25,000 credits.
+  const plan = account.planUsage && Math.max(account.planUsage.creditsLimit, 25_000);
+  const caps = [...new Set([10, 25, 50, capPercent || 10])].sort((a, b) => a - b).map((percent) => ({
+    value: String(percent),
+    label: plan
+      ? `${Math.floor((plan * percent) / 100).toLocaleString("en-US")} credits (${percent}%)`
+      : `${percent}% of your plan`,
+  }));
+  const replace = async () => {
+    const sure = await ask({
+      title: "Replace your DeepAPI key?",
+      description: "Cloud threads already running can't use DeepAPI until they sleep and wake. Your other computers get the new key within 30 minutes.",
+      confirmLabel: "Replace key",
+    });
+    if (sure) save.mutate({ replace: true }, { onSuccess: () => appToast.success("DeepAPI key replaced") });
+  };
   return (
     <SettingsSection
       title="DeepAPI"
       description="Your agents search the web, research, and scrape pages with DeepAPI. No DeepAPI account needed."
     >
-      <SettingsWithControl
-        label="Pay with Cloud Credits"
-        description="Turn off to block DeepAPI spending across all your threads and clear your search preference."
-      >
-        <Switch
-          aria-label="Pay with Cloud Credits"
-          checked={enabled}
-          disabled={save.isPending}
-          onCheckedChange={(next) => save.mutate(next)}
-        />
-      </SettingsWithControl>
+      <div className="space-y-4">
+        <SettingsWithControl
+          label="Pay with Cloud Credits"
+          description="Turn off to block DeepAPI spending across all your threads and clear your DeepAPI answers."
+        >
+          <Switch
+            aria-label="Pay with Cloud Credits"
+            checked={enabled}
+            disabled={save.isPending}
+            onCheckedChange={(next) => save.mutate({ enabled: next })}
+          />
+        </SettingsWithControl>
+        {enabled && capPercent !== undefined && (
+          <SettingsWithControl
+            label="Daily limit"
+            description="DeepAPI stops for the day once it uses this much of your plan's monthly credits. Starts again at midnight UTC."
+          >
+            <SettingsDropdown
+              label="Daily limit"
+              options={[...caps, { value: "0", label: "No limit" }]}
+              selected={String(capPercent)}
+              disabled={save.isPending}
+              onSelect={(next) => save.mutate({ capPercent: Number(next) })}
+            />
+          </SettingsWithControl>
+        )}
+        {enabled && (
+          <SettingsWithControl
+            label="DeepAPI key"
+            description="Leaked? Get a new one. The old one stops working right away."
+          >
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              aria-label="Replace DeepAPI key"
+              disabled={save.isPending}
+              onClick={() => void replace()}
+            >
+              Replace
+            </Button>
+          </SettingsWithControl>
+        )}
+        {popup}
+      </div>
     </SettingsSection>
   );
 }
@@ -547,7 +601,7 @@ export function FeaturePromptsSettingsSection() {
         />
         <FeaturePrompt
           label="Prompt suggestions"
-          description="How Cloudroom guesses your next message. Suggestions stay at 12 words or less. Clear the box to restore the default."
+          description="How Cloudroom guesses your next message. Suggestions stay at 14 words or less. Clear the box to restore the default."
           ariaLabel="Prompt suggestions prompt"
           className="min-h-[420px] text-sm"
           defaultValue={DEFAULT_PROMPT_SUGGESTION_PROMPT}

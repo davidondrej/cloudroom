@@ -60,7 +60,7 @@ import {
 import { AutomationMetadataItem } from "./metadata.js";
 import { failurePause, type FailurePause } from "./lib/paused.js";
 import { cloudLoginTitle } from "@cloudroom/domain/cloud-login";
-import { loginOf, reconnect, useReconnectState } from "./paused-notice.js";
+import { loginOf, reconnect, useFixThread, useReconnectState } from "./paused-notice.js";
 import {
   LoopTemplatesView,
   type LoopTemplatesState,
@@ -972,9 +972,11 @@ export type FixLoopTarget = {
 
 type PausedCardActions = FailurePause & {
   repair?: ReturnType<NonNullable<LoopTemplatesState["repair"]>>;
-  onResume: () => void;
+  onResume: () => void | Promise<void>;
+  onTurnOff: () => void;
   onFix?: () => void;
   fixing?: boolean;
+  onUpgrade?: () => void;
 };
 
 function LoopCard({
@@ -1008,7 +1010,7 @@ function LoopCard({
   actions?: ReactNode;
   toggle: ReactNode;
   onOpen: () => void;
-  /** Its own failures paused it: the card shows its name, full-width error, and Resume / Fix (or Reconnect). */
+  /** Its own failures paused it: the card shows its name, full-width error, Turn off, and Resume / Fix (or Reconnect). */
   paused?: PausedCardActions;
 }) {
   if (paused) {
@@ -1090,7 +1092,9 @@ function LoopCard({
 }
 
 /** A paused loop (Design 1, David 2026-11-27): name, full-width 2-line error, and footer actions. A loop Cloud refused
- *  for an agent's login keeps Reconnect; every other paused loop shows quiet Resume and lime Fix. */
+ *  for an agent's login keeps Reconnect, and one a plan limit holds opens billing (never in the iPhone and Android app);
+ *  every other paused loop shows quiet Resume and lime Fix, which leads to its thread once that is open. Turn off is on all
+ *  of them. */
 function PausedLoopCard({
   name,
   cloud,
@@ -1107,6 +1111,8 @@ function PausedLoopCard({
   const login = loginOf({ kind: cloud ? "cloud" : "local", reason: paused.reason });
   const { waiting, code, error } = useReconnectState(login);
   const [switching, setSwitching] = useState(false);
+  const [trying, setTrying] = useState(false);
+  const fix = useFixThread(name);
   // The line under the name: a device code to enter, why the last Reconnect failed, or why the loop paused.
   const line = waiting && code ? `Enter code ${code} on OpenAI's page` : error ?? (login ? cloudLoginTitle(login) : paused.reason);
   const button =
@@ -1139,6 +1145,14 @@ function PausedLoopCard({
         {line}
       </p>
       <div className="mt-auto flex items-center justify-end gap-2 pt-3">
+        <button
+          type="button"
+          disabled={trying}
+          onClick={paused.onTurnOff}
+          className="relative mr-auto cursor-pointer text-xs font-medium text-muted-foreground hover:text-foreground disabled:cursor-default disabled:opacity-60"
+        >
+          Turn off
+        </button>
         {paused.repair && (
           <button type="button" disabled={switching || waiting} className={quietButton}
             onClick={() => {
@@ -1148,7 +1162,13 @@ function PausedLoopCard({
             {switching ? "Starting…" : paused.repair.label}
           </button>
         )}
-        {login ? (
+        {paused.billing ? (
+          "cloudroomNative" in window ? null : (
+            <button type="button" onClick={paused.onUpgrade} className={button}>
+              {paused.billing}
+            </button>
+          )
+        ) : login ? (
           <button type="button" disabled={waiting || switching} onClick={() => reconnect(login)} className={button}>
             {waiting ? (
               <>
@@ -1161,11 +1181,23 @@ function PausedLoopCard({
           </button>
         ) : (
           <>
-            <button type="button" onClick={paused.onResume} className={paused.onFix ? quietButton : button}>
+            <button
+              type="button"
+              disabled={trying}
+              onClick={() => {
+                setTrying(true);
+                void Promise.resolve(paused.onResume()).finally(() => setTrying(false));
+              }}
+              className={paused.onFix ? quietButton : button}
+            >
               <Icon name="Play" className="size-2.5 fill-current" aria-hidden />
-              Resume
+              {trying ? "Trying…" : "Resume"}
             </button>
-            {paused.onFix ? (
+            {fix ? (
+              <button type="button" onClick={fix.open} className={fix.working ? quietButton : button}>
+                {fix.label}
+              </button>
+            ) : paused.onFix ? (
               <button type="button" disabled={paused.fixing} onClick={paused.onFix} className={button}>
                 {paused.fixing ? "Starting…" : "Fix"}
               </button>
@@ -1222,7 +1254,7 @@ export function OverviewRow({
   const lifecycleLocked = !oneShotLifecycleAllowsToggle(oneShotLifecycle);
   const setEnabled = (enabled: boolean) => {
     setTogglePending(true);
-    void onEnabledChange(enabled, route).finally(() =>
+    return onEnabledChange(enabled, route).finally(() =>
       setTogglePending(false),
     );
   };
@@ -1236,6 +1268,7 @@ export function OverviewRow({
           ? {
               ...paused,
               onResume: () => setEnabled(true),
+              onTurnOff: () => void setEnabled(false),
               ...(onFix ? { onFix, fixing } : {}),
             }
           : undefined
@@ -1327,6 +1360,8 @@ export function CloudAutomationRow({
           ? {
               ...paused,
               onResume: () => actions.onEnabledChange(automation, true),
+              onTurnOff: () => void actions.onEnabledChange(automation, false),
+              onUpgrade: actions.onUpgrade,
               ...(onFix ? { onFix, fixing } : {}),
             }
           : undefined
@@ -1871,7 +1906,8 @@ export function AutomationOverviewView({
         }
       : {}),
   });
-  // Loops their own failures paused leave Off for the Paused group above P1, with the same rule as the sidebar label.
+  // Loops their own failures paused leave Off for the Paused group above P1, with the same rule as the sidebar label. Cloud
+  // loops a plan limit holds sit there too.
   const localPause = (automation: OverviewEntry["automation"]) =>
     "problem" in automation
       ? null
@@ -2097,7 +2133,7 @@ export function AutomationOverviewView({
             runs={history.get(cloudKey(automation))}
             report={reports.get(cloudKey(automation)) ?? null}
             paused={pause && { ...pause, repair: templates?.repair?.(automation) }}
-            {...(pause && onFixLoop
+            {...(pause && !pause.billing && onFixLoop
               ? {
                   onFix: () =>
                     onFixLoop({
@@ -2196,7 +2232,10 @@ export function AutomationOverviewView({
         "problem" in entry.automation ? [] : [entry.automation],
       );
       const activeCloud = visibleCloud.filter(
-        (automation) => automation.enabled && inScope(automation.project_id),
+        (automation) =>
+          automation.enabled &&
+          !cloudPause(automation) &&
+          inScope(automation.project_id),
       );
       const activeRest = [
         ...activeEntries
@@ -2519,7 +2558,7 @@ export function AutomationOverviewView({
           priority={cloudPriority(openCloud)}
           onPriorityChange={(priority) => setCloudPriority(openCloud, priority)}
           actions={cloud.actions}
-          {...(cloudPause(openCloud) && onFixLoop
+          {...(cloudPause(openCloud) && !cloudPause(openCloud)?.billing && onFixLoop
             ? {
                 onFix: () => {
                   const pause = cloudPause(openCloud);

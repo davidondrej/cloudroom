@@ -2,7 +2,7 @@ import { useId, useState } from "react";
 import { Link } from "react-router";
 import type { SystemUsageAnalyticsResponse } from "@cloudroom/server-contract";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { COLORS, REST, RangeToggle, UsageSection, dayText, dayTicks, short, sum } from "@/components/settings/UsageSection";
+import { COLORS, REST, RangeToggle, UsageSection, change, dayText, dayTicks, short, sum } from "@/components/settings/UsageSection";
 import { useUsageAnalytics } from "@/hooks/queries/system-queries";
 import { getThreadRoutePath } from "@cloudroom/client-core";
 
@@ -55,12 +55,11 @@ function allot(values: number[], unit: number) {
   return dots;
 }
 
-/** Up or down against the range before: "↑ 4.5×", "↓ 11%". */
 function Change({ now, before, days }: { now: number; before: number; days: number }) {
-  const ratio = now / before, up = ratio >= 1;
+  const up = now >= before;
   return (
     <span title={`Compared with the ${days} days before`} className={cn("rounded-full px-2.5 py-1 font-mono text-[11px] whitespace-nowrap tabular-nums", up ? "bg-primary/12 text-primary-text" : "bg-foreground/8 text-muted-foreground")}>
-      {up ? "↑" : "↓"} {ratio >= 2 ? `${ratio.toFixed(1)}×` : `${Math.abs(Math.round((ratio - 1) * 100))}%`}
+      {change(now, before)}
     </span>
   );
 }

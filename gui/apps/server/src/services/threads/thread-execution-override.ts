@@ -304,7 +304,7 @@ export async function recoverThreadModelOverride(
   });
 }
 
-/** A message's model must be offered too, read in the thread's folder as a create's is (#3815). An override PATCH
+/** A message's model must be offered too, read in the thread's folder (#3815). An override PATCH
  *  checked, or the last turn's model, is not new, so a send that keeps the model reads no catalog. Returns the payload
  *  to send: the old agent's model after a switch drops with its effort, so the switch's saved ones run (#3315). */
 export async function requireOfferedMessageModel<
@@ -336,6 +336,7 @@ export async function requireOfferedMessageModel<
       hostId,
       providerId: thread.providerId,
       requiredModel: model,
+      agentRunsHere: true,
     }),
   );
   if (unoffered === null) return payload;
@@ -383,6 +384,8 @@ async function loadThreadProviderModels(
         : {}),
     },
     requiredModel,
+    // The thread's own agent, or a switch's target after its access check.
+    true,
   ).catch((error: unknown) => {
     throw isHostUnavailableApiError(error)
       ? modelCatalogUnavailable(deps, thread.providerId, null)

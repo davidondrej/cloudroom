@@ -1,7 +1,10 @@
+import * as fs from "node:fs";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, join, relative, resolve } from "node:path";
 import { afterAll, afterEach, beforeEach, expect, it, vi } from "vitest";
+
+vi.mock("node:fs", async (original) => ({ ...(await original<typeof fs>()) }));
 
 const originalPlatform = process.platform;
 Object.defineProperty(process, "platform", {
@@ -38,6 +41,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.restoreAllMocks();
   vi.unstubAllEnvs();
   rmSync(root, { recursive: true, force: true });
 });
@@ -82,6 +86,20 @@ it("runs a JS-target shim as node plus its script: the node.exe beside it, else 
     command: join(npm, "node.exe"),
     args: [script],
   });
+});
+
+it("unwraps cmd-shim 9's pi.cmd but leaves a wrapper with extra Node arguments alone", () => {
+  const shim = PI_CMD.replace("  SET PATHEXT=%PATHEXT:;.JS;=;%\r\n", "")
+    .replace('"%_prog%"', 'set PATHEXT=%PATHEXT:;.JS;=;% & "%_prog%"');
+  const npm = dir({ "pi.cmd": shim, "node.exe": "" });
+  const request = { command: "pi", args: ["--mode", "rpc"] };
+  const resolvePi = () => resolveWindowsShim({ ...request, env: { PATH: npm } });
+  expect(resolvePi()).toEqual({
+    command: join(npm, "node.exe"),
+    args: [join(npm, "node_modules", "@earendil-works", "pi-coding-agent", "dist", "bundle", "cli.js"), ...request.args],
+  });
+  writeFileSync(join(npm, "pi.cmd"), shim.replace('"%_prog%"  ', '"%_prog%" --require ./bootstrap.cjs '));
+  expect(resolvePi()).toEqual(request);
 });
 
 // `\dir` and `C:dir` resolve against the working folder's drive, so they never count; a POSIX host can't express them.
@@ -270,6 +288,31 @@ it("skips npm's claude.cmd when it runs the unfinished Claude stub (#1148)", () 
       PATHEXT: ".exe;.cmd",
     }),
   ).toBe(join(native, "claude.exe"));
+});
+
+it("finds Hermes in WindowsApps off PATH but prefers its own install (#5140)", () => {
+  const env = { PATH: "", USERPROFILE: root, LOCALAPPDATA: root };
+  const apps = join(root, "Microsoft", "WindowsApps");
+  mkdirSync(apps, { recursive: true });
+  const alias = join(apps, "hermes.exe");
+  writeFileSync(alias, "", { mode: 0o755 });
+  expect(findCliExecutable("hermes", env)).toBe(alias);
+
+  const target = join(root, "store-hermes.exe");
+  const stat = fs.statSync;
+  vi.spyOn(fs, "statSync").mockImplementation((path) => {
+    if (path === alias) throw Object.assign(new Error(), { code: "EACCES" });
+    return stat(path);
+  });
+  vi.spyOn(fs, "readlinkSync").mockReturnValue(target);
+  expect(findCliExecutable("hermes", env)).toBeNull();
+  writeFileSync(target, "", { mode: 0o755 });
+  expect(findCliExecutable("hermes", env)).toBe(alias);
+
+  const bin = join(root, "hermes", "bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "hermes.exe"), "", { mode: 0o755 });
+  expect(findCliExecutable("hermes", env)).toBe(join(bin, "hermes.exe"));
 });
 
 it("finds Grok (#1256), Cursor (#1709), Hermes (#2715), and Antigravity (#3961) in their own folders off PATH", () => {

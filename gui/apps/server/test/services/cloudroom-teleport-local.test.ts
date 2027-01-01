@@ -1,10 +1,12 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import * as fs from "node:fs/promises";
 import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { pathToFileURL } from "node:url";
-import { dirname, join, sep } from "node:path";
+import { gunzipSync } from "node:zlib";
+import { dirname, join, parse, sep } from "node:path";
 import { expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { ApiError } from "../../src/errors.js";
@@ -17,6 +19,7 @@ import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import { seedHost, seedPrimaryHost, seedThreadFixture, seedTurnStarted } from "../helpers/seed.js";
 import { withTestHarness } from "../helpers/test-app.js";
 import { checksOutCrlf, repoPlace } from "../../src/services/cloudroom/project-copy.js";
+import { binding } from "../../src/services/cloudroom/store.js";
 import { landForkCode, sourceCode } from "../../src/services/cloudroom/fork.js";
 import {
   allowance,
@@ -26,6 +29,7 @@ import {
   codexLineage,
   conversationParser,
   download,
+  fetchBundle,
   localCommits,
   packChangesCommand,
   saveCloudImages,
@@ -39,6 +43,52 @@ import {
 vi.mock("node:fs/promises", async (importOriginal) => {
   const fs = await importOriginal<typeof import("node:fs/promises")>();
   return { ...fs, realpath: async (path: string) => (await fs.realpath(path)).replace(/\/GI7F2A~1$/, "/.git") };
+});
+
+// Only this checkout's origin fetch times out. Git still checks and installs the actual bundles.
+const slowCheckout = join(tmpdir(), "teleport-fetch-");
+let originFetchError: Error = Object.assign(new Error("timeout"), { killed: true, signal: "SIGTERM" });
+vi.mock("node:child_process", async (importOriginal) => {
+  const cp = await importOriginal<typeof import("node:child_process")>();
+  const { promisify } = await import("node:util");
+  const exec = promisify(cp.execFile);
+  return { ...cp, execFile: Object.assign(cp.execFile.bind(null), {
+    [promisify.custom]: (file: string, args: string[], options: object) =>
+      file === "git" && args.includes("fetch") && args.at(-1) === "origin" && args.some(arg => arg.startsWith(slowCheckout))
+        ? Promise.reject(originFetchError)
+        : exec(file, args, options),
+  }) };
+});
+
+it("reports an origin fetch timeout only if the full Cloud bundle cannot recover", async () => {
+  const root = await mkdtemp(slowCheckout);
+  const git = (...args: string[]) => execFileSync("git", ["-C", root, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args]);
+  try {
+    git("init", "-q");
+    git("commit", "-q", "--allow-empty", "-m", "base");
+    git("commit", "-q", "--allow-empty", "-m", "change");
+    git("bundle", "create", "thin.bundle", "HEAD", "^HEAD~");
+    git("bundle", "create", "full.bundle", "HEAD");
+    git("init", "-q", "local");
+    const copy = (full?: () => Promise<Buffer>) => fetchBundle(join(root, "local"), "HEAD:refs/heads/copy",
+      { data: readFileSync(join(root, "thin.bundle")), origin: "", full }, "teleport_unavailable", root);
+    originFetchError = Object.assign(new Error("timeout"), { killed: true, signal: "SIGTERM" });
+    await expect(copy(async () => { throw new Error("pack failed"); })).rejects.toMatchObject({
+      status: 409, body: { code: "teleport_unavailable", message: expect.stringContaining("git fetch origin timed out") },
+    });
+    // Windows kills timed-out processes without a POSIX signal; large repos can also hit the full-bundle size cap.
+    originFetchError = Object.assign(new Error("timeout"), { killed: true, signal: null, code: 1 });
+    await expect(copy(async () => { throw new ApiError(413, "cloud_file_too_large", "too big"); })).rejects.toMatchObject({
+      status: 409, body: { code: "teleport_unavailable", message: expect.stringContaining("git fetch origin timed out") },
+    });
+    originFetchError = Object.assign(new Error("maxBuffer"), { killed: true, signal: "SIGTERM", code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" });
+    await expect(copy(async () => { throw new Error("pack failed"); })).rejects.toMatchObject({
+      status: 409, body: { code: "teleport_unavailable", message: expect.stringContaining("git fetch failed") },
+    });
+    originFetchError = Object.assign(new Error("timeout"), { killed: true, signal: "SIGTERM" });
+    await copy(async () => readFileSync(join(root, "full.bundle")));
+    expect(git("-C", "local", "rev-parse", "copy")).toEqual(git("rev-parse", "HEAD"));
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 it("Teleport to Local never overwrites Mac work and never writes into .git", async () => {
@@ -73,6 +123,37 @@ it("Teleport to Local never overwrites Mac work and never writes into .git", asy
     expect([read(".cloudroom/teleport/run/main.txt"), read(".cloudroom/teleport/run/wip.txt")]).toEqual(["cloud", "cloud"]);
     expect(existsSync(join(root, ".git/hooks/pre-commit"))).toBe(false);
   } finally {
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+it("Teleport to Local copies top-level and nested files at a drive root and keeps local edits", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "cloudroom-teleport-drive-"));
+  const root = join(temp, "local");
+  // Resolve the project as the volume root, but keep all writes in the temporary folder.
+  const realpath = vi.spyOn(fs, "realpath").mockResolvedValueOnce(parse(temp).root);
+  const makeDir = fs.mkdir;
+  const dirs = vi.spyOn(fs, "mkdir").mockImplementation(async (path, options) => {
+    if (path === root) throw Object.assign(new Error("Cannot mkdir a Windows drive root"), { code: "EPERM" });
+    return makeDir(path, options);
+  });
+  try {
+    mkdirSync(join(root, ".cloudroom"), { recursive: true });
+    mkdirSync(join(root, "docs"));
+    mkdirSync(join(temp, "docs"));
+    writeFileSync(join(temp, "docs/new.txt"), "cloud");
+    writeFileSync(join(temp, "README.md"), "cloud");
+    writeFileSync(join(temp, "edited.txt"), "cloud");
+    writeFileSync(join(root, "edited.txt"), "local");
+    const archive = execFileSync(tarCommand(), ["-czf", "-", "-C", temp, "docs/new.txt", "README.md", "edited.txt"]);
+    expect(await applyChanges(root, archive, "run", null, temp)).toEqual(["edited.txt"]);
+    expect(readFileSync(join(root, "README.md"), "utf8")).toBe("cloud");
+    expect(readFileSync(join(root, "docs/new.txt"), "utf8")).toBe("cloud");
+    expect(readFileSync(join(root, "edited.txt"), "utf8")).toBe("local");
+    expect(readFileSync(join(root, ".cloudroom/teleport/run/edited.txt"), "utf8")).toBe("cloud");
+  } finally {
+    dirs.mockRestore();
+    realpath.mockRestore();
     rmSync(temp, { recursive: true, force: true });
   }
 });
@@ -141,6 +222,27 @@ function localCloud(home: string, workspace = home) {
     sessionWorkspace: async () => ({ path: workspace, branch: null, head: null }),
   } as unknown as CloudroomClient;
 }
+
+it.skipIf(process.platform !== "linux")("Teleport suggests .gitignore for oversized changes only when Git lists the files", async () => {
+  const home = await mkdtemp(join(tmpdir(), "teleport-size-"));
+  try {
+    const workspace = join(home, "project");
+    await mkdir(workspace);
+    await writeFile(join(workspace, "large.bin"), Buffer.alloc(2 * 1024 ** 2));
+    await writeFile(join(workspace, ".gitignore"), "large.bin\n");
+    const copy = () => cloudChanges(localCloud(home), workspace, null, Date.now(), 1);
+    await expect(copy()).rejects.toMatchObject({
+      body: { code: "cloud_changes_too_large", message: expect.not.stringContaining("add them to .gitignore") },
+    });
+
+    execFileSync("git", ["init", "-q", workspace]);
+    execFileSync("git", ["-C", workspace, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base"]);
+    await writeFile(join(workspace, ".gitignore"), "");
+    await expect(copy()).rejects.toThrow("add them to .gitignore");
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
 
 it.skipIf(process.platform !== "linux")("Teleport removes its archive when the pack response is lost", async () => {
   const home = await mkdtemp(join(tmpdir(), "teleport-lost-response-"));
@@ -387,6 +489,58 @@ it.skipIf(process.platform !== "linux")("A Windows Teleport refuses a link out o
   } finally {
     Object.defineProperty(process, "platform", platform);
     await rm(home, { recursive: true, force: true });
+  }
+});
+
+it.skipIf(process.platform !== "linux")("Mac Teleport skips absorbed AppleDouble metadata but copies real ._ files", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "cloudroom-teleport-mac-"));
+  const root = join(temp, "local");
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  try {
+    mkdirSync(root);
+    mkdirSync(join(temp, "docs"));
+    const files = ["docs/note", "docs/._note", "docs/._.", "docs/draft", "docs/._draft"];
+    for (const file of files) writeFileSync(join(temp, file), file);
+    const archive = execFileSync("tar", ["-czf", "-", "-C", temp, ...files]);
+    // macOS tar can list sidecars but fold them into the file and folder on extraction.
+    writeFileSync(join(temp, "tar"), `#!/bin/sh
+if [ "$1" = -xzf ]; then set -- "$@" --exclude=docs/._note --exclude=docs/._.; fi
+exec /usr/bin/tar "$@"
+`, { mode: 0o755 });
+    vi.stubEnv("PATH", temp + ":" + process.env.PATH);
+    Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+    await applyChanges(root, archive, "run", null, temp);
+    expect(readFileSync(join(root, "docs/note"), "utf8")).toBe("docs/note");
+    expect(readFileSync(join(root, "docs/._draft"), "utf8")).toBe("docs/._draft");
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+    vi.unstubAllEnvs();
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
+it.skipIf(process.platform !== "linux")("Windows Teleport preserves UTF-8 filenames despite tar escapes and rejects duplicate entries", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "cloudroom-teleport-locale-"));
+  const root = join(temp, "local"), name = "docs/中文.md";
+  try {
+    mkdirSync(root);
+    mkdirSync(join(temp, "docs"));
+    writeFileSync(join(temp, name), "cloud");
+    // GNU tar in the C locale prints octal escapes even though extraction preserves the name.
+    vi.stubEnv("LC_ALL", "C");
+    const pack = (...files: string[]) => execFileSync("bash", ["-c", packChangesCommand("-", true)], { cwd: temp, input: files.join("\0") + "\0" });
+    const archive = pack(name);
+    // Windows tar needs the UTF-8 PAX path to extract the file under its original name.
+    expect(gunzipSync(archive).includes(" path=" + name + "\n")).toBe(true);
+    await applyChanges(root, archive, "run", null, temp);
+    expect(readFileSync(join(root, name), "utf8")).toBe("cloud");
+    await expect(applyChanges(root, pack(name, name), "twins", null, temp)).rejects.toThrow("are the same file");
+    // Windows tar would rename this to what_.md and could overwrite a different file.
+    writeFileSync(join(temp, "what?.md"), "other");
+    expect(() => pack(name, "what?.md")).toThrow("what?.md");
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(temp, { recursive: true, force: true });
   }
 });
 
@@ -649,21 +803,34 @@ it.skipIf(process.platform !== "linux").each(["process_lost", "failed"])("rescue
     });
     const service = cloudroom(deps);
     vi.spyOn(service, "teleportClient").mockResolvedValue(client);
-    vi.spyOn(service, "freezeForTeleport").mockResolvedValue({ id: "move", check: vi.fn(), end: vi.fn() });
+    const frozen = { id: "move", check: vi.fn(), end: vi.fn() };
+    const freeze = vi.spyOn(service, "freezeForTeleport").mockResolvedValue(frozen);
     const gone = new CloudroomError("Cloudroom rejected the request (HTTP 409): process unavailable; history does not restore execution", 409);
     vi.spyOn(service, "control").mockRejectedValue(Object.assign(new ApiError(409, "cloudroom_unavailable", gone.message), { cause: gone }));
+    const signedIn = { website: "http://127.0.0.1:1", userId: "acct", token: "t" };
+    const account = vi.spyOn(service.sandboxes, "account").mockResolvedValue(signedIn);
+    const markLocal = vi.spyOn(service.sandboxes, "markLocal").mockResolvedValue(true);
+    const recheck = vi.spyOn(service.sandboxes, "recheckReach");
     const move = () => harness.app.request(`/api/v1/cloudroom/threads/${thread.id}/teleport`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "local" }) });
     vi.stubEnv("ROOM_PI_BRIDGE_SESSION_DIR", folder);
     try {
       expect((await move()).status).toBe(409);
       expect((await move()).status).toBe(409);
+      // Another account signed in mid-move: the move can't be saved under the first, so it stays in Cloud (#5304).
+      freeze.mockImplementationOnce(async () => { account.mockResolvedValue({ ...signedIn, userId: "other" }); return frozen; });
+      expect(await (await move()).json()).toMatchObject({ code: "teleport_unavailable" });
+      account.mockResolvedValue(signedIn);
       expect(client.close).not.toHaveBeenCalled();
       expect(getThread(db, thread.id)?.executionTarget).toBe("cloud");
+      expect(binding(db, thread.id)?.sessionId).toBe("cr_pi");
       const result = await move();
       expect(result.status, await result.text()).toBe(200);
       expect(JSON.parse(readFileSync(join(folder, "native.jsonl"), "utf8"))).toMatchObject({ id: "native", cwd: folder });
       expect(getThread(db, thread.id)).toMatchObject({ executionTarget: "local", status: "idle" });
+      // Asked by the landing itself, not by its send, which can wait behind another move (#5871).
+      expect(recheck).toHaveBeenCalledOnce();
       expect(client.close).toHaveBeenCalledWith("cr_pi", expect.any(String), "move");
+      await vi.waitFor(() => expect(markLocal).toHaveBeenCalledWith(thread.id, "cr_pi", "acct"));
     } finally {
       vi.unstubAllEnvs();
     }

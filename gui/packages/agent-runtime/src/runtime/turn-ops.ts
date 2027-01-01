@@ -154,7 +154,10 @@ export class RuntimeTurnOps {
           contributedEnv: prepared.contributedEnv,
           currentConfig: prepared.currentConfig,
           execOpts: args.options,
-          providerThreadId: prepared.providerThreadId,
+          // The bridge may have moved the thread to a new session during the turn (#568).
+          providerThreadId:
+            this.deps.store.identity.getProviderThreadId(args.threadId) ??
+            prepared.providerThreadId,
           resolved: prepared.resolvedEnv,
           threadId: args.threadId,
         });
@@ -242,7 +245,10 @@ export class RuntimeTurnOps {
           contributedEnv: prepared.contributedEnv,
           currentConfig: prepared.currentConfig,
           execOpts: args.options,
-          providerThreadId: prepared.providerThreadId,
+          // The bridge may have moved the thread to a new session during the turn (#568).
+          providerThreadId:
+            this.deps.store.identity.getProviderThreadId(args.threadId) ??
+            prepared.providerThreadId,
           resolved: prepared.resolvedEnv,
           threadId: args.threadId,
         });

@@ -128,6 +128,8 @@ try:
                     finish(text=proof)
                 elif text == 'child':
                     send({'type':'cloudroom_child_request','id':'fixture-child','tool_call_id':'child-tool','prompt':'hello'})
+                elif text == 'output-limit':
+                    finish('length', '')
                 elif text.startswith(('switch computer ', 'run computer ', 'moved computer ')):  # Core knows a session by its agent's process.
                     def call(method, path, body=None):
                         connection = http.client.HTTPConnection('localhost')

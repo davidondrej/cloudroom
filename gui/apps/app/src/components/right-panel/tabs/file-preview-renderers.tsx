@@ -11,6 +11,12 @@ import { useVirtualizer } from "@/lib/virtualizer";
 import { Button } from "@cloudroom/shared-ui/button";
 import { EmptyStatePanel } from "@cloudroom/shared-ui/empty-state";
 import { Icon } from "@cloudroom/shared-ui/icon";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+} from "@cloudroom/shared-ui/select";
 import type { FilePreviewLineRange } from "@cloudroom/client-core";
 import { SourceLoadingSkeleton } from "@/components/code/code-loading-skeletons";
 import { SourceCodeHost } from "@/components/code/SourceCodeHost";
@@ -19,6 +25,7 @@ import type { MarkdownLinkRouting } from "@/components/ui/markdown-link-routing.
 import { MarkdownPreview } from "@/components/ui/markdown-preview.js";
 import type { CodeOverflowMode } from "@/lib/diffs/worker-gate";
 import { formatFileSize } from "@/lib/format-file-size";
+import { readMediaErrorMessage } from "@/lib/net/http";
 import { AgentEditCursor } from "./agent-file-edit";
 import { useImageTabLightbox } from "./image-lightbox";
 import OfficeDocumentFrame, {
@@ -226,6 +233,51 @@ export function DownloadFallbackButton({
       Save to Downloads
     </Button>
   );
+}
+
+/** Loads a media file again from a new URL: the browser's media cache keeps old bytes per URL. */
+function MediaRetryButton({ onRetry }: { onRetry?: () => void }) {
+  if (!onRetry) return null;
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="sm"
+      className="mt-3 mr-2"
+      onClick={onRetry}
+    >
+      <Icon name="RotateCcw" aria-hidden />
+      Retry
+    </Button>
+  );
+}
+
+/** Reads the server's error message (such as a 413 file-size cap) when a media element fails to load. */
+function useMediaLoadError(url: string, fallback: string) {
+  const [failed, setFailed] = useState<{ url: string; message: string } | null>(
+    null,
+  );
+  const controllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => () => controllerRef.current?.abort(), [url]);
+
+  const onError = () => {
+    controllerRef.current?.abort();
+    const controller = new AbortController();
+    controllerRef.current = controller;
+    setFailed({ url, message: fallback });
+    void readMediaErrorMessage(url, fallback, controller.signal).then(
+      (message) => {
+        if (controller.signal.aborted) return;
+        setFailed({ url, message });
+      },
+    );
+  };
+
+  return {
+    errorMessage: failed?.url === url ? failed.message : null,
+    onError,
+  };
 }
 
 export function FilePreviewCode({
@@ -451,7 +503,10 @@ export function FilePreviewImage({
   onDownload?: (path: string) => void;
 }) {
   const [localOpen, setLocalOpen] = useState(false);
-  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const { errorMessage, onError } = useMediaLoadError(
+    url,
+    "Failed to load image.",
+  );
   const sharedLightbox = useImageTabLightbox();
 
   useLayoutEffect(() => {
@@ -460,9 +515,9 @@ export function FilePreviewImage({
     }
   }, [alt, sharedLightbox, url]);
 
-  if (failedUrl === url) {
+  if (errorMessage !== null) {
     return (
-      <FilePreviewMessage message="Failed to load image." role="alert">
+      <FilePreviewMessage message={errorMessage} role="alert">
         <DownloadFallbackButton path={path} onDownload={onDownload} />
       </FilePreviewMessage>
     );
@@ -483,10 +538,11 @@ export function FilePreviewImage({
         }}
       >
         <img
+          data-streamer-mode-hide="Picture"
           src={url}
           alt={alt}
           className="mx-auto block h-auto max-w-full"
-          onError={() => setFailedUrl(url)}
+          onError={onError}
         />
       </button>
       {sharedLightbox === null ? (
@@ -516,18 +572,24 @@ export function FilePreviewAudio({
   path,
   sizeBytes,
   onDownload,
+  onRetry,
 }: {
   url: string;
   path: string;
   sizeBytes: number | null;
   onDownload?: (path: string) => void;
+  onRetry?: () => void;
 }) {
   const [duration, setDuration] = useState<number | null>(null);
-  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const { errorMessage, onError } = useMediaLoadError(
+    url,
+    "Failed to load audio.",
+  );
 
-  if (failedUrl === url) {
+  if (errorMessage !== null) {
     return (
-      <FilePreviewMessage message="Failed to load audio." role="alert">
+      <FilePreviewMessage message={errorMessage} role="alert">
+        <MediaRetryButton onRetry={onRetry} />
         <DownloadFallbackButton path={path} onDownload={onDownload} />
       </FilePreviewMessage>
     );
@@ -550,7 +612,7 @@ export function FilePreviewAudio({
         controls
         preload="metadata"
         onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
-        onError={() => setFailedUrl(url)}
+        onError={onError}
       />
       <dl className="mt-5 grid grid-cols-[6rem_1fr] gap-y-2 text-sm">
         {meta.map(([label, value]) => (
@@ -564,33 +626,171 @@ export function FilePreviewAudio({
   );
 }
 
-const VIDEO_SPEEDS = [1, 1.5, 2];
+const VIDEO_SPEEDS = [
+  -2, -1.5, -1, -0.5, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3,
+];
+
+function formatVideoSpeed(speed: number): string {
+  return speed < 0 ? `−${Math.abs(speed)}×` : `${speed}×`;
+}
 
 export function FilePreviewVideo({
   url,
   title,
   path,
   onDownload,
+  onRetry,
 }: {
   url: string;
   title: string;
   path: string;
   onDownload?: (path: string) => void;
+  onRetry?: () => void;
 }) {
-  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const { errorMessage, onError } = useMediaLoadError(
+    url,
+    "Failed to load video.",
+  );
   const [speed, setSpeed] = useState(1);
+  const [reverseSession, setReverseSession] = useState<{
+    url: string;
+    active: boolean;
+  } | null>(null);
+  const reversing =
+    errorMessage === null &&
+    reverseSession?.url === url &&
+    reverseSession.active;
   const videoRef = useRef<HTMLVideoElement>(null);
-  const jump = (seconds: number) => {
-    if (videoRef.current) videoRef.current.currentTime += seconds;
-  };
-  const changeSpeed = () => {
-    if (!videoRef.current) return;
-    videoRef.current.playbackRate = VIDEO_SPEEDS.find((s) => s > speed) ?? 1;
+  const reverseAnchorRef = useRef<{ time: number; wallMs: number } | null>(
+    null,
+  );
+  const lastSelfTargetRef = useRef<number | null>(null);
+  const enteringReverseRef = useRef(false);
+  const settingRateRef = useRef(false);
+  const pendingReverseUrlRef = useRef<string | null>(null);
+
+  const stopReverse = () => {
+    reverseAnchorRef.current = null;
+    lastSelfTargetRef.current = null;
+    pendingReverseUrlRef.current = null;
+    setReverseSession(null);
   };
 
-  if (failedUrl === url) {
+  const applyNativeRate = (video: HTMLVideoElement, rate: number) => {
+    if (video.playbackRate === rate) return;
+    settingRateRef.current = true;
+    video.playbackRate = rate;
+  };
+
+  const startReverse = (video: HTMLVideoElement) => {
+    applyNativeRate(video, 1);
+    if (!video.paused) {
+      enteringReverseRef.current = true;
+      video.pause();
+    }
+    if (video.readyState < 1) {
+      pendingReverseUrlRef.current = url;
+      reverseAnchorRef.current = null;
+      return;
+    }
+    pendingReverseUrlRef.current = null;
+    if (
+      video.currentTime <= 0 &&
+      Number.isFinite(video.duration) &&
+      video.duration > 0
+    ) {
+      lastSelfTargetRef.current = video.duration;
+      video.currentTime = video.duration;
+    }
+    reverseAnchorRef.current = {
+      time: video.currentTime,
+      wallMs: performance.now(),
+    };
+    setReverseSession({ url, active: true });
+  };
+
+  const jump = (seconds: number) => {
+    const video = videoRef.current;
+    if (!video) return;
+    const next = Math.max(0, video.currentTime + seconds);
+    const clamped = Number.isFinite(video.duration)
+      ? Math.min(video.duration, next)
+      : next;
+    lastSelfTargetRef.current = clamped;
+    video.currentTime = clamped;
+    if (reverseAnchorRef.current !== null) {
+      reverseAnchorRef.current = { time: clamped, wallMs: performance.now() };
+    }
+  };
+
+  const selectSpeed = (nextSpeed: number) => {
+    const video = videoRef.current;
+    setSpeed(nextSpeed);
+    if (!video) {
+      if (nextSpeed >= 0) stopReverse();
+      return;
+    }
+    if (nextSpeed < 0) {
+      startReverse(video);
+      return;
+    }
+    const wasReversing =
+      reversing ||
+      pendingReverseUrlRef.current === url ||
+      reverseAnchorRef.current !== null;
+    stopReverse();
+    applyNativeRate(video, nextSpeed);
+    if (wasReversing) {
+      void video.play().catch(() => {});
+    }
+  };
+
+  // Chromium rejects negative `playbackRate`, so reverse playback steps `currentTime` backwards on animation frames.
+  useEffect(() => {
+    if (!reversing || speed >= 0) {
+      reverseAnchorRef.current = null;
+      return;
+    }
+    const video = videoRef.current;
+    if (!video || video.readyState < 1) return;
+    const rate = Math.abs(speed);
+    reverseAnchorRef.current = {
+      time: video.currentTime,
+      wallMs: performance.now(),
+    };
+    let frameId = 0;
+    const tick = (now: number) => {
+      if (!video.isConnected) {
+        reverseAnchorRef.current = null;
+        return;
+      }
+      const anchor = reverseAnchorRef.current;
+      if (!anchor) return;
+      const target = anchor.time - ((now - anchor.wallMs) / 1000) * rate;
+      if (target <= 0) {
+        lastSelfTargetRef.current = 0;
+        video.currentTime = 0;
+        reverseAnchorRef.current = null;
+        setReverseSession(null);
+        return;
+      }
+      if (!video.seeking && Math.abs(video.currentTime - target) >= 1 / 60) {
+        lastSelfTargetRef.current = target;
+        video.currentTime = target;
+      }
+      frameId = window.requestAnimationFrame(tick);
+    };
+    frameId = window.requestAnimationFrame(tick);
+    return () => {
+      window.cancelAnimationFrame(frameId);
+      reverseAnchorRef.current = null;
+    };
+  }, [reversing, speed, url]);
+
+  if (errorMessage !== null) {
     return (
-      <FilePreviewMessage message="Failed to load video." role="alert">
+      <FilePreviewMessage message={errorMessage} role="alert">
+        <MediaRetryButton onRetry={onRetry} />
         <DownloadFallbackButton path={path} onDownload={onDownload} />
       </FilePreviewMessage>
     );
@@ -605,11 +805,66 @@ export function FilePreviewVideo({
         className="block max-h-[34rem] w-full bg-black"
         controls
         preload="metadata"
-        onError={() => setFailedUrl(url)}
-        onRateChange={(event) => setSpeed(event.currentTarget.playbackRate)}
+        onLoadedMetadata={(event) => {
+          const video = event.currentTarget;
+          if (speed > 0 && video.playbackRate !== speed) {
+            applyNativeRate(video, speed);
+          }
+          if (pendingReverseUrlRef.current === url && speed < 0) {
+            startReverse(video);
+          }
+        }}
+        onError={() => {
+          stopReverse();
+          onError();
+        }}
+        onPlay={(event) => {
+          if (speed >= 0) return;
+          const video = event.currentTarget;
+          if (reversing) {
+            enteringReverseRef.current = true;
+            video.pause();
+            stopReverse();
+          } else {
+            startReverse(video);
+          }
+        }}
+        onPause={() => {
+          if (enteringReverseRef.current) {
+            enteringReverseRef.current = false;
+            return;
+          }
+          if (reversing || reverseAnchorRef.current !== null) stopReverse();
+        }}
+        onSeeking={(event) => {
+          const current = event.currentTarget.currentTime;
+          const selfTarget = lastSelfTargetRef.current;
+          if (selfTarget !== null && Math.abs(current - selfTarget) < 0.05) {
+            return;
+          }
+          lastSelfTargetRef.current = null;
+          if (reverseAnchorRef.current !== null) {
+            reverseAnchorRef.current = {
+              time: current,
+              wallMs: performance.now(),
+            };
+          }
+        }}
+        onRateChange={(event) => {
+          if (settingRateRef.current) {
+            settingRateRef.current = false;
+            return;
+          }
+          const nextRate = event.currentTarget.playbackRate;
+          if (reversing || reverseAnchorRef.current !== null || speed < 0) {
+            stopReverse();
+          }
+          setSpeed(nextRate);
+        }}
         // Before the browser's own arrow keys, which jump 1% of the video.
         onKeyDownCapture={(event) => {
           if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+          event.preventDefault();
           event.stopPropagation();
           jump(event.key === "ArrowLeft" ? -10 : 10);
         }}
@@ -619,15 +874,58 @@ export function FilePreviewVideo({
         data-video-controls=""
         className="flex flex-wrap items-center gap-1 px-3 pt-2 tabular-nums"
       >
-        <Button variant="ghost" size="sm" onClick={() => jump(-10)}>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={() => jump(-10)}
+        >
           −10s
         </Button>
-        <Button variant="ghost" size="sm" onClick={() => jump(10)}>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          onClick={() => jump(10)}
+        >
           +10s
         </Button>
-        <Button variant="ghost" size="sm" onClick={changeSpeed}>
-          {speed}×
-        </Button>
+        <Select
+          value={String(speed)}
+          onValueChange={(value) => selectSpeed(Number(value))}
+        >
+          <SelectTrigger
+            aria-label="Playback speed"
+            className="h-8 w-auto gap-1 border-transparent bg-transparent px-2.5 text-sm font-medium text-foreground shadow-none hover:bg-state-hover"
+          >
+            <span>{formatVideoSpeed(speed)}</span>
+          </SelectTrigger>
+          <SelectContent>
+            {VIDEO_SPEEDS.map((option) => (
+              <SelectItem key={option} value={String(option)}>
+                {formatVideoSpeed(option)}
+              </SelectItem>
+            ))}
+          </SelectContent>
+        </Select>
+        {speed < 0 ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            aria-label={
+              reversing ? "Pause reverse playback" : "Play in reverse"
+            }
+            onClick={() => {
+              const video = videoRef.current;
+              if (!video) return;
+              if (reversing) stopReverse();
+              else startReverse(video);
+            }}
+          >
+            <Icon name={reversing ? "Pause" : "Play"} aria-hidden />
+          </Button>
+        ) : null}
       </div>
     </div>
   );
@@ -754,10 +1052,10 @@ export function ReadyDocumentPreview({
   );
 }
 
-export function appendMediaRefreshParam(url: string, count: number): string {
+export function appendMediaRefreshParam(url: string, count: number, key = "v"): string {
   if (count <= 0 || /^(?:blob|data):/iu.test(url)) return url;
   const hashIdx = url.indexOf("#");
   const base = hashIdx >= 0 ? url.slice(0, hashIdx) : url;
   const hash = hashIdx >= 0 ? url.slice(hashIdx) : "";
-  return `${base}${base.includes("?") ? "&" : "?"}v=${count}${hash}`;
+  return `${base}${base.includes("?") ? "&" : "?"}${key}=${count}${hash}`;
 }

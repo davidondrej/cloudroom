@@ -1,4 +1,4 @@
-// Prompt inputs outside the composer: attachment counts, history, and the side chat's panel id.
+// Prompt inputs outside the composer: history, and the side chat's panel id.
 import {
   arePromptDraftStatesEqual,
   isPromptDraftEmpty,
@@ -9,34 +9,9 @@ import {
   PROMPT_HISTORY_ENTRY_LIMIT,
   takeVisiblePromptHistoryEntries,
   type PromptHistoryEntry,
-  type PromptInput,
 } from "@cloudroom/domain";
 
 export const SIDE_CHAT_PLUGIN_PANEL_ACTION_ID = "side-chat";
-
-/** Undefined when nothing is attached. */
-export function collectPromptAttachments(input: PromptInput[]) {
-  const counts: {
-    webImages: number;
-    localImages: number;
-    localFiles: number;
-    imageUrls?: string[];
-    localImagePaths?: string[];
-    localFilePaths?: string[];
-  } = { webImages: 0, localImages: 0, localFiles: 0 };
-  for (const part of input) {
-    if (part.type === "image") {
-      counts.webImages = (counts.imageUrls ??= []).push(part.url);
-    } else if (part.type === "localImage") {
-      counts.localImages = (counts.localImagePaths ??= []).push(part.path);
-    } else if (part.type === "localFile") {
-      counts.localFiles = (counts.localFilePaths ??= []).push(part.path);
-    }
-  }
-  return counts.webImages + counts.localImages + counts.localFiles > 0
-    ? counts
-    : undefined;
-}
 
 export function promptHistoryEntriesToDrafts(
   entries: readonly PromptHistoryEntry[],

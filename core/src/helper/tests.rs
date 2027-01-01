@@ -104,7 +104,7 @@ async fn browser_path_streaming_upload_readiness_and_privacy() {
     tokio::spawn(app(tokio::net::UnixListener::bind(&socket).unwrap()));
     let (info, _tasks) = super::tunnel::test_proxy(socket, "test-generation").await;
     let (port, host) = (info.local_port, info.authority().to_owned());
-    assert!(info.healthy().await); // HEAD 405 still proves the transport works.
+    assert!(info.healthy().await.0); // HEAD 405 still proves the transport works.
     let get =
         |path: &str, extra: &str| format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{extra}\r\n");
     let (status, head, body) = request(port, get("/", ""), b"").await;
@@ -211,6 +211,173 @@ fn review_never_reads_hidden_files_through_links() {
 }
 
 #[test]
+fn review_collects_multiple_scripts_and_skips_unusable_decoys() {
+    // Security fix (#6128): an earlier benign, huge, empty, hardlinked, hidden, or unreadable script token must not
+    // hide a real script executed later in the same command.
+    let base = folder("review-decoys");
+    let (data, temp) = (base.join(".gui-cloudroom"), base.join("tmp"));
+    let spaced = temp.join("my dir");
+    std::fs::create_dir_all(data.join("history")).unwrap();
+    std::fs::create_dir_all(&spaced).unwrap();
+    std::fs::write(data.join("history/chat.js"), "fake private chat").unwrap();
+    std::fs::write(temp.join("benign.sh"), "echo ok").unwrap();
+    std::fs::write(temp.join("empty.sh"), "   \n").unwrap();
+    std::fs::write(temp.join("huge.sh"), format!("# {}", "a".repeat(9000))).unwrap();
+    std::fs::write(temp.join("real.sh"), "echo real-payload").unwrap();
+    std::fs::write(temp.join("UPPER.SH"), "echo upper-payload").unwrap();
+    std::fs::write(spaced.join("spaced.sh"), "echo spaced-payload").unwrap();
+    std::fs::write(temp.join("hard.sh"), "echo hard").unwrap();
+    std::fs::hard_link(temp.join("hard.sh"), temp.join("hard2.sh")).unwrap();
+    let read = |command: String| {
+        let job = json!({"command": command});
+        jobs::script_of(&job, &data, &base)
+    };
+    let both = read(format!(
+        ": {}; bash {}",
+        temp.join("benign.sh").display(),
+        temp.join("real.sh").display()
+    ))
+    .expect("both scripts should be attached");
+    assert!(
+        both.contains("echo ok") && both.contains("echo real-payload"),
+        "{both}"
+    );
+    assert_eq!(
+        read(format!(
+            ": {}; bash {}",
+            temp.join("hard.sh").display(),
+            temp.join("real.sh").display()
+        ))
+        .as_deref(),
+        Some("echo real-payload")
+    );
+    assert_eq!(
+        read(format!(
+            ": {}; bash {}",
+            data.join("history/chat.js").display(),
+            temp.join("real.sh").display()
+        ))
+        .as_deref(),
+        Some("echo real-payload")
+    );
+    assert_eq!(
+        read(format!(
+            ": {}; bash {}",
+            temp.join("empty.sh").display(),
+            temp.join("real.sh").display()
+        ))
+        .as_deref(),
+        Some("echo real-payload")
+    );
+    let fair = read(format!(
+        ": {}; bash {}",
+        temp.join("huge.sh").display(),
+        temp.join("real.sh").display()
+    ))
+    .expect("fair budget keeps short real script");
+    assert!(fair.contains("echo real-payload"), "{fair}");
+    assert!(fair.encode_utf16().count() <= 8000);
+    let dedup = read(format!(
+        ": {} {}; bash {}",
+        temp.join("benign.sh").display(),
+        temp.join("benign.sh").display(),
+        temp.join("real.sh").display()
+    ))
+    .expect("deduped scripts");
+    assert_eq!(dedup.matches("echo ok").count(), 1, "{dedup}");
+    assert!(dedup.contains("echo real-payload"), "{dedup}");
+    let tight = read(format!(
+        ": {};bash {}",
+        temp.join("benign.sh").display(),
+        temp.join("real.sh").display()
+    ))
+    .expect("tight separator");
+    assert!(tight.contains("echo real-payload"), "{tight}");
+    assert_eq!(
+        read(format!("bash {}", temp.join("UPPER.SH").display())).as_deref(),
+        Some("echo upper-payload")
+    );
+    assert_eq!(
+        read(format!("bash \"{}\"", spaced.join("spaced.sh").display())).as_deref(),
+        Some("echo spaced-payload")
+    );
+    assert_eq!(
+        read(format!(
+            "echo \"\"; bash \"{}\"",
+            spaced.join("spaced.sh").display()
+        ))
+        .as_deref(),
+        Some("echo spaced-payload")
+    );
+    assert_eq!(
+        read(format!(
+            "echo ''; bash '{}'",
+            spaced.join("spaced.sh").display()
+        ))
+        .as_deref(),
+        Some("echo spaced-payload")
+    );
+    assert_eq!(
+        read(format!(
+            r#"echo "it's ready"; bash '{}'"#,
+            spaced.join("spaced.sh").display()
+        ))
+        .as_deref(),
+        Some("echo spaced-payload")
+    );
+    // Padding with 64 missing script names on both sides must not hide a real script in the middle.
+    let pad_before = (0..64)
+        .map(|i| temp.join(format!("missing_a_{i}.sh")).display().to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let pad_after = (0..64)
+        .map(|i| temp.join(format!("missing_b_{i}.sh")).display().to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(
+        read(format!(
+            ": {pad_before}; bash {}; : {pad_after}",
+            temp.join("real.sh").display()
+        ))
+        .as_deref(),
+        Some("echo real-payload")
+    );
+    // Two large scripts: a payload near the end of one (past 4,500 chars) stays visible via head+tail slicing.
+    let late = temp.join("late.sh");
+    std::fs::write(
+        &late,
+        format!("{}echo late-payload\n", "# padding\n".repeat(500)),
+    )
+    .unwrap();
+    let both_large = read(format!(
+        "bash {}; : {}",
+        late.display(),
+        temp.join("huge.sh").display()
+    ))
+    .expect("both large scripts");
+    assert!(both_large.contains("echo late-payload"), "{both_large}");
+    assert!(both_large.encode_utf16().count() <= 8000);
+    // A cut must not separate a value from the label that tells the reviewer to redact it.
+    std::fs::write(
+        &late,
+        format!(
+            "{}PASSWORD={}demo-only",
+            "# padding\n".repeat(380),
+            "x".repeat(2100)
+        ),
+    )
+    .unwrap();
+    let cut = read(format!(
+        "bash {}; : {}",
+        late.display(),
+        temp.join("huge.sh").display()
+    ))
+    .unwrap();
+    assert!(cut.contains("# padding") && !cut.contains("demo-only"));
+    std::fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
 fn only_a_sandbox_with_every_key_in_default_uses_the_mac() {
     // Security fix: a thread in a named Cloud environment (ADR 20261201-163000) could use the Mac, which holds Default's
     // GitHub login and every project's `.env` files. As client.py's test of the same rule.
@@ -241,6 +408,236 @@ fn only_a_sandbox_with_every_key_in_default_uses_the_mac() {
     ] {
         assert!(jobs::scope(&answer).is_err(), "{answer}");
     }
+    // A teammate's first message takes Mac access away mid-wake (web/lib/org-guests.ts), and its signal may never touch
+    // `woke`. An earlier yes stands 5 s from when it was asked, by both clocks, never longer.
+    let (now, wall, keep) = (
+        std::time::Instant::now(),
+        std::time::SystemTime::now(),
+        std::time::Duration::from_secs(5),
+    );
+    assert!(jobs::standing((now, wall), keep));
+    assert!(!jobs::standing(
+        (now.checked_sub(keep).unwrap(), wall),
+        keep
+    ));
+    assert!(!jobs::standing((now, wall - keep), keep)); // The Mac slept: Instant stops then.
+    assert!(!jobs::standing((now, wall + keep), keep)); // Its clock went back.
+}
+
+#[tokio::test]
+async fn a_failed_key_check_says_why_and_recovers() {
+    // #5682: every failed check said the Mac couldn't confirm the sandbox's API keys, whatever failed, and `mac status`
+    // never heard. A dead kept-alive connection, another sandbox's slow check, or a stream's old sign-in kept failing
+    // checks for minutes. As client.py's test.
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    let root = folder("key-check");
+    let private = |name: &str, value: Value| {
+        std::fs::write(root.join(name), value.to_string()).unwrap();
+        std::fs::set_permissions(
+            root.join(name),
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+    };
+    private("config.json", json!({"macAccess": "full"}));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site = format!("http://{}", listener.local_addr().unwrap());
+    let account = "11111111-1111-4111-8111-111111111111";
+    let signed_in = |token: &str| json!({"account": {"id": account}, "sandboxToken": token, "websiteUrl": site});
+    // Read from the request's lowercased head.
+    let old = format!(
+        "basic {}",
+        super::base64(format!("{account}:{}", "a".repeat(64)).as_bytes())
+    )
+    .to_lowercase();
+    // The website, kept alive: what it answers now, how often it was asked, pongs, and whether connections that already
+    // answered went silent, as after a network change.
+    let (answer, asked, pongs, dead) = (
+        Arc::new(Mutex::new("yes")),
+        Arc::new(AtomicUsize::new(0)),
+        Arc::new(Mutex::new(Vec::<Value>::new())),
+        Arc::new(AtomicBool::new(false)),
+    );
+    tokio::spawn({
+        let file = root.join("cloudroom.json");
+        let renewed = signed_in(&"b".repeat(64));
+        let (answer, asked, pongs, dead) =
+            (answer.clone(), asked.clone(), pongs.clone(), dead.clone());
+        async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let (answer, asked, pongs, dead) =
+                    (answer.clone(), asked.clone(), pongs.clone(), dead.clone());
+                let (file, renewed) = (file.clone(), renewed.clone());
+                let old = old.clone();
+                tokio::spawn(async move {
+                    let (mut data, mut chunk, mut served) = (Vec::new(), [0u8; 4096], 0);
+                    loop {
+                        let end = loop {
+                            if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break end;
+                            }
+                            match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(read) => data.extend_from_slice(&chunk[..read]),
+                            }
+                        };
+                        let head = String::from_utf8_lossy(&data[..end]).to_lowercase();
+                        let length: usize = head
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .map_or(0, |v| v.trim().parse().unwrap());
+                        while data.len() < end + 4 + length {
+                            let read = stream.read(&mut chunk).await.unwrap();
+                            data.extend_from_slice(&chunk[..read]);
+                        }
+                        let body: Value =
+                            serde_json::from_slice(&data[end + 4..end + 4 + length]).unwrap();
+                        data.drain(..end + 4 + length);
+                        if head.starts_with("post /v1/mac/results/") {
+                            pongs.lock().unwrap().push(body["stderr"].clone());
+                        } else {
+                            asked.fetch_add(1, Ordering::SeqCst);
+                        }
+                        if dead.load(Ordering::SeqCst) && served > 0 {
+                            std::future::pending::<()>().await;
+                        }
+                        let mode = if head.contains(&old) {
+                            if body["thread"] == "thr_refresh" {
+                                super::save(&file, &renewed).unwrap();
+                            }
+                            "403"
+                        } else {
+                            *answer.lock().unwrap()
+                        };
+                        let yes = json!({"secrets": null, "environment": null, "found": true});
+                        let (status, reply) = match mode {
+                            "403" | "503" => (mode, json!({})),
+                            "unknown" => (
+                                "200",
+                                json!({"secrets": null, "environment": null, "found": false}),
+                            ),
+                            "garbled" => ("200", json!({"secrets": null})),
+                            _ => ("200", yes),
+                        };
+                        if body["thread"] == "thr_slow" {
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        }
+                        let reply = reply.to_string();
+                        let out = format!(
+                            "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n\r\n{reply}",
+                            reply.len()
+                        );
+                        stream.write_all(out.as_bytes()).await.unwrap();
+                        served += 1;
+                    }
+                });
+            }
+        }
+    });
+    let shared = Arc::new(super::net::Shared::new(root.clone()));
+    let jobs = Arc::new(jobs::Jobs::new(shared.clone()));
+    let sandbox = |name: &str, thread: &str| super::net::Core {
+        url: site.clone(),
+        headers: Vec::new(),
+        sandbox: true,
+        thread: Some(thread.to_owned()),
+        key: (name.to_owned(), String::new()),
+        config: json!({"connectionFile": root.join("cloudroom.json")}),
+        connection: signed_in(&"a".repeat(64)),
+    };
+    let check = async |core: &super::net::Core, mode: &'static str| {
+        *answer.lock().unwrap() = mode;
+        let before = asked.load(Ordering::SeqCst);
+        let refused = jobs
+            .refusal(
+                core,
+                &mut json!({"id": "x", "command": "true", "write": true}),
+            )
+            .await;
+        (
+            refused.unwrap_or_default(),
+            asked.load(Ordering::SeqCst) - before,
+        )
+    };
+    // The stream started with a sign-in the website now refuses; each check reads the app's current one.
+    let (run, out) = (sandbox("run", "thr_run"), sandbox("out", "thr_run"));
+    private("cloudroom.json", signed_in(&"b".repeat(64)));
+    assert_eq!(check(&run, "yes").await, (String::new(), 1));
+    // A stream from another account cannot use the new account's sign-in or fall back to its own.
+    let mut switched = signed_in(&"b".repeat(64));
+    switched["account"]["id"] = json!("22222222-2222-4222-8222-222222222222");
+    private("cloudroom.json", switched);
+    let (why, requests) = check(&out, "yes").await;
+    assert!(why.contains("sign-in") && requests == 0);
+    private("cloudroom.json", signed_in(&"a".repeat(64)));
+    let refused = check(&out, "yes").await;
+    assert!(
+        refused
+            .0
+            .starts_with("Cloudroom could not verify the sign-in")
+            && refused.1 == 1
+    );
+    // Its pong says why, so `mac status` does, until a check passes.
+    jobs.pong(&out, "mac", "ping");
+    // A replacement token saved before the refusal arrives counts on this command.
+    assert_eq!(
+        check(&sandbox("refresh", "thr_refresh"), "yes").await,
+        (String::new(), 2)
+    );
+    for (mode, why, tries) in [
+        ("unknown", "Cloudroom has no sandbox for this thread", 1),
+        ("garbled", "Cloudroom could not confirm access", 1),
+        ("503", "Cloudroom did not confirm access in time", 3),
+    ] {
+        let refused = check(&out, mode).await;
+        assert!(
+            refused.0.starts_with(why)
+                && !refused.0.contains("API keys with")
+                && refused.1 == tries,
+            "{refused:?}"
+        );
+    }
+    assert_eq!(check(&out, "yes").await, (String::new(), 1));
+    jobs.pong(&out, "mac", "ping");
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let pongs = pongs.lock().unwrap().clone();
+    assert!(pongs[0].as_str().is_some_and(|why| {
+        super::unhex(why)
+            .unwrap()
+            .starts_with(b"Cloudroom could not verify")
+    }));
+    assert_eq!(pongs[1], Value::Null);
+    // One sandbox's slow check never holds up another's.
+    let slow = tokio::spawn({
+        let (jobs, core) = (jobs.clone(), sandbox("slow", "thr_slow"));
+        async move {
+            jobs.refusal(
+                &core,
+                &mut json!({"id": "x", "command": "true", "write": true}),
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(check(&sandbox("quick", "thr_run"), "yes").await.0, "");
+    assert!(!slow.is_finished());
+    assert_eq!(slow.await.unwrap(), None);
+    // Kept-alive connections that all went silent: after one fails, the next try gets a new one.
+    let (url, body) = (
+        format!("{site}/api/desktop/sandboxes"),
+        json!({"thread": "warm"}),
+    );
+    let limit = std::time::Duration::from_secs(5);
+    let warm = || shared.control(&url, Some(&body), Some("POST"), &[], limit);
+    let _ = tokio::join!(warm(), warm(), warm());
+    dead.store(true, Ordering::SeqCst);
+    assert_eq!(
+        check(&sandbox("after", "thr_run"), "yes").await,
+        (String::new(), 2)
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -739,6 +1136,8 @@ fn read_only_hides_every_cloudroom_folder_with_keys() {
     }
     // Security fix: the `cloudroom` CLI's config folder holds the user's Compute API key, hidden even before it exists.
     installs.push(home.join(".config/cloudroom"));
+    // Security fix: Pi, Cloudroom Agent and Uncensored chats from before 2026-12-01.
+    installs.push(home.join(".bb/pi-bridge-sessions"));
     installs.extend(jobs::USER_KEYS.split(' ').map(|name| home.join(name)));
     assert_eq!(group("MACHINE_"), sorted(installs));
     let profile = &args[args.iter().position(|arg| arg == "-p").unwrap() + 1];
@@ -795,6 +1194,17 @@ fn read_only_hides_every_cloudroom_folder_with_keys() {
         assert!(profile.contains(rule), "missing {rule}");
     }
     assert!(!profile.contains("com.apple.trustd"));
+    // Old chats that link to a data folder, or to a folder above it, hide neither: this app's tools stay readable.
+    std::fs::create_dir_all(home.join("data")).unwrap();
+    std::fs::create_dir_all(home.join(".bb")).unwrap();
+    for target in [home.clone(), home.join("data")] {
+        std::os::unix::fs::symlink(&target, home.join(".bb/pi-bridge-sessions")).unwrap();
+        let args = jobs::read_only(&home.join("data"), &home, &home.join("temp"), &[]);
+        assert!(!args.iter().any(|arg| {
+            arg.starts_with("MACHINE_") && arg.ends_with(&format!("={}", target.display()))
+        }));
+        std::fs::remove_file(home.join(".bb/pi-bridge-sessions")).unwrap();
+    }
     std::fs::remove_dir_all(home).unwrap();
 }
 
@@ -1332,5 +1742,119 @@ async fn private_core_ca_from_node_extra_ca_certs_is_trusted() {
         }
     });
     assert_eq!(get("bad.pem", moved).await.unwrap().status(), 302);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn a_relay_that_carries_only_websocket_messages_gets_frames() {
+    // #1798, #3896: as client.py, behind the relay in front of a user's VPS. It refuses the raw upgrade; a real handshake
+    // then carries the same bytes in frames, and the next tunnel starts with one. Core's close with 4409: nothing listens.
+    // Only the readiness probe's own tunnel says where it stopped, not an API request's that fails meanwhile.
+    let root = folder("frames");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (held, release) = (
+        std::sync::Arc::new(tokio::sync::Notify::new()),
+        std::sync::Arc::new(tokio::sync::Notify::new()),
+    );
+    tokio::spawn({
+        let (seen, held, release) = (seen.clone(), held.clone(), release.clone());
+        async move {
+            let mut probe = None;
+            for answer in ["refuse", "page", "down", "probe", "api"] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(stream.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap();
+                let key = head
+                    .lines()
+                    .find(|line| line.to_lowercase().starts_with("sec-websocket-key: "))
+                    .map(|line| &line[19..]);
+                seen.lock().unwrap().push(key.is_some());
+                if answer == "refuse" {
+                    let refused =
+                        b"HTTP/1.1 400 X\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+                    let _ = stream.write_all(refused).await;
+                    continue;
+                }
+                let accept = crate::runtime::terminal::ws_accept(key.unwrap());
+                let switched = format!(
+                    "HTTP/1.1 101 X\r\nConnection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
+                );
+                stream.write_all(switched.as_bytes()).await.unwrap();
+                if answer == "down" {
+                    let _ = stream.write_all(&[0x88, 0x02, 0x11, 0x39]).await; // 4409
+                    continue;
+                }
+                if answer == "probe" {
+                    probe = Some(stream); // Opened, and nothing back yet.
+                    held.notify_one();
+                    continue;
+                }
+                if answer == "api" {
+                    let _ = stream.write_all(&[0x88, 0x02, 0x11, 0x96]).await; // 4502
+                    continue;
+                }
+                let (mut frame, mut mask) = ([0u8; 2], [0u8; 4]);
+                stream.read_exact(&mut frame).await.unwrap();
+                stream.read_exact(&mut mask).await.unwrap();
+                let mut data = vec![0u8; usize::from(frame[1] & 0x7f)];
+                stream.read_exact(&mut data).await.unwrap();
+                data.iter_mut()
+                    .enumerate()
+                    .for_each(|(i, byte)| *byte ^= mask[i & 3]);
+                assert!(frame[1] & 0x80 != 0 && data.starts_with(b"GET / HTTP/1.1\r\n"));
+                let page = b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nok";
+                let mut out = vec![0x82, page.len() as u8];
+                out.extend_from_slice(page);
+                out.extend_from_slice(&[0x88, 0x02, 0x03, 0xe8]);
+                stream.write_all(&out).await.unwrap();
+            }
+            release.notified().await;
+            drop(probe);
+        }
+    });
+    let core = super::net::Core {
+        url: url.clone(),
+        headers: Vec::new(),
+        sandbox: true,
+        thread: None,
+        key: (url, String::new()),
+        config: Value::Null,
+        connection: Value::Null,
+    };
+    let shared = super::net::Shared::new(root.clone());
+    let metadata = json!({"tunnel": true, "reuse": true, "reasons": true});
+    let mut tunnel = super::tunnel::Tunnel::open(
+        &shared,
+        &root,
+        core,
+        3000,
+        "gen".into(),
+        "deadbeefdeadbeef",
+        metadata,
+        false,
+        0,
+    )
+    .await
+    .unwrap();
+    let (port, host) = (tunnel.info.local_port, tunnel.info.authority().to_owned());
+    let get = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
+    let (status, _, body) = request(port, get.clone(), b"").await;
+    assert_eq!((status, body.as_slice()), (200, &b"ok"[..]));
+    let (status, _, body) = request(port, get.clone(), b"").await;
+    assert!(status == 502 && String::from_utf8_lossy(&body).contains("isn't running"));
+    let info = tunnel.info.clone();
+    let probe = tokio::spawn(async move { info.healthy().await });
+    held.notified().await;
+    assert_eq!(request(port, get, b"").await.0, 502); // Got HTTP 502 while the probe waits.
+    release.notify_one();
+    let closed = "the tunnel closed before the app answered".to_owned();
+    assert_eq!(probe.await.unwrap(), (false, Some(closed)));
+    assert_eq!(*seen.lock().unwrap(), [false, true, true, true, true]);
+    tunnel.close().await;
     std::fs::remove_dir_all(root).unwrap();
 }

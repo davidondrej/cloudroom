@@ -1,4 +1,4 @@
-import type { ThreadListEntry } from "@cloudroom/domain";
+import { EXPERIMENT_TAG, type ThreadListEntry } from "@cloudroom/domain";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
@@ -58,7 +58,7 @@ function renderLocationMark(props: {
   computerUseLabel: string | null;
   locked: boolean;
   showCloudIcon: boolean;
-  executionTarget: ThreadListEntry["executionTarget"];
+  thread: ThreadListEntry;
   onActivateRow: () => void;
 }): ReactNode {
   const {
@@ -66,9 +66,10 @@ function renderLocationMark(props: {
     computerUseLabel,
     locked,
     showCloudIcon,
-    executionTarget,
+    thread,
     onActivateRow,
   } = props;
+  const isExperiment = thread.originPluginId === EXPERIMENT_TAG;
 
   if (teleportDirection) {
     const toCloud = teleportDirection === "cloud";
@@ -119,9 +120,11 @@ function renderLocationMark(props: {
 
   const iconName: IconName = locked
     ? "Lock"
-    : showCloudIcon
-      ? "Cloud"
-      : "Laptop";
+    : isExperiment
+      ? "Beaker"
+      : showCloudIcon
+        ? "Cloud"
+        : "Laptop";
   const colorClass = locked
     ? "text-muted-foreground"
     : showCloudIcon
@@ -131,7 +134,13 @@ function renderLocationMark(props: {
   return (
     <Icon
       name={iconName}
-      aria-label={executionTarget === "cloud" ? "Cloud thread" : "Local thread"}
+      aria-label={
+        isExperiment
+          ? "Experiment"
+          : thread.executionTarget === "cloud"
+            ? "Cloud thread"
+            : "Local thread"
+      }
       className={cn("pointer-events-none size-3.5 shrink-0", colorClass)}
     />
   );
@@ -168,7 +177,7 @@ export function ThreadRowLeadingVisual(props: LeadingIconProps) {
     computerUseLabel,
     locked,
     showCloudIcon,
-    executionTarget: thread.executionTarget,
+    thread,
     onActivateRow,
   });
 

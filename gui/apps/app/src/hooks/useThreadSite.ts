@@ -15,7 +15,7 @@ export const askToPublish = (name: string, { live, open }: { live?: string; open
 const SITES = ["cloudroom-hosted-sites"];
 /** The account's sites, from the website. */
 export const hostedSitesQuery = { queryKey: SITES, queryFn: async () => (await sdk.cloudroom.hosting({ action: "list" }) as { sites: HostedSite[] }).sites };
-/** A site changed in the Share menu or in the browser's Publish card, so the other one reads it again. */
+/** A site changed in the Share menu or in the browser's Deploy card, so the other one reads it again. */
 export function refreshSites(client: QueryClient): void {
   for (const queryKey of [SITES, ["cloudroom-thread-site"], ["cloudroom-thread-publish"]]) void client.invalidateQueries({ queryKey });
 }
@@ -30,7 +30,8 @@ const findOnline = (slugs: string[], sites: HostedSite[]) =>
 /** Whether the site this chat put online still is. Only the website knows: a Cloud agent's delete never reaches this app.
  *  `turn` changes after each reply, which can delete it, so each one is asked about once. Null until it answers. */
 export function useLiveSite(threadId: string, turn: number, enabled: boolean): boolean | null {
-  const saved = useThreadPublish(threadId, enabled), slug = saved.data?.site?.slug;
+  // Not right after a deploy: the pill and the card at its link explain it then.
+  const saved = useThreadPublish(threadId, enabled), slug = saved.data?.behind ? saved.data.site?.slug : undefined;
   const { data: sites, isLoading } = useQuery({ ...hostedSitesQuery, queryKey: [...SITES, turn], enabled: enabled && slug !== undefined, staleTime: Infinity });
   const site = enabled && slug && sites ? findOnline([slug], sites) : undefined;
   return saved.isLoading || isLoading ? null : site !== undefined && site.status !== "paused" && site.status !== "killed";
@@ -53,7 +54,7 @@ export function useThreadSite(threadId: string, { open, isOpen, close, copy }: {
   const builtQuery = { queryKey: threadSiteKey(threadId), queryFn: ({ signal }: { signal: AbortSignal }) => sdk.cloudroom.threadSite(threadId, signal), staleTime: 5_000 };
   const built = useQuery({ ...builtQuery, enabled: canHost && open }).data;
   const sites = useQuery({ ...hostedSitesQuery, enabled: canHost && open && Boolean(built?.folder || built?.online.length) }).data;
-  // Until the website answers, the address this thread published to, so a site that is online never starts at Publish.
+  // Until the website answers, the address this thread published to, so a site that is online never starts at Deploy.
   const last = sites ? undefined : built?.online[0];
   const online: (Pick<HostedSite, "slug" | "url"> & Partial<HostedSite>) | undefined =
     built && sites ? findOnline(built.online, sites) : last ? { slug: last, url: `https://${last}.cloudroom.page` } : undefined;
@@ -93,7 +94,7 @@ export function useThreadSite(threadId: string, { open, isOpen, close, copy }: {
       else if (done) copy(done.url);
     },
     onError: (error, action) => {
-      if (!isOpen()) showMutationErrorToast({ error, fallbackMessage: `The site could not be ${action === "publish" ? "published" : action === "delete" ? "deleted" : "changed"}` });
+      if (!isOpen()) showMutationErrorToast({ error, fallbackMessage: `The site could not be ${action === "publish" ? "deployed" : action === "delete" ? "deleted" : "changed"}` });
     },
   });
 

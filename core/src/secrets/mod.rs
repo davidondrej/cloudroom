@@ -474,7 +474,11 @@ fn check_file(content: &str, names: &[String]) -> io::Result<()> {
 }
 
 fn encode(value: &str) -> io::Result<String> {
-    if !value.contains('\'') {
+    // Plain tokens stay unquoted: `docker --env-file` keeps quotes literally.
+    let plain = |c: char| c.is_ascii_alphanumeric() || "_./:@%+,-".contains(c);
+    if !value.is_empty() && value.chars().all(plain) {
+        Ok(value.into())
+    } else if !value.contains('\'') {
         Ok(format!("'{value}'"))
     } else if !value.contains('"') && !value.contains("\\n") && !value.contains("\\r") {
         Ok(format!("\"{value}\""))
@@ -548,4 +552,14 @@ fn reconcile(
         joined.push_str(ending);
     }
     Ok((joined, added, updated, unchanged))
+}
+
+#[cfg(test)]
+#[test]
+fn plain_tokens_stay_unquoted_for_docker_env_files() {
+    let values =
+        [("A", "sk-FAKE.1:2@3%4+5,6/7_-"), ("B", "a b")].map(|(k, v)| (k.into(), v.into()));
+    let names = ["A".into(), "B".into()];
+    let (out, ..) = reconcile("A='old'\n", &names, &values.into()).unwrap();
+    assert_eq!(out, "A=sk-FAKE.1:2@3%4+5,6/7_-\nB='a b'\n");
 }

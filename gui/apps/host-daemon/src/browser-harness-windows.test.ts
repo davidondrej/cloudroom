@@ -268,6 +268,45 @@ it.runIf(windows ? python : true)(
   },
 );
 
+it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
+  "retries a cut-short uv ZIP once with curl and checks the replacement hash (#5861)",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-windows-"));
+    roots.push(root);
+    const bin = await installWindowsBrowserHarness(root);
+    const driver = [
+      "import hashlib, io, runpy, subprocess, sys, zipfile",
+      "from pathlib import Path",
+      "g = runpy.run_path(sys.argv[1])['install'].__globals__; g['HOME'].mkdir()",
+      "z = io.BytesIO()",
+      "with zipfile.ZipFile(z, 'w') as archive: archive.writestr('uv.exe', '')",
+      "data = z.getvalue(); g['UV_SIZE'] = len(data); g['UV_SHA256'] = hashlib.sha256(data).hexdigest()",
+      "g['urllib'].request.urlopen = lambda url, timeout: io.BytesIO(data[:30])",
+      "def run(args, **kw):",
+      "    if Path(args[0]).name == 'curl.exe':",
+      "        print('curl'); Path(args[-2]).write_bytes(replacement)",
+      "    elif args[1] == 'venv': g['VENV'].mkdir()",
+      "    return subprocess.CompletedProcess(args, 0)",
+      "g['subprocess'].run = run",
+      "for replacement in [data + b'wrong', data]:",
+      "    try: g['install']()",
+      "    except RuntimeError as e: print(str(e).split(':')[0])",
+      "print((g['VENV'] / '.ready').exists())",
+    ];
+    const run = spawnSync(
+      anyPython,
+      ["-I", "-c", driver.join("\n"), join(bin, "browser-harness.py")],
+      { encoding: "utf8" },
+    );
+    expect(run.stdout.trim().split(/\r?\n/), run.stderr).toEqual([
+      "curl",
+      "uv checksum mismatch",
+      "curl",
+      "True",
+    ]);
+  },
+);
+
 // #3227: a checksum mismatch says what came instead of uv, so the user knows to retry or check their network.
 it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
   "a wrong download instead of uv fails with its size and a recovery step",
@@ -275,9 +314,13 @@ it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
     const root = mkdtempSync(join(tmpdir(), "browser-harness-windows-"));
     roots.push(root);
     const bin = await installWindowsBrowserHarness(root);
-    const code =
-      "import runpy, sys; g = runpy.run_path(sys.argv[1])['install'].__globals__; g['HOME'].mkdir(exist_ok=True); g['UV_URL'] = sys.argv[2]; g['install']()";
-    for (const [body, said, fix] of [
+    const code = [
+      "import runpy, subprocess, sys",
+      "g = runpy.run_path(sys.argv[1])['install'].__globals__; g['HOME'].mkdir(exist_ok=True)",
+      "def curl(args, **kw): print('curl'); return subprocess.CompletedProcess(args, 0)",
+      "g['subprocess'].run = curl; g['UV_URL'] = sys.argv[2]; g['install']()",
+    ].join("\n");
+    for (const [body, said, fix, retry = ""] of [
       [
         "<html>Blocked</html>",
         "sent 20 bytes, not a ZIP",
@@ -293,6 +336,7 @@ it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
         `PK\x03\x04${"\0".repeat(26)}`,
         "sent 30 bytes, a cut-short ZIP",
         "stopped early; retry",
+        "curl",
       ],
     ]) {
       writeFileSync(join(root, "download"), body ?? "", "latin1");
@@ -309,6 +353,7 @@ it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
       );
       expect(run.stderr).toContain(said);
       expect(run.stderr).toContain(fix);
+      expect(run.stdout.trim()).toBe(retry);
     }
   },
 );
@@ -353,6 +398,84 @@ it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
   },
 );
 
+it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
+  "recovers an interrupted venv and reuses the finished install (#5364)",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-windows-"));
+    roots.push(root);
+    const bin = await installWindowsBrowserHarness(root);
+    const driver = [
+      "import hashlib, io, runpy, sys, zipfile",
+      "g = runpy.run_path(sys.argv[1])['main'].__globals__",
+      "g.update(lock=lambda: None, unlock=lambda held: None, patch=lambda pkg: None, caller_runtime=lambda env: None)",
+      "scripts = g['VENV'] / 'Scripts'; scripts.mkdir(parents=True)",
+      "(scripts / 'python.exe').touch()",
+      "z = io.BytesIO()",
+      "with zipfile.ZipFile(z, 'w') as archive: archive.writestr('uv.exe', '')",
+      "g['download'] = lambda url, path: path.write_bytes(z.getvalue())",
+      "g['UV_SHA256'] = hashlib.sha256(z.getvalue()).hexdigest()",
+      "def uv(args, **kw):",
+      "    if args[1] == 'venv':",
+      "        print('venv')",
+      "        cfg = g['VENV'] / 'pyvenv.cfg'",
+      "        if scripts.exists() and not cfg.is_file(): raise RuntimeError('uv refuses to clear a non-venv')",
+      "        scripts.mkdir(parents=True, exist_ok=True); cfg.touch(); (scripts / 'python.exe').touch()",
+      "    if args[1] == 'pip': (scripts / 'browser-harness.exe').touch()",
+      "g['subprocess'].run = uv",
+      "g['subprocess'].call = lambda argv, env: 0",
+      "for _ in range(2): print(g['main'](['--doctor']))",
+    ];
+    const run = spawnSync(
+      anyPython,
+      ["-I", "-c", driver.join("\n"), join(bin, "browser-harness.py")],
+      { encoding: "utf8" },
+    );
+    expect(run.stdout.trim().split(/\r?\n/), run.stderr).toEqual([
+      "venv",
+      "0",
+      "0",
+    ]);
+  },
+);
+
+it.runIf(anyPython && spawnSync(anyPython, ["-P", "-V"]).status === 0)(
+  "runs browser commands when Windows blocks the console stub (#5717)",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-windows-"));
+    roots.push(root);
+    const bin = await installWindowsBrowserHarness(root);
+    // A project file must not shadow the installed package.
+    writeFileSync(join(root, "browser_harness.py"), "");
+    const driver = [
+      "import os, runpy, sys, venv",
+      "main = runpy.run_path(sys.argv[1])['main']",
+      "g = main.__globals__",
+      "g.update(lock=lambda: None, unlock=lambda held: None, install=lambda: sys.exit('unexpected install'))",
+      "v = g['VENV']",
+      "venv.create(v)",
+      "if os.name != 'nt': g.update(SCRIPTS='bin', EXE='', SITE=('lib', 'python%d.%d' % sys.version_info[:2], 'site-packages'))",
+      "(v / '.ready').touch()",
+      "(v / g['SCRIPTS'] / ('browser-harness' + g['EXE'])).touch()",
+      "pkg = v.joinpath(*g['SITE'], 'browser_harness')",
+      "pkg.mkdir()",
+      `(pkg / 'run.py').write_text("import sys\\nprint(sys.argv[1:], sys.stdin.read())\\nsys.exit(7)")`,
+      "sys.exit(main(['--doctor']))",
+    ];
+    const run = spawnSync(
+      anyPython,
+      ["-I", "-c", driver.join("\n"), join(bin, "browser-harness.py")],
+      {
+        cwd: root,
+        encoding: "utf8",
+        input: "hello",
+        env: { PATH: process.env.PATH, HOME: root, USERPROFILE: root },
+      },
+    );
+    expect(run.status, run.stderr).toBe(7);
+    expect(run.stdout.trim()).toBe("['--doctor'] hello");
+  },
+);
+
 // #3606: antivirus or a cleanup tool can remove an executable and leave .ready, so every run raised FileNotFoundError.
 // Runs main() on any OS with the lock, install, patch and the call faked.
 it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
@@ -368,7 +491,7 @@ it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
       "m.lock, m.unlock, m.patch = (lambda: None), (lambda held: None), (lambda pkg: None)",
       "m.install = lambda: print('install', end=' ')",
       "scripts = m.VENV / 'Scripts'",
-      "m.subprocess.call = lambda argv, env: print(argv[0] == str(scripts / 'browser-harness.exe'), end=' ') or 0",
+      "m.subprocess.call = lambda argv, env: print(argv[0] == str(scripts / 'python.exe'), end=' ') or 0",
       "scripts.mkdir(parents=True); (m.VENV / '.ready').touch()",
       "for gone in [None, 'browser-harness.exe', 'python.exe']:",
       "    for name in ['browser-harness.exe', 'python.exe']: (scripts / name).touch()",
@@ -577,6 +700,45 @@ for version in (None, 0, 1):
     expect(run.stdout.trim().split(/\r?\n/)).toEqual([
       "Google/Chrome/User Data",
       "Google/Chrome/User Data",
+      "Microsoft/Edge/User Data",
+    ]);
+  },
+);
+
+it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
+  "the launcher requests Brave for Firefox and keeps an Edge default (#5995)",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-windows-"));
+    roots.push(root);
+    const bin = await installWindowsBrowserHarness(root);
+    const code = String.raw`
+import os, runpy, subprocess, sys, types
+from contextlib import nullcontext
+from pathlib import Path
+root = Path(sys.argv[2])
+os.environ.clear()
+os.environ.update(USERPROFILE=str(root), HOME=str(root), LOCALAPPDATA=str(root), PROGRAMFILES=str(root / 'pf'))
+os.environ['PROGRAMFILES(X86)'] = str(root / 'x86')
+for file in ('Google/Chrome/User Data/Local State', 'BraveSoftware/Brave-Browser/User Data/Local State',
+             'Microsoft/Edge/User Data/Local State', 'pf/BraveSoftware/Brave-Browser/Application/brave.exe',
+             'x86/Microsoft/Edge/Application/msedge.exe'):
+    (root / file).parent.mkdir(parents=True)
+    (root / file).touch()
+sys.modules['winreg'] = types.SimpleNamespace(HKEY_CURRENT_USER=0, OpenKey=lambda root, key: nullcontext(key),
+                                            QueryValueEx=lambda key, name: (prog, 1))
+main = runpy.run_path(sys.argv[1])['main']
+main.__globals__.update(lock=lambda: None, unlock=lambda held: None, install=lambda: None, patch=lambda pkg: None)
+subprocess.call = lambda argv, env: print(env['BH_CLOUDROOM_PREFER_PROFILE']) or 0
+for prog in ('FirefoxURL', 'MSEdgeHTM'):
+    main(['-c', 'pass'])
+`;
+    const run = spawnSync(
+      anyPython,
+      ["-I", "-c", code, join(bin, "browser-harness.py"), root],
+      { encoding: "utf8" },
+    );
+    expect(run.stdout.trim().split(/\r?\n/)).toEqual([
+      "BraveSoftware/Brave-Browser/User Data",
       "Microsoft/Edge/User Data",
     ]);
   },

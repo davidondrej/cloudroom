@@ -41,7 +41,7 @@ export function openTeleportLogin(error: unknown, providerId: string): boolean {
   if (!(error instanceof RoomHttpError) || error.code !== "teleport_login_required") {
     return false;
   }
-  if (providerId === "acp-cursor") openCursorConnection();
+  if (providerId === "acp-cursor" || providerId === "acp-grok") openCursorConnection();
   else if (providerId === "codex") openCodexConnection();
   else return false;
   return true;

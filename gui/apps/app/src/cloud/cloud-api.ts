@@ -24,6 +24,9 @@ export interface CloudThreadSummary {
   last_turn_at?: string | null;
   /** Where it runs; missing from older websites. */
   machine?: "cloud" | "vps";
+  experiment?: boolean;
+  /** A shared-sandbox child's: the thread whose sandbox it runs in. It keeps its agent. */
+  sandbox_thread_id?: string | null;
 }
 
 export interface CloudProjectSummary {
@@ -35,6 +38,8 @@ export interface CloudProjectSummary {
   default_harness: string | null;
   default_model: string | null;
   default_reasoning: string | null;
+  /** The listed project this is another computer's copy of. */
+  copy_of?: string;
 }
 
 /** The account's Cloud Credits, as the website tells the Mac (`planUsage` in web/lib/sandbox/limits.ts). */
@@ -45,6 +50,7 @@ export interface CloudUsage {
   resets_at?: string | null;
   extra_credits?: number;
   extra_credits_total?: number;
+  locked_models?: string[];
   recheck_seconds?: number;
 }
 
@@ -52,10 +58,20 @@ export interface CloudHistory {
   records: CloudRecord[];
   truncated: boolean;
   awake: boolean;
+  /** The Core session read. An agent switch starts a new one, whose sequences count from 1 again. Older websites omit it. */
+  session?: string;
+  /** A first read's: the session this one continued (an agent switch), null when none, absent when not known. */
+  continued_from?: string | null;
+  /** A `session` read's: that session's own agent, from its start. */
+  continued_agent?: { harness: string; model: string | null } | null;
 }
+/** `pending`: Core is still finishing the switch; the thread's row shows how it ends. */
+export type CloudSwitch = { harness: string; model: string | null; reasoning: string | null; pending: boolean };
 
 export interface CloudListeners {
   records: (records: CloudRecord[]) => void;
+  /** The stream's first frame: the session it follows. Older websites don't send it. */
+  session?: (session: string) => void;
   asleep: () => void;
   error: () => void;
   open: () => void;
@@ -108,6 +124,8 @@ export interface CloudUncensoredCatalog {
 export type CloudModels = Partial<Record<"codex" | "claude-code" | "antigravity" | "pi" | "cursor" | "opencode" | "hermes", CloudModel[]>> & {
   connected?: string[];
   uncensored?: CloudUncensoredCatalog;
+  /** This website switches a thread's agent (`switch_agent`). */
+  switch_agent?: boolean;
 };
 
 /** Claude's moving names, beside the exact models they mean (ADR 0249), and Codex's internal models. Neither Cores
@@ -149,7 +167,8 @@ export interface CloudApi {
   threads(): Promise<CloudThreadSummary[]>;
   projects(): Promise<CloudProjectSummary[]>;
   usage(): Promise<CloudUsage>;
-  history(threadId: string, after: number): Promise<CloudHistory>;
+  /** `session`: an earlier one's saved records (from before an agent switch); never wakes the sandbox. */
+  history(threadId: string, after: number, session?: string): Promise<CloudHistory>;
   send(
     threadId: string,
     text: string,
@@ -205,12 +224,19 @@ export interface CloudApi {
     input: { model?: string; reasoning?: string },
   ): Promise<void>;
   setSpeed(threadId: string, speed: "fast" | "default"): Promise<void>;
+  /** Another agent, or a model its session can't change in place. A website without it answers 400. */
+  switchAgent(
+    threadId: string,
+    input: { requestId: string; harness: string; model: string; reasoning?: string },
+  ): Promise<CloudSwitch>;
   create(body: CloudCreate): Promise<CloudThreadSummary>;
   warm(): Promise<void>;
   listen(
     threadId: string,
     after: number,
     listeners: CloudListeners,
+    /** The session `after` is from. Another one than the thread's gets only its `session` frame, then the end. */
+    session?: string | null,
   ): () => void;
   subscribeEvents(onChanged: () => void): () => void;
 }
@@ -243,6 +269,65 @@ export class CloudError extends Error {
     readonly code: string | null,
   ) {
     super(message);
+  }
+}
+
+/** A refusal the website lifts by itself. Each means the website did nothing, and a send repeats its request ID, so
+ *  asking again never doubles it. 409: another call holds the sandbox's lock, such as the wake an earlier message
+ *  started (web/lib/sandbox/shared.ts `SandboxBusy`). 429: its server is restoring, restarting, repairing, full or out
+ *  (routing.ts `SERVER_WAITS`). `retry_soon`, whatever status it kept: not ready yet. */
+export function temporary(failure: unknown): boolean {
+  if (!(failure instanceof CloudError)) return false;
+  const { status, code } = failure;
+  if (code === "retry_soon") return true;
+  if (status === 409) return code === "sandbox_busy" || code === "sandbox_claim_busy";
+  return status === 429 && ["sandbox_restoring", "sandbox_restarting", "sandbox_repairing", "sandbox_full", "sandbox_outage"].includes(code ?? "");
+}
+
+/** Asked again for up to 30 s at most: the composer has cleared the text, and a reload meanwhile would lose it. */
+const HOLD_MS = 30_000;
+
+/** Runs `run` until it works, asking again every 3 s, growing to 10 s, while the refusal is a temporary one, for up to
+ *  `HOLD_MS` (checked again after each pause: a page in the background sleeps longer). `waiting` is told at the first
+ *  pause; `still()` false or an aborted `signal` (Stop) ends it immediately with the last refusal. */
+export async function patient<T>(
+  run: () => Promise<T>,
+  on: { waiting?: () => void; still?: () => boolean; signal?: AbortSignal } = {},
+): Promise<T> {
+  const started = Date.now();
+  let notified = false;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await run();
+    } catch (failure) {
+      const delay = Math.min(10_000, Math.round(3000 * 1.5 ** attempt));
+      if (
+        !temporary(failure) ||
+        Date.now() - started + delay > HOLD_MS ||
+        on.still?.() === false ||
+        on.signal?.aborted
+      )
+        throw failure;
+      if (!notified) {
+        notified = true;
+        on.waiting?.();
+      }
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          clearTimeout(timer);
+          on.signal?.removeEventListener("abort", done);
+          resolve();
+        };
+        const timer = setTimeout(done, delay);
+        on.signal?.addEventListener("abort", done, { once: true });
+      });
+      if (
+        Date.now() - started > HOLD_MS ||
+        on.still?.() === false ||
+        on.signal?.aborted
+      )
+        throw failure;
+    }
   }
 }
 
@@ -301,8 +386,8 @@ export const cloudApi: CloudApi = {
       )
     ).projects,
   usage: () => request<CloudUsage>("usage"),
-  history: (threadId, after) =>
-    request<CloudHistory>(`threads/${threadId}?after=${after}`, {
+  history: (threadId, after, session) =>
+    request<CloudHistory>(`threads/${threadId}?after=${after}${session ? `&session=${encodeURIComponent(session)}` : ""}`, {
       signal: AbortSignal.timeout(HISTORY_TIMEOUT_MS),
     }),
   send: async (threadId, text, requestId, surface, attachments, serviceTier) =>
@@ -408,6 +493,8 @@ export const cloudApi: CloudApi = {
     void (await post(threadId, { action: "set_model", ...input })),
   setSpeed: async (threadId, speed) =>
     void (await post(threadId, { action: "set_speed", service_tier: speed })),
+  switchAgent: async (threadId, { requestId, ...input }) =>
+    (await post(threadId, { action: "switch_agent", request_id: requestId, ...input })) as unknown as CloudSwitch,
   create: async (body) =>
     (
       await request<{ thread: CloudThreadSummary }>("threads", {
@@ -418,13 +505,17 @@ export const cloudApi: CloudApi = {
     ).thread,
   warm: async () =>
     void (await request<{ ok: true }>("warm", { method: "POST" })),
-  listen(threadId, after, listeners) {
+  listen(threadId, after, listeners, session) {
     const source = new EventSource(
-      `/__cloud/threads/${threadId}/stream?after=${after}&forms=1`,
+      `/__cloud/threads/${threadId}/stream?after=${after}&forms=1${session ? `&session=${encodeURIComponent(session)}` : ""}`,
     );
     source.onopen = listeners.open;
     source.onmessage = (event) =>
       listeners.records(JSON.parse(event.data) as CloudRecord[]);
+    source.addEventListener("session", (event) => {
+      const { session } = JSON.parse((event as MessageEvent<string>).data) as { session?: unknown };
+      if (typeof session === "string") listeners.session?.(session);
+    });
     source.addEventListener("asleep", () => {
       source.close();
       listeners.asleep();

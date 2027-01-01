@@ -2,79 +2,70 @@ import { z } from "zod";
 
 type Args = Record<string, unknown>;
 
-/** `value` and every object inside it: a run_steps call, its steps, their arguments and checks, and its end read. */
+const isArgs = (value: unknown): value is Args => Boolean(value) && typeof value === "object" && !Array.isArray(value);
+
+/** `value` and every object inside it: a run_steps call, its steps, their arguments, and its end read. */
 export const nested = (value: unknown): Args[] =>
   value && typeof value === "object" ? [value as Args, ...Object.values(value).flatMap(nested)] : [];
 
 /**
- * Cua lets each step, check and read of a run_steps call pick its own window, and matches apps by part of their name.
- * That could reach an app we never checked, even Cloudroom, so everything stays on the call's own pid: whatever names
- * a window gets that pid too, because Cua needs all of them to match. Returns why the call is refused, or null.
- * Read against batch_tools.rs and batch_tools/locate.rs in Cua 0.84.1. Read them again on each driver update.
+ * A run_steps step's tool and arguments, in the three forms Cua takes ({tool,args}, {tool,...args}, {<tool>:args}),
+ * as batch_tools.rs split_step reads them. The arguments are the step's own object, so a change reaches the driver.
+ * Null for any other shape, which Cua refuses too.
+ */
+function splitStep(step: unknown): [string, Args] | null {
+  if (!isArgs(step)) return null;
+  const { tool, args, ...rest } = step;
+  if ("tool" in step) {
+    if (typeof tool !== "string") return null;
+    return args == null ? [tool, step] : isArgs(args) ? [tool, args] : null;
+  }
+  const fields = Object.keys(rest).filter((key) => rest[key] != null);
+  const only = fields.length === 1 && args == null ? rest[fields[0]!] : null;
+  return isArgs(only) ? [fields[0]!, only] : null;
+}
+
+const ONE_WINDOW =
+  "run_steps works in one window of one app: put its pid and window_id on the call itself, and leave out app, target, desktop scope, foreground_fallback and any other pid. Use another call for another app.";
+
+/**
+ * Cua lets each step and the end read pick its own window, and since 0.87 runs a step that names no pid in the window
+ * of its element_token, whatever app that is. That could reach an app we never checked, even Cloudroom, so everything
+ * stays on the call's pid: a step that names none gets it, with the window it would otherwise inherit, and whatever
+ * names a window gets that pid too, because Cua needs them to match. Returns why the call is refused, or null.
+ * Read against batch_tools.rs in Cua 0.88.0. Read it again on each driver update.
  */
 export function holdToApp(call: Args): string | null {
+  // The end read needs a window too: Cua refuses the whole call without one.
+  // Cua sends a window ID above 2^53 as its decimal string, and takes either form back.
+  if (typeof call.window_id !== "number" && !/^\d+$/.test(String(call.window_id))) return ONE_WINDOW;
+  let window: unknown = call.window_id;
+  for (const step of Array.isArray(call.steps) ? call.steps : []) {
+    const args = splitStep(step)?.[1];
+    if (!args) return 'Write each run_steps step as {"tool":"click","args":{...}} or {"click":{...}}.';
+    if (args.pid == null) {
+      args.pid = call.pid;
+      args.window_id ??= window;
+    }
+    window = args.window_id ?? window;
+  }
   for (const part of nested(call)) {
     if ("window" in part || "window_id" in part) part.pid ??= call.pid;
     const outside = part.app || part.target || part.scope === "desktop" || (part.pid ?? call.pid) !== call.pid;
-    if (outside || part.foreground_fallback)
-      return "run_steps works in one app: put its pid on the call itself, and leave out app, target, desktop scope, foreground_fallback and any other pid. Use another call for another app.";
+    if (outside || part.foreground_fallback) return ONE_WINDOW;
   }
   return null;
 }
 
-// Reads Cua skips between steps (batch_tools.rs OBSERVATION_TOOLS), plus any tool named like "screenshot".
-const READS = new Set(["get_window_state", "get_desktop_state", "get_browser_state", "list_windows", "verify_state", "zoom"]);
-const STEP_KEYS = new Set(["tool", "args", "wait_for", "expect", "timeout_ms"]);
-
-function readStep(step: unknown): [string, Args] | null {
-  if (!step || typeof step !== "object" || "wait_for" in step || "expect" in step) return null;
-  const s = step as Args;
-  const keys = Object.keys(s).filter((key) => !STEP_KEYS.has(key));
-  const [name, args] = "tool" in s ? [s.tool, s.args] : keys.length === 1 ? [keys[0], s[keys[0]]] : [];
-  if (typeof name !== "string") return null;
-  const tool = READS.has(name) ? name : name.toLowerCase().includes("screenshot") ? "screenshot" : null;
-  return tool ? [tool, args && typeof args === "object" && !Array.isArray(args) ? (args as Args) : {}] : null;
-}
-
-// The reads a run_steps call ends with, last first, as batch_tools.rs takes them: only while an action comes before.
-function tailReads(call: Args): [string, Args][] {
-  let steps: unknown[] = Array.isArray(call.steps) ? call.steps : [];
-  const reads: [string, Args][] = [];
-  while (steps.slice(0, -1).some((step) => !readStep(step))) {
-    const read = readStep(steps.at(-1));
-    if (!read) break;
-    reads.push(read);
-    steps = steps.slice(0, -1);
-  }
-  return reads;
-}
-
 /**
- * The get_window_state arguments of a run_steps call's end read, as Cua builds them: the reads the call ends with become
- * that read. The last get_window_state gives its arguments under `observe`'s, a "screenshot" step asks for a
- * screenshot, and a final zoom needs one to crop.
+ * The get_window_state arguments of a run_steps call's end read, as Cua builds them: a final get_window_state step
+ * after at least one action becomes that read, under `observe`'s arguments.
  */
 export function endRead(call: Args): Args {
-  let last: Args | undefined;
-  let zoom = false;
-  for (const [tool, args] of tailReads(call)) {
-    if (tool === "zoom") zoom = true;
-    else if (tool === "get_window_state") last ??= args;
-    else if (tool === "screenshot") last ??= { include_screenshot: true };
-  }
-  const observe = call.observe && typeof call.observe === "object" ? (call.observe as Args) : {};
-  return { ...last, ...observe, ...(zoom && { include_screenshot: true }) };
-}
-
-/**
- * Each zoom a run_steps call ends with sends its image inline, after the steps acted. Cua sends at most 8 images in one
- * reply (ring.rs SLOTS) and fails the whole reply past that, so the agent loses what its steps did. The end read can
- * take one slot, so 7 zooms is the most that always fits. Core's `too_many_zooms` refuses the same in Cloud.
- */
-export function tooManyZooms(call: Args): string | null {
-  return tailReads(call).filter(([tool]) => tool === "zoom").length > 7
-    ? "run_steps can end with at most 7 zoom steps: one reply carries at most 8 images, and the end read can take one. Zoom the rest in another call."
-    : null;
+  const steps: unknown[] = Array.isArray(call.steps) ? call.steps : [];
+  const last = steps.length > 1 ? splitStep(steps.at(-1)) : null;
+  const read = last?.[0] === "get_window_state" ? last[1] : {};
+  return { ...read, ...(isArgs(call.observe) ? call.observe : {}) };
 }
 
 const replySchema = z.object({
@@ -87,11 +78,11 @@ const replySchema = z.object({
   hint: z.string().optional(),
 });
 
+/** How Cua (since 0.88) reports a refused or failed call, or a read's missing screenshot. */
+export const refusalSchema = z.object({ refusal: z.object({ message: z.string() }) });
+
 // By the phase a step stopped in. Any other phase comes before its action.
-const FAILED: Record<string, string> = {
-  action: "FAILED (it may still have acted)",
-  expect: "CHECK FAILED (the step itself ran)",
-};
+const FAILED: Record<string, string> = { action: "FAILED (it may still have acted)" };
 
 /**
  * A run_steps reply as text: each step, then the window after the last one. From JSON, agents cut the window away and
@@ -103,6 +94,8 @@ export function stepsReply(stdout: string): string {
     const window = observation?.state;
     // The end read's screenshot sits in its window.
     const shot = screenshot_file ?? (typeof window?.screenshot_file === "string" ? window.screenshot_file : undefined);
+    // Since Cua 0.88 a read whose screenshot failed still answers with its tree.
+    const noShot = refusalSchema.safeParse(window?.screenshot_error);
     return `${[
       ...steps.map(
         ({ index, tool, ok, phase = "", message = "" }) =>
@@ -113,6 +106,7 @@ export function stepsReply(stdout: string): string {
         ? `window_id=${window.window_id} pid=${window.pid} title=${JSON.stringify(window.window_title)}. element_token for row [N] = ${window.snapshot_id}:N`
         : `No window to read: ${observation?.message}`,
       shot && `screenshot_file: ${shot}`,
+      noShot.success && `No screenshot: ${noShot.data.refusal.message}`,
       hint && `hint: ${hint}`,
       window?.tree_markdown ?? window?.tree_diff,
     ]

@@ -6,7 +6,9 @@ import { BottomAnchorContext } from "@/components/ui/bottom-anchored-scroll-body
 import { ThreadTimelineSurface } from "./ThreadTimelineSurface";
 
 vi.mock("./WaitingWakes.js", () => ({ WaitingWakes: () => "Waiting wakes" }));
+vi.mock("./WaitingReport.js", () => ({ WaitingReport: () => null }));
 vi.mock("./LoopOffer.js", () => ({ LoopOffer: () => null }));
+vi.mock("./OfflineRow.js", () => ({ isOfflineRow: () => false, OfflineRow: () => null, useNoInternet: () => undefined }));
 vi.mock("@/hooks/queries/system-queries", () => ({
   useSystemConfig: () => ({ data: undefined }),
 }));

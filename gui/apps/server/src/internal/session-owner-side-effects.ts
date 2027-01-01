@@ -32,6 +32,7 @@ import {
 import { queueChildThreadLostBackgroundWorkNotifications } from "../services/threads/child-thread-notifications.js";
 import { interruptEnvironmentProvisioningForHost } from "../services/environments/environment-engine.js";
 import { withDaemonExit } from "../services/system/auth-failure-telemetry.js";
+import { disconnectTerminals } from "../services/terminals/reconnect.js";
 
 const DAEMON_RESTARTED_PENDING_INTERACTION_REASON =
   "Host daemon restarted while awaiting user interaction; retry the thread to continue";
@@ -154,9 +155,7 @@ export async function handleHostSessionOpened(
       } else {
         deps.hub.closeDaemonSession(args.previousSession.id, "replaced");
       }
-      deps.terminalSessions.handleDaemonSessionClosed({
-        sessionId: args.previousSession.id,
-      });
+      disconnectTerminals(deps, args.hostId);
     }
 
     if (!sameDaemonInstance) {
@@ -232,9 +231,7 @@ export function handleDaemonSocketClosed(
   if (!session || session.status !== "active") {
     return;
   }
-  deps.terminalSessions.handleDaemonSessionClosed({
-    sessionId: args.sessionId,
-  });
+  disconnectTerminals(deps, session.hostId);
 
   if (args.code !== undefined) socketCloseCodes.set(args.sessionId, args.code);
   closeSession(deps.db, deps.hub, args.sessionId, "daemon-disconnect");
@@ -329,9 +326,6 @@ export function handleHostRemoved(
   closeSession(deps.db, deps.hub, args.sessionId, "expired");
   forgetReportedRunningThreads(args.sessionId);
   deps.hub.closeDaemonSession(args.sessionId, "expired");
-  deps.terminalSessions.handleDaemonSessionClosed({
-    sessionId: args.sessionId,
-  });
   interruptPendingInteractionsForHostThreads(deps, {
     hostId: args.hostId,
     reason: DAEMON_DISCONNECTED_PENDING_INTERACTION_REASON,

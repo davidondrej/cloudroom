@@ -47,20 +47,32 @@ function readSeenList(key: string): string[] {
   }
 }
 
-async function runExclusive(lockName: string, fn: () => void): Promise<void> {
+async function runExclusive(lockName: string, fn: () => Promise<void>) {
   const locks = typeof navigator === "undefined" ? undefined : navigator.locks;
   if (typeof locks?.request !== "function") return fn();
   let entered = false;
   try {
     await locks.request(lockName, () => {
       entered = true;
-      fn();
+      return fn();
     });
   } catch (error) {
     if (entered) throw error;
-    fn();
+    return fn();
   }
 }
+
+// The system draws a notification, so Streamer mode can't mask one. While it is on, one only says what happened.
+const HIDDEN_TITLES = {
+  finished: "A chat finished",
+  error: "A chat hit an error",
+  question: "A chat needs you",
+  loop: "A loop needs you",
+};
+const hideText = (message: ClientNotification): ClientNotification =>
+  message.threadId !== null && document.documentElement.hasAttribute("data-streamer-mode")
+    ? { ...message, title: HIDDEN_TITLES[message.kind ?? "question"], body: "" }
+    : message;
 
 function focusWindowsBridge(): void {
   const bridge = getDesktopBridge();
@@ -99,7 +111,7 @@ export function createClientDelivery(
   };
   window.addEventListener("pagehide", onPageHide);
 
-  function openNotification(message: ClientNotification): void {
+  function openNotification(message: ClientNotification): void | Promise<boolean> {
     const tag = `room-${message.threadId ?? message.id}`;
     const options: NotificationOptions = { body: message.body };
     const platform = getDesktopBridge()?.platform;
@@ -115,7 +127,28 @@ export function createClientDelivery(
     } else {
       options.tag = tag;
     }
-    const notification = new Notification(message.title, options);
+    let notification: Notification;
+    try {
+      notification = new Notification(message.title, options);
+    } catch (error) {
+      // Android Chrome only allows notifications through a service worker.
+      const worker = clientChannel() === "web" && navigator.serviceWorker;
+      if (!(error instanceof TypeError) || !worker) throw error;
+      return worker.getRegistration().then(async (registration) => {
+        if (!registration) throw error;
+        // A hidden tab can still receive the same turn as a phone push.
+        if (message.threadId !== null && document.hidden) {
+          const subscription = await registration.pushManager?.getSubscription();
+          if (subscription && document.hidden) return false;
+        }
+        if (!canNotify()) return false;
+        await registration.showNotification(message.title, {
+          ...options,
+          data: { thread: message.threadId },
+        });
+        return true;
+      });
+    }
     active.set(tag, notification);
     const forget = () => {
       if (active.get(tag) === notification) active.delete(tag);
@@ -142,15 +175,16 @@ export function createClientDelivery(
       const channel = clientChannel();
       if (!parsed.success || !parsed.data.channels.includes(channel)) return;
 
-      const message = parsed.data;
-      await runExclusive(`room-notifications-${channel}`, () => {
+      const message = hideText(parsed.data);
+      await runExclusive(`room-notifications-${channel}`, async () => {
         if (!canNotify()) return;
         const storageKey = `room.push-notifications.seen.${channel}`;
         const memoryKey = `${channel}:${message.id}`;
         const stored = readSeenList(storageKey);
         if (memorySeen.has(memoryKey) || stored.includes(message.id)) return;
 
-        openNotification(message);
+        const pending = openNotification(message);
+        if (pending && !(await pending)) return;
         memorySeen.add(memoryKey);
         if (memorySeen.size > SEEN_LIMIT) {
           const oldest = memorySeen.values().next().value;

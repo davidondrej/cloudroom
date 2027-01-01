@@ -5,13 +5,16 @@ import {
   chmod,
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
+  realpath,
   rm,
   symlink,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { POWERSHELL_TLS12 } from "@cloudroom/provider-bridge-protocol/bridge-kit";
 import { describe, expect, it, vi } from "vitest";
 import {
   ANTIGRAVITY_ACP_MAINTENANCE,
@@ -22,6 +25,7 @@ import {
   getAcpProviderHealth,
   getAcpProviderInstallationRun,
   getAcpProviderInstallationStatus,
+  setBridgeTempDir,
   withKimiMirrorForThisMachine,
 } from "./provider-maintenance.js";
 
@@ -251,16 +255,16 @@ describe("ACP provider maintenance", () => {
   );
 
   // #1823: cmux ships a `grok` wrapper that only forwards to the real CLI.
-  it.skipIf(process.platform === "win32")(
-    "treats a wrapper whose CLI is missing as not installed",
-    async () => {
+  it.skipIf(process.platform === "win32").each([
+    ["grok", 'echo "Error: grok not found in PATH" >&2\nexit 127'],
+    ["cursor-agent", 'echo "grok 2.0.31 (6601fc1d2a9d) [unified]"'],
+  ])(
+    "treats a %s that isn't the real CLI as not installed",
+    async (name, script) => {
       const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-grok-"));
       try {
-        const command = path.join(dir, "grok");
-        await writeFile(
-          command,
-          `#!/bin/sh\necho "Error: grok not found in PATH" >&2\nexit 127\n`,
-        );
+        const command = path.join(dir, name);
+        await writeFile(command, `#!/bin/sh\n${script}\n`);
         await chmod(command, 0o755);
         const target = {
           maintenance: undefined,
@@ -436,12 +440,53 @@ exit 0
     },
   );
 
+  // #5667: agy loads `.agents/` hooks and MCP servers from its working folder up, outside any sandbox.
+  it.skipIf(process.platform === "win32")(
+    "runs agy's usage and plan probes only in the bridge's temp folder",
+    async () => {
+      const dir = await realpath(
+        await mkdtemp(path.join(tmpdir(), "bb-acp-agy-cwd-")),
+      );
+      try {
+        const bridge = await mkdtemp(path.join(dir, "bridge-"));
+        const runs = async (name: string, tempDir: string | null) => {
+          const command = path.join(dir, name);
+          await writeFile(
+            command,
+            `#!/bin/sh\necho "$1 $(pwd -P)" >> "${command}.log"\n[ "$1" = models ] && exit 0\n[ "$1" = acp ] || exit 0\nread _; read new; echo "$new" >> "${command}.log"\n`,
+            { mode: 0o755 },
+          );
+          // A fresh module, as a bridge starts: start() may not have handed over its temp folder.
+          vi.resetModules();
+          const fresh = await import("./provider-maintenance.js");
+          if (tempDir !== null) fresh.setBridgeTempDir(tempDir);
+          await fresh.ANTIGRAVITY_ACP_MAINTENANCE.readUsage(command);
+          return (await readFile(`${command}.log`, "utf8")).trim().split("\n");
+        };
+        // `agy models` runs where the bridge runs; without the folder, nothing else starts.
+        const models = `models ${await realpath(process.cwd())}`;
+        expect(await runs("agy-none", null)).toEqual([models]);
+        const [modelsRun, status, acp, sessionNew] = await runs("agy", bridge);
+        expect(modelsRun).toBe(models);
+        expect(status!.replace(/agy-usage-[^/]+$/, "")).toBe(
+          `--settings ${bridge}/`,
+        );
+        expect(acp).toBe(`acp ${bridge}`);
+        expect(JSON.parse(sessionNew!).params.cwd).toBe(bridge);
+        expect(await readdir(bridge)).toEqual([]);
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
   // #3564: agy starts the user's MCP servers and leaves them running when it exits.
   it.skipIf(process.platform === "win32")(
     "ends the MCP servers agy's usage and tier probes started",
     async () => {
       const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-agy-mcp-"));
       try {
+        setBridgeTempDir(dir);
         const command = path.join(dir, "agy");
         await writeFile(
           command,
@@ -487,6 +532,7 @@ read _
     async () => {
       const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-agy-region-"));
       try {
+        setBridgeTempDir(dir);
         const readUsage = async (name: string, status: string | null) => {
           const command = path.join(dir, name);
           await writeFile(
@@ -607,7 +653,7 @@ exit 1
     const windows = acpInstallerCommand(installer, "win32");
     expect(windows).toMatchObject({
       command: "powershell.exe",
-      displayCommand: "irm https://code.kimi.ai/kimi-code/install.ps1 | iex",
+      displayCommand: `${POWERSHELL_TLS12} irm https://code.kimi.ai/kimi-code/install.ps1 | iex`,
     });
     // Its failure path asks "Press Enter to exit"; nobody answers.
     expect(windows.args).toContain("-NonInteractive");
@@ -666,10 +712,11 @@ exit 1
         "-ExecutionPolicy",
         "Bypass",
         "-Command",
-        "$ErrorActionPreference = 'Stop'; $LASTEXITCODE = 0; & ([scriptblock]::Create((irm https://hermes-agent.nousresearch.com/install.ps1))) -NonInteractive; if ($LASTEXITCODE) { exit $LASTEXITCODE }",
+        "$ErrorActionPreference = 'Stop'; $LASTEXITCODE = 0; try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }; & ([scriptblock]::Create((irm https://hermes-agent.nousresearch.com/install.ps1))) -NonInteractive; if ($LASTEXITCODE) { exit $LASTEXITCODE }",
       ],
+      // TLS 1.2 on, as pinned scripts had it (#6175).
       displayCommand:
-        "& ([scriptblock]::Create((irm https://hermes-agent.nousresearch.com/install.ps1))) -NonInteractive",
+        "try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }; & ([scriptblock]::Create((irm https://hermes-agent.nousresearch.com/install.ps1))) -NonInteractive",
     });
     expect(acpInstallerCommand(installer, "darwin")).toMatchObject({
       command: "sh",
@@ -677,6 +724,10 @@ exit 1
         'bash "$tmp" --non-interactive </dev/null',
       ),
     });
+    // Neither the download nor a redirect may leave https (#6175).
+    expect(acpInstallerCommand(installer, "linux").displayCommand).toContain(
+      "curl -fsSL --proto '=https' --proto-redir '=https' https://hermes-agent.nousresearch.com/install.sh -o",
+    );
     expect(acpInstallerCommand(installer, "linux").command).toBe("sh");
   });
 
@@ -718,6 +769,48 @@ exit 1
         expect(await readFile(path.join(dir, "ran"), "utf8")).toBe(
           `--commit ${pinnedCommit}\n`,
         );
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "hands a pinned script its variables in both shells, like the release Agent Zero installs (#6175)",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-env-"));
+      try {
+        const script = `echo "$A0_PACKAGE_SPEC" > '${dir}/ran'\n`;
+        await writeFile(
+          path.join(dir, "curl"),
+          `#!/bin/sh\nwhile [ "$1" != -o ]; do shift; done\ncat > "$2" <<'EOF'\n${script}EOF\n`,
+          { mode: 0o755 },
+        );
+        const spec = "a0 @ https://example.test/a0.zip";
+        const installer = acpInstallerSchema.parse({
+          scriptUrl: "https://example.test/install.sh",
+          scriptSha256: createHash("sha256").update(script).digest("hex"),
+          powershellUrl: "https://example.test/install.ps1",
+          powershellSha256: "a".repeat(64),
+          env: { A0_PACKAGE_SPEC: spec },
+          powershellEnv: { A0_PACKAGE_SPEC: spec },
+        });
+        const { command, args } = acpInstallerCommand(installer, "linux");
+        const run = spawnSync(command, args, {
+          env: { ...process.env, PATH: `${dir}:${process.env.PATH}` },
+        });
+        expect(run.status).toBe(0);
+        expect(await readFile(path.join(dir, "ran"), "utf8")).toBe(`${spec}\n`);
+        expect(acpInstallerCommand(installer, "win32").args.at(-1)).toContain(
+          `$env:A0_PACKAGE_SPEC = '${spec}'; & ([scriptblock]::Create(`,
+        );
+        // A value that could end the quotes never parses.
+        expect(
+          acpInstallerSchema.safeParse({
+            scriptUrl: "https://example.test/install.sh",
+            env: { A0_PACKAGE_SPEC: "x'; rm -rf ~; '" },
+          }).success,
+        ).toBe(false);
       } finally {
         await rm(dir, { recursive: true, force: true });
       }
@@ -803,7 +896,7 @@ exit 1
       "win32",
     );
     expect(args.at(-1)).toBe(
-      `$ErrorActionPreference = 'Stop'; $LASTEXITCODE = 0; [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12; $b = (New-Object Net.WebClient).DownloadData('${url}'); $sha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b)).Replace('-', '').ToLower(); if ($sha -ne '${sha256}') { throw "Refusing to run ${url}: its SHA-256 $sha is not the pinned ${sha256}" }; & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($b).TrimStart([char]0xFEFF))) -NonInteractive -Commit '${pinnedCommit}'; if ($LASTEXITCODE) { exit $LASTEXITCODE }`,
+      `$ErrorActionPreference = 'Stop'; $LASTEXITCODE = 0; try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }; $b = (New-Object Net.WebClient).DownloadData('${url}'); $sha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b)).Replace('-', '').ToLower(); if ($sha -ne '${sha256}') { throw "Refusing to run ${url}: its SHA-256 $sha is not the pinned ${sha256}" }; & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($b).TrimStart([char]0xFEFF))) -NonInteractive -Commit '${pinnedCommit}'; if ($LASTEXITCODE) { exit $LASTEXITCODE }`,
     );
   });
 
@@ -811,14 +904,14 @@ exit 1
     const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
     Object.defineProperty(process, "platform", { ...platform, value: "win32" });
     try {
-      expect(CURSOR_ACP_MAINTENANCE.installer(null)).toMatchObject({
+      expect(CURSOR_ACP_MAINTENANCE.installer!(null)).toMatchObject({
         command: "powershell.exe",
-        displayCommand: "irm https://cursor.com/install?win32=true | iex",
+        displayCommand: `${POWERSHELL_TLS12} irm https://cursor.com/install?win32=true | iex`,
       });
       // The script deletes the install, running versions included: update in
       // place, with CI set so `update` can't switch cursor-agent to Grok.
       expect(
-        CURSOR_ACP_MAINTENANCE.installer("C:\\O'N\\ca.cmd").args,
+        CURSOR_ACP_MAINTENANCE.installer!("C:\\O'N\\ca.cmd").args,
       ).toContain(
         "$env:CI = '1'; & 'C:\\O''N\\ca.cmd' update; exit $LASTEXITCODE",
       );

@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import {
   CUSTOM_CODE_THEME_JSON_MAX_LENGTH,
@@ -17,6 +17,8 @@ const CONVENTION_CODE_THEME_FILES = {
   dark: "pierre-dark.json",
   light: "pierre-light.json",
 } as const;
+
+type ThemeSide = "dark" | "light";
 
 interface PluginThemeCodeThemePaths {
   dark?: string;
@@ -38,65 +40,55 @@ function resolveWithinRoot(
   return resolved;
 }
 
-function readThemeJsonFile(path: string): DeclaredCodeThemeSlot["file"] | null {
+function readBoundedJsonFile(filePath: string): unknown | null {
   let raw: string;
   try {
-    raw = readFileSync(path, "utf8");
+    raw = readFileSync(filePath, "utf8");
   } catch {
     return null;
   }
   if (raw.length > CUSTOM_CODE_THEME_JSON_MAX_LENGTH) return null;
-  let parsed: unknown;
   try {
-    parsed = JSON.parse(raw);
+    return JSON.parse(raw);
   } catch {
     return null;
   }
-  return parseVscodeThemeJson(parsed);
 }
 
-function resolveDeclaredSlot(
-  sourceId: string,
-  side: "dark" | "light",
+function parseNamedCodeThemeSlot(
   value: string,
-  rootDir: string,
 ): DeclaredCodeThemeSlot | undefined {
-  if (!isCodeThemeFilePath(value)) {
-    const name = codeThemeNameSchema.safeParse(value);
-    return name.success ? { name: name.data } : undefined;
+  const name = codeThemeNameSchema.safeParse(value);
+  return name.success ? { name: name.data } : undefined;
+}
+
+function readFileCodeThemeSlot(
+  sourceId: string,
+  side: ThemeSide,
+  filePath: string,
+): DeclaredCodeThemeSlot | undefined {
+  const parsed = readBoundedJsonFile(filePath);
+  const file = parsed === null ? null : parseVscodeThemeJson(parsed);
+  return file === null
+    ? undefined
+    : { name: formatRegisteredCodeThemeName(sourceId, side), file };
+}
+
+function collectDeclaredCodeTheme(
+  resolveSide: (side: ThemeSide) => DeclaredCodeThemeSlot | undefined,
+): DeclaredCodeTheme | null {
+  const declared: DeclaredCodeTheme = {};
+  for (const side of ["dark", "light"] as const) {
+    const slot = resolveSide(side);
+    if (slot) declared[side] = slot;
   }
-  let path: string;
-  try {
-    path = resolveWithinRoot(rootDir, value, `codeTheme.${side}`);
-  } catch {
-    return undefined;
-  }
-  const file = readThemeJsonFile(path);
-  if (file === null) return undefined;
-  return {
-    name: formatRegisteredCodeThemeName(sourceId, side),
-    file,
-  };
+  return declared.dark || declared.light ? declared : null;
 }
 
 function readThemeManifestDeclaration(
   themeDir: string,
 ): UiCodeThemeDeclaration | null {
-  const path = join(themeDir, THEME_MANIFEST_FILE_NAME);
-  if (!existsSync(path)) return null;
-  let raw: string;
-  try {
-    raw = readFileSync(path, "utf8");
-  } catch {
-    return null;
-  }
-  if (raw.length > CUSTOM_CODE_THEME_JSON_MAX_LENGTH) return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return null;
-  }
+  const parsed = readBoundedJsonFile(join(themeDir, THEME_MANIFEST_FILE_NAME));
   if (parsed === null || typeof parsed !== "object") return null;
   const codeTheme = (parsed as { codeTheme?: unknown }).codeTheme;
   if (codeTheme === undefined) return {};
@@ -114,14 +106,19 @@ export function readCustomThemeCodeTheme(
 ): DeclaredCodeTheme | null {
   const themeDir = join(themeRoot, name);
   const manifest = readThemeManifestDeclaration(themeDir);
-  const darkRef = manifest?.dark ?? CONVENTION_CODE_THEME_FILES.dark;
-  const lightRef = manifest?.light ?? CONVENTION_CODE_THEME_FILES.light;
-  const declared: DeclaredCodeTheme = {};
-  const dark = resolveDeclaredSlot(name, "dark", darkRef, themeDir);
-  const light = resolveDeclaredSlot(name, "light", lightRef, themeDir);
-  if (dark) declared.dark = dark;
-  if (light) declared.light = light;
-  return declared.dark || declared.light ? declared : null;
+  return collectDeclaredCodeTheme((side) => {
+    const ref = manifest?.[side] ?? CONVENTION_CODE_THEME_FILES[side];
+    if (!isCodeThemeFilePath(ref)) return parseNamedCodeThemeSlot(ref);
+    try {
+      return readFileCodeThemeSlot(
+        name,
+        side,
+        resolveWithinRoot(themeDir, ref, `codeTheme.${side}`),
+      );
+    } catch {
+      return undefined;
+    }
+  });
 }
 
 export function readPluginThemeCodeTheme(
@@ -129,33 +126,22 @@ export function readPluginThemeCodeTheme(
   declaration: UiCodeThemeDeclaration | undefined,
   paths: PluginThemeCodeThemePaths,
 ): DeclaredCodeTheme | null {
-  const declared: DeclaredCodeTheme = {};
-  for (const side of ["dark", "light"] as const) {
-    const path = paths[side];
-    const declaredValue = declaration?.[side];
-    if (path !== undefined) {
-      const file = readThemeJsonFile(path);
-      if (file !== null) {
-        declared[side] = {
-          name: formatRegisteredCodeThemeName(sourceId, side),
-          file,
-        };
-      }
-    } else if (
-      declaredValue !== undefined &&
-      !isCodeThemeFilePath(declaredValue)
-    ) {
-      const name = codeThemeNameSchema.safeParse(declaredValue);
-      if (name.success) declared[side] = { name: name.data };
+  return collectDeclaredCodeTheme((side) => {
+    const filePath = paths[side];
+    if (filePath !== undefined) {
+      return readFileCodeThemeSlot(sourceId, side, filePath);
     }
-  }
-  return declared.dark || declared.light ? declared : null;
+    const declaredValue = declaration?.[side];
+    return declaredValue !== undefined && !isCodeThemeFilePath(declaredValue)
+      ? parseNamedCodeThemeSlot(declaredValue)
+      : undefined;
+  });
 }
 
 export function resolvePluginCodeThemePath(
   rootDir: string,
   themeId: string,
-  side: "dark" | "light",
+  side: ThemeSide,
   value: string,
 ): string {
   return resolveWithinRoot(

@@ -625,6 +625,7 @@ vi.mock("@/hooks/useCommandSuggestions", () => ({
 vi.mock("@/hooks/usePromptDraftStorage", () => ({
   flushPromptDraftNotifies: () => false,
   hasPendingPromptDraftNotifies: () => false,
+  holdPendingPromptMessage: () => () => undefined,
   usePromptDraftStorage: () => mocks.promptDraft,
   useFailedPromptMessages: () => ({ message: null, count: 0, restore: vi.fn(), dismiss: vi.fn() }),
 }));
@@ -1874,6 +1875,16 @@ describe("ThreadDetailPromptArea", () => {
     fireEvent.click(
       screen.getByRole("button", { name: "Edit queued message 1" }),
     );
+    // The app can't tell whether Cloud ran it: the edit stays open with its text.
+    const editor = () =>
+      within(screen.getByTestId("inline-queued-message-editor")).getByRole(
+        "textbox",
+        { name: "Composer message" },
+      ) as HTMLInputElement;
+    fireEvent.change(editor(), { target: { value: "Rewritten" } });
+    mocks.queuedMessages = [makeQueuedMessage({ mayHaveRun: true })];
+    view.rerender(buildPromptAreaElement());
+    expect(editor().value).toBe("Rewritten");
     mocks.queuedMessages = [];
     view.rerender(buildPromptAreaElement());
     await waitFor(() =>
@@ -1885,6 +1896,10 @@ describe("ThreadDetailPromptArea", () => {
         ).value,
       ).toBe("Untouched bottom draft"),
     );
+    // Nobody edits it now, so a message that may have run isn't shown.
+    mocks.queuedMessages = [makeQueuedMessage({ mayHaveRun: true })];
+    view.rerender(buildPromptAreaElement());
+    expect(screen.getByTestId("queued-message-count").textContent).toBe("0");
     expect(mocks.promptDraft.setDraft).not.toHaveBeenCalled();
   });
 

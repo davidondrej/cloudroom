@@ -59,7 +59,9 @@ import {
   shouldUseMacosDesktopChrome,
 } from "@/lib/room-desktop";
 import type { SplitSide } from "@/lib/split/layout";
+import { PaneArrangementMenuItems } from "@/views/thread-detail/pane-maximize-button";
 import { GitDiffTabContent } from "./diff-tab-host";
+import { FileBarProvider } from "./file-bar";
 import {
   PanelEdgeResizeHandle,
   PanelTopChrome,
@@ -420,7 +422,20 @@ export function ThreadSecondaryPanel(p: ThreadSecondaryPanelProps) {
         />
       ) : null;
 
-    return (
+    const fullScreen = args.useArrangementBtn
+      ? args.onToggleFullScreen &&
+        !args.isFullScreen && {
+          onMoveToSide: args.onMoveActiveTabToSide,
+          onToggleFullScreen: args.onToggleFullScreen,
+        }
+      : args.showOuterControls &&
+        collapseControl &&
+        !collapseControl.isFullScreen && {
+          label: collapseControl.label,
+          onToggleFullScreen: collapseControl.onClick,
+        };
+
+    const surface = (
       <ImageTabLightboxProvider
         activeTabId={args.activeTabId}
         tabs={args.surfaceTabs}
@@ -534,6 +549,16 @@ export function ThreadSecondaryPanel(p: ThreadSecondaryPanelProps) {
           )}
         </div>
       </ImageTabLightboxProvider>
+    );
+
+    return (
+      <FileBarProvider
+        paneItems={
+          fullScreen ? <PaneArrangementMenuItems {...fullScreen} /> : null
+        }
+      >
+        {surface}
+      </FileBarProvider>
     );
   };
 

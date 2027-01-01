@@ -40,7 +40,6 @@ import {
 } from "../../src/services/system/app-version.js";
 import { createRoomAppManagedConfigReloader } from "../../src/services/system/app-managed-config.js";
 import { createNoopTelemetryService } from "../../src/services/system/telemetry.js";
-import { TerminalSessionLifecycle } from "../../src/services/terminals/terminal-session-lifecycle.js";
 import { createLifecycleDedupers } from "../../src/lifecycle-dedupers.js";
 import type { ServerAppDeps, ServerRuntimeConfig } from "../../src/types.js";
 import type { NotificationHub } from "../../src/ws/hub.js";
@@ -100,10 +99,6 @@ export async function installTestBuiltinPlugin(
 
 export type TestAppHarnessConfigOverrides = Partial<ServerRuntimeConfig> & {
   appVersionService?: AppVersionService;
-  cloudTerminal?: ConstructorParameters<
-    typeof TerminalSessionLifecycle
-  >[0]["cloudTerminal"];
-  terminalCloseTimeoutMs?: number;
   nativeRootsClock?: () => number;
   seedFirstPartyProviders?: boolean;
   extraProviders?: readonly {
@@ -167,8 +162,6 @@ export async function createTestAppHarness(
 ): Promise<TestAppHarness> {
   const {
     appVersionService,
-    cloudTerminal,
-    terminalCloseTimeoutMs,
     nativeRootsClock,
     seedFirstPartyProviders = true,
     ...configOverrides
@@ -252,18 +245,6 @@ export async function createTestAppHarness(
     appUrl: "https://bb.example.test",
     ...configOverrides,
   };
-  const terminalSessions = new TerminalSessionLifecycle({
-    attachTimeoutMs: 50,
-    ...(cloudTerminal === undefined ? {} : { cloudTerminal }),
-    ...(terminalCloseTimeoutMs === undefined
-      ? {}
-      : { closeTimeoutMs: terminalCloseTimeoutMs }),
-    config,
-    db,
-    hub,
-    logger,
-    openTimeoutMs: 50,
-  });
   const roomAppManagedConfig = await createRoomAppManagedConfigReloader({
     config,
     hub,
@@ -284,7 +265,6 @@ export async function createTestAppHarness(
     aiServices,
     skillTreeRegistry,
     telemetry,
-    terminalSessions,
   });
   pendingInteractions.start();
   const appVersion = appVersionService ?? createAppVersionService({ config });
@@ -307,7 +287,6 @@ export async function createTestAppHarness(
     aiServices,
     skillTreeRegistry,
     telemetry,
-    terminalSessions,
     watchInterests,
     sharedPorts,
     workspaceReadCaches,

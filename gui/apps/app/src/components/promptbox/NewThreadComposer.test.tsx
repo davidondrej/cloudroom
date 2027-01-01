@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router";
+import type { NewThreadPromptBoxProps } from "./NewThreadPromptBox";
 import { OneClickScans } from "@/components/ActivationChecklist";
 import { makeProviderInfo } from "@cloudroom/test-helpers/domain-fixtures";
 import { PermissionModePicker } from "@/components/pickers/PermissionModePicker";
@@ -15,6 +16,7 @@ import {
 import { sdk } from "@/lib/net/sdk";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import {
+  NewThreadComposer,
   resolveNewThreadSubmitDisabledReason,
   resolveUnofferedProjectPermissionMode,
   useDraftPreservingOptionChange,
@@ -22,8 +24,83 @@ import {
 } from "./NewThreadComposer";
 
 vi.mock("@/lib/net/sdk", () => ({
-  sdk: { system: { executionOptions: vi.fn(), providerStates: vi.fn() } },
+  sdk: {
+    projects: { attachments: { upload: vi.fn(), copy: vi.fn() } },
+    system: { executionOptions: vi.fn(), providerStates: vi.fn() },
+  },
 }));
+
+const promptBox = vi.hoisted(() => vi.fn((_props: NewThreadPromptBoxProps) => null));
+vi.mock("./NewThreadPromptBox", () => ({ NewThreadPromptBox: promptBox }));
+
+it("copies a pasted image when the project changes outside the picker (#271)", async () => {
+  const { upload, copy } = sdk.projects.attachments;
+  vi.mocked(upload).mockResolvedValue({ type: "localImage", path: "image-123.png", name: "image.png", sizeBytes: 1 });
+  vi.mocked(sdk.system.executionOptions).mockImplementation(() => new Promise(() => undefined));
+  const composer = (projectId: string) => (
+    <MemoryRouter>
+      <NewThreadComposer projectId={projectId} draftStorage={{ kind: "new-thread" }}
+        selectionScope="new-thread" onProjectChange={vi.fn()} onSubmit={vi.fn()}>
+        {({ renderPromptBox }) => renderPromptBox({})}
+      </NewThreadComposer>
+    </MemoryRouter>
+  );
+  const { rerender } = render(composer("proj_a"), {
+    wrapper: createQueryClientTestHarness({ queries: { enabled: false } }).wrapper,
+  });
+  const attachments = () => promptBox.mock.lastCall![0].attachments;
+  const file = new File(["x"], "image.png", { type: "image/png" });
+  await act(async () => { await attachments().onAttachFiles!([file]); });
+  expect(attachments().items).toHaveLength(1);
+  expect(copy).not.toHaveBeenCalled();
+  const pending = Promise.withResolvers<void>();
+  vi.mocked(copy).mockReturnValueOnce(pending.promise);
+  rerender(composer("proj_b"));
+  expect(copy).toHaveBeenCalledExactlyOnceWith({
+    projectId: "proj_b", sourceProjectId: "proj_a", paths: ["image-123.png"],
+  });
+  expect(attachments().isAttaching).toBe(true);
+  await act(async () => pending.resolve());
+  expect(attachments().isAttaching).toBe(false);
+});
+
+it("does not copy back to the old project while an async picker switch is still settling (#271)", async () => {
+  const { upload, copy } = sdk.projects.attachments;
+  vi.mocked(copy).mockReset();
+  vi.mocked(upload).mockResolvedValue({ type: "localImage", path: "image-456.png", name: "image.png", sizeBytes: 1 });
+  vi.mocked(sdk.system.executionOptions).mockImplementation(() => new Promise(() => undefined));
+  const finishSwitch = Promise.withResolvers<void>();
+  const composer = (projectId: string) => (
+    <MemoryRouter>
+      <NewThreadComposer projectId={projectId} draftStorage={{ kind: "new-thread" }}
+        selectionScope="new-thread" onProjectChange={() => finishSwitch.promise} onSubmit={vi.fn()}>
+        {({ renderPromptBox }) => renderPromptBox({})}
+      </NewThreadComposer>
+    </MemoryRouter>
+  );
+  const { rerender } = render(composer("proj_a"), {
+    wrapper: createQueryClientTestHarness({ queries: { enabled: false } }).wrapper,
+  });
+  const lastProps = () => promptBox.mock.lastCall![0];
+  await act(async () => {
+    await lastProps().attachments.onAttachFiles!([new File(["x"], "image.png", { type: "image/png" })]);
+  });
+  vi.mocked(copy).mockResolvedValueOnce(undefined);
+  let switching: void | Promise<void>;
+  await act(async () => {
+    switching = lastProps().project!.onChange("proj_b");
+    await Promise.resolve();
+  });
+  expect(copy).toHaveBeenCalledExactlyOnceWith({
+    projectId: "proj_b", sourceProjectId: "proj_a", paths: ["image-456.png"],
+  });
+  rerender(composer("proj_b"));
+  await act(async () => {
+    finishSwitch.resolve();
+    await switching;
+  });
+  expect(copy).toHaveBeenCalledTimes(1);
+});
 
 it("records an effort click that matches the shown default, without a draft snapshot (#656)", () => {
   const [setValue, snapshot] = [vi.fn(), vi.fn()];

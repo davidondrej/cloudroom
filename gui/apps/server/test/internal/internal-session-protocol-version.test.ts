@@ -92,7 +92,7 @@ describe("internal session protocol version", () => {
     }
   });
 
-  it.each([191, 203, 204])(
+  it.each([191, 203, 204, 253])(
     "requires a version %i daemon to upgrade before accepting its session",
     async (protocolVersion) => {
       const server = await startTestServer();

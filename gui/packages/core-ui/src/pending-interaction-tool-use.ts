@@ -20,11 +20,17 @@ export function describePendingInteractionToolUse(
   },
 ): PendingInteractionToolUseAsk {
   const { tool, presentation } = payload.subject;
+  const detail = [
+    presentation.detail,
+    payload.sessionGrantLabel && `Session grant: ${payload.sessionGrantLabel}`,
+  ]
+    .filter((part) => part?.trim())
+    .join("\n\n");
   return {
     title: payload.reason ?? presentation.label.pending,
     tool,
     headline: presentation.title?.trim() ? presentation.title : null,
-    detail: presentation.detail?.trim() ? presentation.detail : null,
+    detail: detail || null,
     icon: presentation.icon,
     tint: presentation.tint ?? null,
   };

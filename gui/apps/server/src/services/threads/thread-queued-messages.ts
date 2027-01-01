@@ -7,7 +7,7 @@ import {
   type QueuedThreadMessageRow,
 } from "@cloudroom/db";
 import {
-  isStopHeldReport,
+  isHeldReport,
   promptInputSchema,
   queuedMessageWaitingOnSchema,
   threadQueuedMessageSchema,
@@ -90,15 +90,19 @@ export function parseStoredQueuedThreadMessageWaitingOn(
     );
   }
 
-  // Legacy rows created before `turn-starting` was removed behave as ordinary
-  // turn-end waits so existing databases never fail to read.
+  // Legacy rows created before `turn-starting` and `repeated-message` were
+  // removed still read cleanly so existing databases never fail with 500.
   if (
     typeof waitingOn === "object" &&
     waitingOn !== null &&
-    "kind" in waitingOn &&
-    waitingOn.kind === "turn-starting"
+    "kind" in waitingOn
   ) {
-    return { kind: "thread-busy" };
+    if (waitingOn.kind === "turn-starting") {
+      return { kind: "thread-busy" };
+    }
+    if (waitingOn.kind === "repeated-message") {
+      return null;
+    }
   }
 
   const parsed = queuedMessageWaitingOnSchema.safeParse(waitingOn);
@@ -220,7 +224,7 @@ export function toListedThreadQueuedMessages(
 }
 
 /**
- * Queued rows block a message edit, except reports Stop is holding (#821). A
+ * Queued rows block a message edit, except held reports (#821). A
  * claimed row is mid-send, so it always blocks.
  */
 export function hasQueuedMessagesBlockingEdit(
@@ -236,5 +240,5 @@ export function hasQueuedMessagesBlockingEdit(
   if (rows.some((row) => row.claimedAt !== null || row.claimToken !== null)) {
     return true;
   }
-  return !toListedThreadQueuedMessages(db, rows).every(isStopHeldReport);
+  return !toListedThreadQueuedMessages(db, rows).every(isHeldReport);
 }

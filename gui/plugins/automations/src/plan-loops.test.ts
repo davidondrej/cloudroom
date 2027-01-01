@@ -106,8 +106,8 @@ describe("planLoops and enablePlanLoops", () => {
     expect(await planLoops(deps, { mode: "existing-paid", day: 1 }, T0)).toMatchObject({ mode: "existing-paid", activeLoops: 2 });
     state.local.p_local.push({ name: "Local 3", enabled: true, trigger: { triggerType: "schedule" } });
     expect(await planLoops(deps, { mode: "existing-paid", day: 1 }, T0)).toBeNull();
-    // Only the two pop-ups that show list Codex's models (#3907).
-    expect(state.modelReads).toBe(2);
+    // Only the two pop-ups that show list models, Codex's and Claude Code's (#3907).
+    expect(state.modelReads).toBe(4);
   });
 
   it("ranks non-Personal projects by recency, marks GitHub and GitLab repos, uses a 1x/day cadence on Free, and skips Personal-only accounts", async () => {
@@ -135,6 +135,17 @@ describe("planLoops and enablePlanLoops", () => {
     expect(state.createdCloud).toHaveLength(3);
     expect(state.ranCloud).toEqual(["cld_1", "cld_2", "cld_3"]);
     expect(state.tracked.at(-1)).toEqual({ action: "enabled", plan: "pro", execution: "cloud", mode: "existing-paid", added: 3, failed: 0 });
+  });
+
+  it("reviews commits since the last reviewed SHA on both daily Free and four-hour paid schedules", async () => {
+    const input = { templates: ["side-effects-review"], timezone: "UTC" };
+    await enablePlanLoops(deps, { ...input, projectId: "p_local", execution: "local", mode: "free" });
+    const prompt = expect.stringContaining("git log <last-reviewed-sha>..<remote-tip>");
+    expect(state.createdLocal[0]).toMatchObject({ trigger: { cron: "0 9 * * *" }, execution: { prompt } });
+
+    state.plan = "pro";
+    await enablePlanLoops(deps, { ...input, projectId: "p_new", execution: "cloud", mode: "existing-paid" });
+    expect(state.createdCloud[0]).toMatchObject({ cron: "0 */4 * * *", prompt });
   });
 
   it("gives a template the provider's default model when the signed-in account doesn't list its own (#3907)", async () => {

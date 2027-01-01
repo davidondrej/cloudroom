@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { getStoredThreadTabs, replaceStoredThreadTabs } from "@cloudroom/db";
-import type { DesktopBrowserTab } from "@cloudroom/host-daemon-contract";
+import {
+  SAVED_BROWSER_PROFILE_PREFIX,
+  type DesktopBrowserTab,
+} from "@cloudroom/host-daemon-contract";
 import {
   threadTabsSchema,
   type ThreadTab,
@@ -19,6 +22,7 @@ import {
   requirePublicThread,
   requireNonDestroyedHostWithStatus,
 } from "./lib/entity-lookup.js";
+import { perDbRegistry } from "./lib/per-db-registry.js";
 import {
   callHostOnlineRpc,
   callHostOnlineRpcForWork,
@@ -35,12 +39,7 @@ const registries = new WeakMap<
   Map<string, LeaseEntry>
 >();
 function registry(deps: WorkSessionDeps) {
-  let leases = registries.get(deps.hub);
-  if (!leases) {
-    leases = new Map();
-    registries.set(deps.hub, leases);
-  }
-  return leases;
+  return perDbRegistry(registries, deps.hub);
 }
 
 function scopeCommand(input: ExperimentalDesktopBrowserScope) {
@@ -55,8 +54,9 @@ function authorize(
   deps: WorkSessionDeps,
   scope: ExperimentalDesktopBrowserScope,
 ) {
-  requirePublicThread(deps.db, scope.threadId);
+  const thread = requirePublicThread(deps.db, scope.threadId);
   requireNonDestroyedHostWithStatus(deps, scope.hostId);
+  return thread;
 }
 
 function sameScope(
@@ -252,7 +252,7 @@ export async function createDesktopBrowserTab(
   deps: WorkSessionDeps,
   input: ExperimentalDesktopBrowserCreateRequest,
 ) {
-  authorize(deps, input);
+  const { projectId } = authorize(deps, input);
   const result = await callHostOnlineRpcForWork(deps, {
     hostId: input.hostId,
     timeoutMs: 15000,
@@ -262,7 +262,13 @@ export async function createDesktopBrowserTab(
       tabId: randomUUID(),
       url: input.url,
       presentation: input.presentation,
-      profile: { kind: "automation", id: randomUUID() },
+      profile: {
+        kind: "automation",
+        // With the host ID, since "Personal" has the same project ID on every server.
+        id: input.fresh
+          ? randomUUID()
+          : `${SAVED_BROWSER_PROFILE_PREFIX}${input.hostId}:${projectId}`,
+      },
     },
   });
   try {

@@ -8,6 +8,7 @@ import { handleDaemonSocketClosed } from "../internal/session-owner-side-effects
 import { requireAuthorizedOpenSession } from "../internal/session-state.js";
 import { resumeEnvironmentProvisioningForHost } from "../services/environments/environment-engine.js";
 import { runEventLoopWorkSync } from "../services/system/event-loop-work.js";
+import { reconnectTerminals } from "../services/terminals/reconnect.js";
 import { requestQueuedMessageDispatch } from "../services/threads/queued-message-dispatch.js";
 import { stopArchivedThreadsStillRunning } from "../services/threads/thread-lifecycle.js";
 import type {
@@ -57,7 +58,7 @@ export async function validateDaemonWebSocket(
 
 export function onDaemonSocketOpen(
   deps: LoggedPendingInteractionWorkSessionDeps &
-    Pick<AppDeps, "hub" | "logger" | "sharedPorts" | "terminalSessions"> &
+    Pick<AppDeps, "hub" | "logger" | "sharedPorts"> &
     Partial<Pick<AppDeps, "watchInterests">>,
   connection: {
     hostId: string;
@@ -71,9 +72,11 @@ export function onDaemonSocketOpen(
   stopArchivedThreadsStillRunning(deps, hostId, sessionId);
   deps.sharedPorts.pushCurrentSharedPortsForHost(hostId);
   deps.watchInterests?.syncWatchSetForConnectedHost(hostId);
-  deps.terminalSessions.expireDisconnectedHostTerminals({
-    daemonSessionId: sessionId,
-    hostId,
+  void reconnectTerminals(deps, hostId).catch((error) => {
+    deps.logger.warn(
+      { err: error, hostId, sessionId },
+      "Terminals did not reconnect",
+    );
   });
   // Queued dispatches parked on `host-offline` have no timer; daemon attach wakes them.
   requestQueuedMessageDispatch(deps, { hostId, kind: "host-connected" });

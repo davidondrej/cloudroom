@@ -30,8 +30,8 @@ export interface BundleStats {
 
 const MEASURED_ROUTE_CLOSURES: Record<string, string> = {
   SplitWorkspaceRoute: "/src/views/SplitWorkspaceRoute.tsx",
-  RootComposeView: "/src/views/RootComposeView.tsx",
-  ThreadDetailView: "/src/views/thread-detail/ThreadDetailView.tsx",
+  RootComposeView: "/src/views/compose/compose-view.tsx",
+  ThreadDetailView: "/src/views/thread-detail/detail-screen.tsx",
   SplitThreadArea: "/src/views/thread-detail/SplitThreadArea.tsx",
 };
 
@@ -113,14 +113,20 @@ export function computeBundleStats(
 
   const routeClosures: Record<string, BundleRouteClosure> = {};
   for (const [name, sourceSuffix] of Object.entries(measuredRouteClosures)) {
-    const routeChunk = chunks.find(
-      (chunk) =>
-        chunk.facadeModuleId !== null &&
-        chunk.facadeModuleId.endsWith(sourceSuffix),
-    );
+    const routeChunk =
+      chunks.find(
+        (chunk) =>
+          chunk.facadeModuleId !== null &&
+          chunk.facadeModuleId.endsWith(sourceSuffix),
+      ) ??
+      chunks.find(
+        (chunk) =>
+          !bootFileNames.has(chunk.fileName) &&
+          chunk.moduleIds.some((id) => id.endsWith(sourceSuffix)),
+      );
     if (routeChunk === undefined) {
       warn(
-        `no chunk has facadeModuleId ending in ${sourceSuffix}; the ${name} route closure is not recorded`,
+        `no lazy chunk contains ${sourceSuffix}; the ${name} route closure is not recorded`,
       );
       continue;
     }

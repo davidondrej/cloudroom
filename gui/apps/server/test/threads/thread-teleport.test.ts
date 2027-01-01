@@ -8,6 +8,7 @@ import { setMacAccess } from "../../src/services/cloudroom/previews.js";
 import { saveTeleportProgress } from "../../src/services/cloudroom/store.js";
 import { teleports } from "../../src/services/cloudroom/teleport.js";
 import { runQueuedMessageDispatch } from "../../src/services/threads/queued-message-dispatch.js";
+import { assertValidParentThread } from "../../src/services/threads/thread-parent.js";
 import { handleCloudAgentTeleportToLocal } from "../../src/services/threads/thread-teleport.js";
 import {
   seedEnvironment,
@@ -77,6 +78,35 @@ afterEach(() => {
 });
 
 describe("thread teleport coordination", () => {
+  it("reports a failed Teleport on the owner and child until the owner retries (#751)", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedLocalParent(harness, "idle");
+      const child = seedThread(harness.deps, { projectId: thread.projectId, environmentId: thread.environmentId, parentThreadId: thread.id });
+      const transfer = { id: "tp", owner: thread.id, completed: 0, total: 1 };
+      saveTeleportProgress(harness.db, child.id, { ...transfer, phase: "stopping" });
+      saveTeleportProgress(harness.db, thread.id, { ...transfer, phase: "error", error: "private details" });
+      const send = async (id: string) => {
+        const res = await harness.app.request(`/api/v1/threads/${id}/send`, {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ input: [{ type: "text", text: "Continue" }], mode: "auto" }),
+        });
+        expect(res.status).toBe(409);
+        return (await res.json() as { message: string }).message;
+      };
+      const failed = await send(thread.id);
+      expect(failed).toBe(`Teleport failed. Run room-cli cloud teleport ${thread.id} to retry, or add --cancel.`);
+      expect(await send(child.id)).toBe(failed);
+      expect(() => assertValidParentThread(harness.deps, { parentThreadId: child.id, cloudChild: true })).toThrow(failed);
+      const status = await harness.app.request(`/api/v1/cloudroom/threads/${child.id}/teleport`);
+      expect(await status.json()).toMatchObject({ phase: "error", error: failed });
+
+      saveTeleportProgress(harness.db, thread.id, { ...transfer, phase: "error", cloudStarted: true });
+      expect(await send(child.id)).toContain("use Stop");
+      saveTeleportProgress(harness.db, thread.id, { ...transfer, phase: "uploading" });
+      expect(await send(child.id)).toContain("Teleport is in progress");
+    });
+  });
+
   it("rejects every manual Teleport of the Director in both directions", async () => {
     await withTestHarness(async (harness) => {
       const director = { originPluginId: "director", visibility: "hidden" as const };
@@ -418,6 +448,23 @@ describe("thread teleport coordination", () => {
       expect(
         ops.some((e) => e.data.includes("older Teleport to Local request")),
       ).toBe(true);
+    });
+  });
+
+  it("fails a Hermes agent's Teleport to Local at once, with no dialog or deferred move (#5521)", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedCloudParent(harness, "idle");
+      harness.db.update(threads).set({ providerId: "acp-hermes-agent" }).where(eq(threads.id, thread.id)).run();
+      await setMacAccess(harness.deps, "full");
+      const teleportSpy = vi.spyOn(teleportLocalMod, "teleportToLocal");
+
+      await handleCloudAgentTeleportToLocal(harness.deps, thread.id);
+
+      expect(teleportSpy).not.toHaveBeenCalled();
+      const list = (await (await harness.app.request("/api/v1/human-clicks")).json()) as { requests: unknown[] };
+      expect(list.requests).toHaveLength(0);
+      const ops = listEvents(harness.db, { threadId: thread.id }).filter((e) => e.type === "system/operation");
+      expect(ops.some((e) => e.data.includes("Teleport to Local needs a Codex"))).toBe(true);
     });
   });
 

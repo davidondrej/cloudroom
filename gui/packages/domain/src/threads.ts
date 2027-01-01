@@ -247,7 +247,6 @@ export const queuedMessageWaitingOnSchema = z.discriminatedUnion("kind", [
     hostName: queuedMessageWaitReasonSchema,
   }),
   z.object({ kind: z.literal("interaction") }),
-  z.object({ kind: z.literal("repeated-message") }),
   z.object({
     kind: z.literal("plugin"),
     pluginId: pluginIdSchema,
@@ -272,7 +271,7 @@ export type QueuedMessageWaitHolder = z.infer<
 const queuedMessagePayloadSchema = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("inline"),
-    /** Typed by a person in the message box: never held as a repeat (#264). */
+    /** Typed by a person in the message box: never rate-limited as a repeat. */
     fromComposer: z.literal(true).optional(),
   }),
   z.object({
@@ -321,6 +320,8 @@ export const threadQueuedMessageSchema = z.object({
   /** Null: just next in line behind the running turn. */
   waitingOn: queuedMessageWaitingOnSchema.nullable(),
   pausedByStop: flag.optional(),
+  /** Cloud took it, and this app hasn't heard since whether it ran. The chat leaves it out until it has. */
+  mayHaveRun: flag.optional(),
   /** Why the last try from the queue failed. A direct send tells its sender. */
   failureReason: queuedMessageFailureReasonSchema.nullable(),
   payload: queuedMessagePayloadSchema,
@@ -331,10 +332,17 @@ export const threadQueuedMessageSchema = z.object({
 });
 export type ThreadQueuedMessage = z.infer<typeof threadQueuedMessageSchema>;
 
-/** It waits out a message edit and sends after the edited turn (#821). */
-export const isStopHeldReport = (
-  row: Pick<ThreadQueuedMessage, "initiator" | "pausedByStop">,
-): boolean => row.pausedByStop === true && row.initiator !== "user";
+/** A finished agent's report that isn't sent yet: it waits for the other agents. Its own chat shows it, not the queue. */
+export const waitsForOtherAgents = (
+  row: Pick<ThreadQueuedMessage, "initiator" | "waitingOn">,
+): boolean => row.waitingOn?.kind === "time" && row.initiator === "system";
+
+/** It waits out a message edit: a Stop holds it (#821), or it waits for the other agents. */
+export const isHeldReport = (
+  row: Pick<ThreadQueuedMessage, "initiator" | "pausedByStop" | "waitingOn">,
+): boolean =>
+  (row.pausedByStop === true && row.initiator !== "user") ||
+  waitsForOtherAgents(row);
 
 export const teleportLocalSteps = [
   "stopping",

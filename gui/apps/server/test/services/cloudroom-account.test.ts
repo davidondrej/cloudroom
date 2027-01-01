@@ -8,6 +8,7 @@ import { cloudroomThreads, threads } from "@cloudroom/db";
 import { eq } from "drizzle-orm";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import { cloudroomAccount, CloudroomAccountService, pendingLoginTimeoutMs } from "../../src/services/cloudroom/account.js";
+import { CodexAccounts } from "../../src/services/cloudroom/codex-accounts.js";
 import { createTestAppHarness } from "../helpers/test-app.js";
 import { seedHostSession, seedProjectWithSource, seedThread } from "../helpers/seed.js";
 
@@ -225,6 +226,254 @@ it("tells a signed-out user to sign in to Cloudroom when they add a Codex accoun
     expect(response.status).not.toBe(500);
     expect((await response.json()).message).toContain("Sign in to Cloudroom");
   } finally {
+    await harness.cleanup();
+  }
+});
+
+// OpenAI stopped accepting an added account's token after a plan change, but it had days left, so nothing renewed it
+// (#4704). Only the selected account renews: another one's 401 shows as before.
+it("a Codex usage 401 renews the selected account on the website once, and a refused renewal shows Sign in again", async () => {
+  const harness = await createTestAppHarness();
+  const row = (
+    accessToken: string,
+    plan: string,
+    error: string | null = null,
+    id = "a",
+  ) => ({
+    id,
+    name: null,
+    email: "a@example.invalid",
+    plan,
+    accountId: "acct",
+    error,
+    accessToken,
+    expiresAt: Date.now() + 9 * 86_400_000,
+  });
+  let renewal = row("token-new", "Plus"),
+    listed = row("token-old", "Go");
+  const calls: string[] = [];
+  const codex = (file: string) =>
+    new CodexAccounts(
+      async (body) => {
+        calls.push(String(body.action));
+        return {
+          selected: "a",
+          accounts: [
+            body.action === "renew" ? renewal : listed,
+            row("token-b", "Go", null, "b"),
+          ],
+        };
+      },
+      async () => ({
+        website: "http://127.0.0.1:9",
+        userId: "user-fixture",
+        token: "fake-token",
+      }),
+      join(harness.deps.config.dataDir, file),
+      () => {},
+    );
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) =>
+    new Headers(init?.headers).get("authorization") === "Bearer token-new"
+      ? Response.json({
+          rate_limit: {
+            primary_window: { used_percent: 3, limit_window_seconds: 18_000 },
+          },
+        })
+      : new Response(null, { status: 401 }),
+  );
+  const list = async (accounts: CodexAccounts) =>
+    (
+      (await accounts.request({ action: "list" })) as {
+        accounts: {
+          plan: string | null;
+          error: string | null;
+          windows: unknown[];
+        }[];
+      }
+    ).accounts;
+  const first = async (accounts: CodexAccounts) => (await list(accounts))[0];
+  try {
+    const renewed = codex("one.json");
+    expect(await list(renewed)).toMatchObject([
+      { plan: "Plus", error: null, windows: [{ usedPercent: 3 }] },
+      { error: "Codex usage failed (HTTP 401)." },
+    ]);
+    expect(
+      (await renewed.environment()).find(
+        (entry) => entry.name === "CLOUDROOM_CODEX_ACCESS_TOKEN",
+      )?.value,
+    ).toBe("token-new");
+    expect(calls).toEqual(["list", "renew"]);
+    // A renewed token OpenAI rejects too renews again only after a failed turn, not on every read.
+    renewal = row("token-bad", "Plus");
+    calls.length = 0;
+    const rejected = codex("three.json");
+    await list(rejected);
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6 * 60_000);
+    await list(rejected);
+    expect(calls).toEqual(["list", "renew"]);
+    // OpenAI refused the renewal: the account says so at once, and later reads don't ask the website again.
+    renewal = row(
+      "token-dead",
+      "Go",
+      "Sign in again. OpenAI refused to renew this login (refresh_token_reused).",
+    );
+    calls.length = 0;
+    const refused = codex("two.json");
+    expect((await first(refused))?.error).toMatch(/^Sign in again\./);
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6 * 60_000);
+    expect((await first(refused))?.error).toMatch(/^Sign in again\./);
+    expect(calls).toEqual(["list", "renew"]);
+    // Signed in again: the new token is read at once, not shown as refused.
+    listed = row("token-new", "Plus");
+    await refused.request({ action: "use", id: "a" });
+    expect((await first(refused))?.error).toBeNull();
+  } finally {
+    vi.restoreAllMocks();
+    await harness.cleanup();
+  }
+});
+
+// A token OpenAI stops accepting minutes after a good read: a failed turn checks it at once, a repeat check shares the
+// renewal, a switch during it goes through at once, and a late reply never undoes the switch or writes the file after
+// sign-out (#4704).
+it("a failed turn's check renews at once, and a late renewal never undoes a switch or a sign-out", async () => {
+  const harness = await createTestAppHarness();
+  const site = { selected: "a" as string | null, token: "token-a1" };
+  const reply = () => ({
+    selected: site.selected,
+    accounts: [
+      {
+        id: "a",
+        name: null,
+        email: "a@example.invalid",
+        plan: "Plus",
+        accountId: "acct",
+        error: null,
+        accessToken: site.token,
+        expiresAt: Date.now() + 9 * 86_400_000,
+      },
+    ],
+  });
+  const calls: string[] = [];
+  const deferred = () => {
+    let resolve = () => {};
+    const promise = new Promise<void>((done) => {
+      resolve = done;
+    });
+    return { promise, resolve };
+  };
+  let release = () => {};
+  let renewing = deferred(),
+    sent = deferred(),
+    switching: Promise<void> | null = null;
+  let signedIn = true;
+  const file = join(harness.deps.config.dataDir, "codex-accounts.json");
+  const codex = new CodexAccounts(
+    async (body) => {
+      calls.push(String(body.action));
+      if (body.action === "use") site.selected = body.id as string | null;
+      const answer = reply();
+      if (body.action === "use") {
+        sent.resolve();
+        await switching;
+      }
+      if (body.action !== "renew") return answer;
+      // The website answers with the selection it read before a slow renewal finished.
+      const { selected } = reply();
+      const held = deferred();
+      release = held.resolve;
+      renewing.resolve();
+      await held.promise;
+      site.token = `${site.token}+`;
+      return { ...reply(), selected };
+    },
+    async () =>
+      signedIn
+        ? {
+            website: "http://127.0.0.1:9",
+            userId: "user-fixture",
+            token: "fake-token",
+          }
+        : null,
+    file,
+    () => {},
+  );
+  const rejected = new Set<string>();
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) =>
+    rejected.has(new Headers(init?.headers).get("authorization") ?? "")
+      ? new Response(null, { status: 401 })
+      : Response.json({}),
+  );
+  const token = async () =>
+    (await codex.environment()).find(
+      (entry) => entry.name === "CLOUDROOM_CODEX_ACCESS_TOKEN",
+    )?.value ?? null;
+  try {
+    await codex.request({ action: "list" });
+    rejected.add("Bearer token-a1");
+    const checks = Promise.all([
+      codex.request({ action: "check", id: "a" }),
+      codex.request({ action: "check", id: "a" }),
+    ]);
+    await renewing.promise;
+    await codex.request({ action: "use", id: null });
+    expect(await token()).toBeNull();
+    release();
+    await checks;
+    // The late reply was dropped, and the website's list after it has both the switch and the new token.
+    expect(calls).toEqual(["list", "renew", "use", "list"]);
+    expect(await token()).toBeNull();
+    expect(JSON.parse(await readFile(file, "utf8"))).toMatchObject({
+      selected: null,
+      accounts: [{ accessToken: "token-a1+" }],
+    });
+    // The renewal answers before a switch sent after it: the switch is kept, also in the file an offline restart
+    // reads, and the next read asks the website again.
+    await codex.request({ action: "use", id: "a" });
+    rejected.add("Bearer token-a1+");
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61_000);
+    renewing = deferred();
+    const checked = codex.request({ action: "check", id: "a" });
+    await renewing.promise;
+    const answer = deferred();
+    switching = answer.promise;
+    sent = deferred();
+    const switched = codex.request({ action: "use", id: null });
+    await sent.promise;
+    release();
+    await checked;
+    answer.resolve();
+    await switched;
+    const offline = new CodexAccounts(
+      async () => Promise.reject(new Error("offline")),
+      async () => ({
+        website: "http://127.0.0.1:9",
+        userId: "user-fixture",
+        token: "fake-token",
+      }),
+      file,
+      () => {},
+    );
+    expect((await offline.environment()).length).toBe(0);
+    calls.length = 0;
+    expect(await token()).toBeNull();
+    expect(calls).toEqual(["list"]);
+    // Signed out while a later renewal runs: its reply never writes the file again.
+    await codex.request({ action: "use", id: "a" });
+    rejected.add("Bearer token-a1++");
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 61_000);
+    renewing = deferred();
+    const late = codex.request({ action: "check", id: "a" }).catch(() => null);
+    await renewing.promise;
+    signedIn = false;
+    codex.reset();
+    expect(await token()).toBeNull();
+    release();
+    await late;
+    await expect(stat(file)).rejects.toThrow();
+  } finally {
+    vi.restoreAllMocks();
     await harness.cleanup();
   }
 });

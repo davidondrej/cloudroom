@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { forkSession } from "@anthropic-ai/claude-agent-sdk";
+import { forkSession, type SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
   BRIDGE_JSON_RPC_ERRORS,
   THREAD_DELTA_NOTIFICATION_METHOD,
@@ -27,6 +27,8 @@ import {
   type TurnSteerParams,
 } from "./commands.js";
 import { claudeModelCliVersionError } from "./model-list.js";
+import { logBridgeMessage } from "./sdk-message-helpers.js";
+import { claudeAnswered } from "./sdk-session.js";
 import { dispatchParsedBridgeMessage } from "./rpc-router.js";
 import { buildThreadAttachment } from "./session-attachment.js";
 import { buildPromptText } from "./session-env.js";
@@ -49,6 +51,14 @@ import {
   createClaudeSkillPluginsRoot,
   ensureClaudeSkillPlugin,
 } from "./skill-plugins.js";
+import {
+  claudeConversationState,
+  promptTaken,
+  readUnsavedSession,
+  rememberPrompt,
+  rememberSavedSession,
+  rememberUnsavedSession,
+} from "./unsaved-sessions.js";
 import {
   THREAD_STOP_CLOSE_TIMEOUT_MS,
   THREAD_STOPPED_MESSAGE,
@@ -253,6 +263,8 @@ export class ClaudeBridgeRuntime {
         this.toolCalls.resolvePendingToolCalls(scope, msg),
       sendThreadIdentity: (threadId, providerThreadId) =>
         this.sendThreadIdentity(threadId, providerThreadId),
+      trackUnsavedSession: (att, message) =>
+        this.trackUnsavedSession(att, message),
     });
   }
 
@@ -265,13 +277,97 @@ export class ClaudeBridgeRuntime {
       throw new Error("Claude thread attachment has no resident session");
     }
     try {
-      session.session.start(resumeProviderThreadId);
+      session.session.start(
+        resumeProviderThreadId === undefined
+          ? undefined
+          : this.resumableSessionId(attachment, resumeProviderThreadId),
+      );
     } catch (err) {
       session.closing = true;
       attachment.residentSession = null;
       throw err;
     }
     return session;
+  }
+
+  /**
+   * The session to resume, or undefined after moving the thread to a new
+   * session because Claude never saved the one Cloudroom started (#568).
+   */
+  private resumableSessionId(
+    attachment: ThreadAttachment,
+    sessionId: string,
+  ): string | undefined {
+    const env = attachment.sessionOptions.env ?? process.env;
+    const threadId = attachment.threadIdRef.current;
+    const note = attachment.unsavedSession?.sessionIds.includes(sessionId)
+      ? attachment.unsavedSession
+      : readUnsavedSession(env, threadId);
+    if (!note?.sessionIds.includes(sessionId)) return sessionId;
+    const newest = note.sessionIds.at(-1)!;
+    // Claude answered in the newest session: every ID it replaced resumes it.
+    if (note.saved) {
+      attachment.providerThreadId = newest;
+      return newest;
+    }
+    attachment.unsavedSession = note;
+    const state = claudeConversationState(note, env);
+    // Saved or unsure: resume the thread's newest session, even when the
+    // server still asks for one it replaced, and keep checking after each turn.
+    if (state !== "unsaved") {
+      attachment.providerThreadId = newest;
+      return newest;
+    }
+    // Claude refuses the old ID once it wrote anything for it, so take a new one.
+    const freshId = randomUUID();
+    logBridgeMessage(
+      `Claude never saved session ${newest} of thread ${threadId}; starting session ${freshId} instead`,
+    );
+    attachment.providerThreadId = freshId;
+    attachment.sessionOptions.sessionId = freshId;
+    attachment.unsavedSession = rememberUnsavedSession(
+      env,
+      threadId,
+      freshId,
+      note.sessionIds,
+    );
+    return undefined;
+  }
+
+  /**
+   * Notes when Claude takes a prompt in the thread's unsaved session or says it
+   * has no conversation for it, and stops noting the session unsaved once
+   * Claude answered or its transcript holds a conversation.
+   */
+  private trackUnsavedSession(
+    attachment: ThreadAttachment,
+    message: SDKMessage,
+  ): void {
+    let note = attachment.unsavedSession;
+    if (!note) return;
+    const env = attachment.sessionOptions.env ?? process.env;
+    const threadId = attachment.threadIdRef.current;
+    const newest = note.sessionIds.at(-1)!;
+    const current = attachment.providerThreadId === newest;
+    const answered = claudeAnswered(message);
+    const taken =
+      current && message.session_id === newest
+        ? promptTaken(message, newest)
+        : undefined;
+    if (taken !== undefined) {
+      note = rememberPrompt(env, threadId, note, taken);
+      attachment.unsavedSession = note;
+    }
+    if (!answered && message.type !== "result") return;
+    if (
+      current &&
+      !answered &&
+      claudeConversationState(note, env) !== "saved"
+    ) {
+      return;
+    }
+    attachment.unsavedSession = undefined;
+    if (current) rememberSavedSession(env, threadId, newest);
   }
 
   private attachThreadSession(
@@ -290,13 +386,28 @@ export class ClaudeBridgeRuntime {
     });
     attachment.residentSession = this.createSession(attachment);
     this.attachments.set(params.threadId, attachment);
+    if (!resume) {
+      const env = attachment.sessionOptions.env ?? process.env;
+      const previous = readUnsavedSession(env, params.threadId);
+      // Only IDs Claude never saved lead to the new session, never a saved one.
+      attachment.unsavedSession = rememberUnsavedSession(
+        env,
+        params.threadId,
+        providerThreadId,
+        previous?.saved ? [] : previous?.sessionIds,
+      );
+    }
     this.startResidentSession(
       attachment,
       resume ? providerThreadId : undefined,
     );
-    this.sendThreadIdentity(params.threadId, providerThreadId);
+    const startedId = attachment.providerThreadId ?? providerThreadId;
+    this.sendThreadIdentity(params.threadId, startedId);
     this.sendSessionReset(params.threadId);
-    this.io.sendResult(id, { providerThreadId, sessionRestorable: true });
+    this.io.sendResult(id, {
+      providerThreadId: startedId,
+      sessionRestorable: true,
+    });
   }
 
   private async handleThreadStart(
@@ -596,7 +707,10 @@ export class ClaudeBridgeRuntime {
     if (attachment.residentSession) return attachment.residentSession;
     attachment.residentSession = this.createSession(attachment);
     const session = this.startResidentSession(attachment, providerThreadId);
-    this.sendThreadIdentity(threadId, providerThreadId);
+    this.sendThreadIdentity(
+      threadId,
+      attachment.providerThreadId ?? providerThreadId,
+    );
     this.sendSessionReset(threadId);
     return session;
   }

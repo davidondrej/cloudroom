@@ -20,6 +20,7 @@ import {
   SettingsWithControl,
 } from "@/components/ui/settings-section";
 import { useUpdateGeneralSettings } from "@/hooks/mutations/settings-mutations";
+import { useLockedModels } from "@/hooks/queries/cloudroom-queries";
 import {
   useSystemConfig,
   useSystemExecutionOptions,
@@ -37,7 +38,8 @@ export function NeverStopSettingsSection() {
   const autoReturn = settings?.neverStopAutoReturn ?? true;
   const disabled = !settings || updateSettings.isPending;
 
-  const models = catalog.data?.models ?? [];
+  const lockedModels = useLockedModels();
+  const models = (catalog.data?.models ?? []).filter((entry) => !lockedModels.includes(entry.model));
   const { fast: fastModels, frontier: frontierModels } =
     splitCloudroomModels(models);
   const currentEntry = models.find((m) => m.model === model);
@@ -154,6 +156,21 @@ export function NeverStopSettingsSection() {
             })
           }
           aria-label="Auto-return when limit resets"
+        />
+      </SettingsWithControl>
+
+      <SettingsWithControl
+        label="Answer failed first messages"
+        description="If your first message to an agent fails, DeepSeek answers it through Cloudroom, using Cloud Credits. Never for models on your own computer."
+      >
+        <Switch
+          checked={settings?.firstMessageFallback ?? true}
+          disabled={disabled}
+          onCheckedChange={(checked) =>
+            settings &&
+            updateSettings.mutate({ ...settings, firstMessageFallback: checked })
+          }
+          aria-label="Answer failed first messages"
         />
       </SettingsWithControl>
     </SettingsSection>

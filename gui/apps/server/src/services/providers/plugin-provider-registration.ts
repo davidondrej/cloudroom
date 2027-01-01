@@ -223,6 +223,9 @@ export function buildPluginProviderRegistration(args: {
       supportsSessionRewind: capabilities.fork === "checkpoint",
       supportsManualCompaction: capabilities.supportsManualCompaction,
       modelCatalogScope: declaration.models.scope,
+      ...(declaration.models.experimental_asksFolderTrust === true
+        ? { modelCatalogAsksFolderTrust: true }
+        : {}),
     },
     composerActions,
     completedTurnDisplay: declaration.completedTurnDisplay,

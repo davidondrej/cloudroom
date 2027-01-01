@@ -12,7 +12,11 @@ import {
   WorkspaceError,
   type GitProcessOptions,
 } from "@cloudroom/host-workspace";
-import { isPathWithinDirectory } from "@cloudroom/process-utils";
+import {
+  isPathWithinDirectory,
+  openFileWithoutLinks,
+  readHandleBytes,
+} from "@cloudroom/process-utils";
 import {
   CommandDispatchError,
   ExpectedCommandDispatchError,
@@ -52,6 +56,8 @@ type ReadTargetSpec = {
   readonly resolvedPath: string;
   readonly resultPath: string;
   readonly rootPath?: string;
+  /** `rootPath` is a real path fixed earlier (a preview lease): refuse when a link now leads anywhere along it. */
+  readonly pinnedRoot?: boolean;
 };
 
 export function createMissingTargetError(
@@ -102,40 +108,93 @@ class TransportFileEncoder {
   }
 }
 
+/** A file opened for a read: its stats, and its bytes from the same file. */
+interface OpenedTarget {
+  readonly stat: Stats;
+  readBytes(): Promise<Buffer>;
+  close(): Promise<void>;
+}
+
 class GuardedDiskReader {
   constructor(private readonly spec: ReadTargetSpec) {}
 
-  async readStatAndPath(): Promise<{
-    pathOnDisk: string;
-    stat: Stats;
-  }> {
-    const pathOnDisk = await this.resolveContainedPath();
+  /** The file to read. With no root there is nothing to stay inside, so the path is read as named. Inside a root, see
+   *  openWithinRoot. */
+  async open(): Promise<OpenedTarget> {
+    if (this.spec.rootPath) return this.openWithinRoot(this.spec.rootPath);
+    const pathOnDisk = this.spec.resolvedPath;
     const stat = await this.wrapFsCall(() => fs.stat(pathOnDisk));
-    return { pathOnDisk, stat };
+    return {
+      stat,
+      readBytes: () => this.wrapFsCall(() => fs.readFile(pathOnDisk)),
+      close: async () => {},
+    };
   }
 
-  async readBytes(pathOnDisk: string): Promise<Buffer> {
-    return this.wrapFsCall(() => fs.readFile(pathOnDisk));
-  }
-
-  private async resolveContainedPath(): Promise<string> {
-    if (!this.spec.rootPath) return this.spec.resolvedPath;
-    const canonicalRoot = await this.resolveRoot(this.spec.rootPath);
+  // A root is a folder an agent can write, and this read runs outside every sandbox (docs/scopes/security.md). So the
+  // real path is checked once, then opened once with no link anywhere in it (a link swapped in after the check fails
+  // the open), and read only from that handle. A link inside the root that stays inside still works, as its real path
+  // is what gets opened. Only a regular file with one name: a hard link can be a file the agent may not read.
+  private async openWithinRoot(rootPath: string): Promise<OpenedTarget> {
+    const { resultPath } = this.spec;
+    const canonicalRoot = await this.resolveRoot(rootPath);
     const canonicalTarget = await this.wrapFsCall(() =>
       fs.realpath(this.spec.resolvedPath),
     );
     if (!isPathWithinDirectory(canonicalRoot, canonicalTarget)) {
-      throw new CommandDispatchError(
-        "invalid_path",
-        `Path "${this.spec.resultPath}" escapes read root`,
-      );
+      throw escapesReadRoot(resultPath);
     }
-    return canonicalTarget;
+    const opened =
+      canonicalTarget === canonicalRoot
+        ? ({ skipped: "folder" } as const)
+        : await this.wrapFsCall(() =>
+            openFileWithoutLinks(
+              canonicalRoot,
+              path.relative(canonicalRoot, canonicalTarget),
+            ),
+          );
+    if (!("handle" in opened)) {
+      switch (opened.skipped) {
+        case "missing":
+          throw createMissingTargetError(resultPath);
+        case "folder":
+          throw new CommandDispatchError(
+            "invalid_path",
+            "Path is a directory, not a file",
+          );
+        case "not_a_file":
+          throw new CommandDispatchError(
+            "invalid_path",
+            "Path is not a regular file",
+          );
+        case "many_names":
+          throw new CommandDispatchError(
+            "invalid_path",
+            `Path "${resultPath}" has more than one name (a hard link)`,
+          );
+        default:
+          throw escapesReadRoot(resultPath);
+      }
+    }
+    const { handle } = opened;
+    try {
+      const stat = await handle.stat();
+      return {
+        stat,
+        readBytes: () =>
+          this.wrapFsCall(() => readHandleBytes(handle, stat.size)),
+        close: () => handle.close(),
+      };
+    } catch (caught) {
+      await handle.close();
+      throw translateReadPermissionError(caught);
+    }
   }
 
   private async resolveRoot(rootPath: string): Promise<string> {
+    let realRoot: string;
     try {
-      return await resolveNonSymlinkDirectoryPath({
+      realRoot = await resolveNonSymlinkDirectoryPath({
         description: "Root path",
         path: rootPath,
       });
@@ -145,6 +204,13 @@ class GuardedDiskReader {
       }
       throw translateReadPermissionError(caught);
     }
+    if (this.spec.pinnedRoot === true && realRoot !== rootPath) {
+      throw new CommandDispatchError(
+        "invalid_path",
+        `Root path "${rootPath}" changed: a link now leads somewhere along it`,
+      );
+    }
+    return realRoot;
   }
 
   private async wrapFsCall<T>(op: () => Promise<T>): Promise<T> {
@@ -162,7 +228,14 @@ class GuardedDiskReader {
   }
 }
 
-function translateReadPermissionError(caught: unknown): unknown {
+function escapesReadRoot(resultPath: string): CommandDispatchError {
+  return new CommandDispatchError(
+    "invalid_path",
+    `Path "${resultPath}" escapes read root`,
+  );
+}
+
+export function translateReadPermissionError(caught: unknown): unknown {
   // macOS privacy checks fail with EPERM, and they can stop allowing a long-running app mid-session (#1127).
   // Unix permission failures surface as EACCES; map both into a structured permission_denied dispatch error.
   if (
@@ -250,36 +323,40 @@ export async function readFileFromGitRef(
 export async function readFileForTransport(
   args: ReadTargetSpec,
 ): Promise<ReadFileForTransportResult> {
-  const reader = new GuardedDiskReader(args);
-  const { pathOnDisk, stat } = await reader.readStatAndPath();
-  if (stat.isDirectory()) {
-    throw new CommandDispatchError(
-      "invalid_path",
-      "Path is a directory, not a file",
-    );
-  }
-  if (stat.isFIFO()) {
-    throw new CommandDispatchError(
-      "invalid_path",
-      "Path is a FIFO, not a file",
-    );
-  }
-  if (stat.size > TRANSPORT_READ_LIMIT_BYTES) {
-    const limitMb = Math.floor(TRANSPORT_READ_LIMIT_BYTES / (1024 * 1024));
-    throw new CommandDispatchError(
-      "file_too_large",
-      `File size ${stat.size} bytes exceeds the ${limitMb} MB limit`,
-    );
-  }
+  const target = await new GuardedDiskReader(args).open();
+  try {
+    const { stat } = target;
+    if (stat.isDirectory()) {
+      throw new CommandDispatchError(
+        "invalid_path",
+        "Path is a directory, not a file",
+      );
+    }
+    if (stat.isFIFO()) {
+      throw new CommandDispatchError(
+        "invalid_path",
+        "Path is a FIFO, not a file",
+      );
+    }
+    if (stat.size > TRANSPORT_READ_LIMIT_BYTES) {
+      const limitMb = Math.floor(TRANSPORT_READ_LIMIT_BYTES / (1024 * 1024));
+      throw new CommandDispatchError(
+        "file_too_large",
+        `File size ${stat.size} bytes exceeds the ${limitMb} MB limit`,
+      );
+    }
 
-  const bytes = await reader.readBytes(pathOnDisk);
-  return TransportFileEncoder.encode({
-    bytes,
-    displayPath: args.resultPath,
-    ifNoneMatch: args.ifNoneMatch,
-    modifiedAtMs: stat.mtimeMs,
-    sizeBytes: stat.size,
-  });
+    const bytes = await target.readBytes();
+    return TransportFileEncoder.encode({
+      bytes,
+      displayPath: args.resultPath,
+      ifNoneMatch: args.ifNoneMatch,
+      modifiedAtMs: stat.mtimeMs,
+      sizeBytes: stat.size,
+    });
+  } finally {
+    await target.close();
+  }
 }
 
 export async function readRootRelativeFileForTransport(args: {
@@ -292,26 +369,22 @@ export async function readRootRelativeFileForTransport(args: {
   }
   const parts = splitValidatedRelativePath(args.relativePath, args.dotfiles);
   const displayPath = parts.join("/");
-  const reader = new GuardedDiskReader({
+  const target = await new GuardedDiskReader({
     resolvedPath: path.join(args.rootPath, ...parts),
     resultPath: displayPath,
     rootPath: args.rootPath,
-  });
-  const { pathOnDisk, stat } = await reader.readStatAndPath();
-  if (stat.isDirectory()) {
-    throw new CommandDispatchError(
-      "invalid_path",
-      "Path is a directory, not a file",
-    );
+  }).open();
+  try {
+    const bytes = await target.readBytes();
+    return TransportFileEncoder.encode({
+      bytes,
+      displayPath,
+      modifiedAtMs: target.stat.mtimeMs,
+      sizeBytes: target.stat.size,
+    }) as ReadFileContentForTransportResult;
+  } finally {
+    await target.close();
   }
-
-  const bytes = await reader.readBytes(pathOnDisk);
-  return TransportFileEncoder.encode({
-    bytes,
-    displayPath,
-    modifiedAtMs: stat.mtimeMs,
-    sizeBytes: stat.size,
-  }) as ReadFileContentForTransportResult;
 }
 
 export async function readFileMetadataForTransport(
@@ -321,7 +394,9 @@ export async function readFileMetadataForTransport(
   path: string;
   sizeBytes: number;
 }> {
-  const { stat } = await new GuardedDiskReader(args).readStatAndPath();
+  const target = await new GuardedDiskReader(args).open();
+  await target.close();
+  const { stat } = target;
   if (stat.isDirectory()) {
     throw new CommandDispatchError(
       "invalid_path",

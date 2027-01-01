@@ -12,6 +12,8 @@ export const clientNotificationSchema = z
     body: z.string(),
     threadId: z.string().nullable(),
     channels: z.array(clientChannelSchema),
+    // All a notification tells while Streamer mode is on.
+    kind: z.enum(["question", "loop", "error", "finished"]).optional(),
     // A quiet customer's next step: a click types `say` into the thread.
     quiet: z.object({ say: z.string().nullable() }).strict().optional(),
   })

@@ -105,7 +105,10 @@ class SkillStorePinTable {
   }
 }
 
+class SkillTreeLimitError extends Error {}
+
 class SkillDirectoryScanner {
+  sawDependency = false;
   private readonly snapshot: CollectedDirectorySnapshot = {
     changedAtMs: 0,
     directories: [],
@@ -127,7 +130,7 @@ class SkillDirectoryScanner {
 
   private async visit(currentDir: string, depth: number): Promise<void> {
     if (depth > SKILL_TREE_MAX_DEPTH) {
-      throw new Error(
+      throw new SkillTreeLimitError(
         `Skill tree exceeds max depth ${SKILL_TREE_MAX_DEPTH}: ${this.rootPath}`,
       );
     }
@@ -146,6 +149,11 @@ class SkillDirectoryScanner {
       ) {
         continue;
       }
+      this.sawDependency ||= isSkippedSkillTreeEntry(
+        entry.name,
+        entry.isFile(),
+        true,
+      );
       await this.inspectEntry(currentDir, entry.name, depth);
     }
   }
@@ -198,12 +206,12 @@ class SkillDirectoryScanner {
 
   private assertLimits(fileSize: number): void {
     if (this.snapshot.fileStats.length + 1 > SKILL_TREE_MAX_FILES) {
-      throw new Error(
+      throw new SkillTreeLimitError(
         `Skill tree exceeds max file count ${SKILL_TREE_MAX_FILES}: ${this.rootPath}`,
       );
     }
     if (this.snapshot.totalBytes + fileSize > SKILL_TREE_MAX_BYTES) {
-      throw new Error(
+      throw new SkillTreeLimitError(
         `Skill tree exceeds max byte count ${SKILL_TREE_MAX_BYTES}: ${this.rootPath}`,
       );
     }
@@ -502,13 +510,17 @@ export async function collectSkillDirectorySnapshot(args: {
   }
 
   const readFiles = args.readFiles ?? true;
+  const scanner = new SkillDirectoryScanner(
+    args.sourceRootPath,
+    readFiles,
+    false,
+  );
   try {
-    return await new SkillDirectoryScanner(
-      args.sourceRootPath,
-      readFiles,
-      false,
-    ).run();
-  } catch {
+    return await scanner.run();
+  } catch (error) {
+    if (error instanceof SkillTreeLimitError && !scanner.sawDependency) {
+      throw error;
+    }
     return new SkillDirectoryScanner(
       args.sourceRootPath,
       readFiles,

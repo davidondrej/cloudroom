@@ -14,6 +14,7 @@ import { resolveModelCatalogSelection } from "@/hooks/thread-creation-options/mo
 import {
   cloudCanRunHarness,
   useCloudroomThread,
+  useLockedModels,
 } from "@/hooks/queries/cloudroom-queries";
 import {
   systemExecutionOptionsQueryOptions,
@@ -51,6 +52,8 @@ export interface PlanLimitAgent extends PlanLimitModel {
   tint: CSSProperties | undefined;
   /** Every model of this agent, for its own menu. */
   models: PlanLimitModel[];
+  /** Set when a click also gives it more access than the thread has. */
+  permissionMode?: "full";
 }
 
 /** The id of the timeline's last row, when a plan limit stopped that turn. */
@@ -120,10 +123,8 @@ export function splitCloudroomModels<T extends { model: string }>(
     ...models.filter(
       (entry) =>
         entry.model !== CLOUDROOM_DEFAULT_MODEL &&
-        entry.model !== "cloudroom/cloudroom-agent" &&
         !isCloudroomFrontierModel(entry.model),
     ),
-    ...models.filter((entry) => entry.model === "cloudroom/cloudroom-agent"),
   ];
   const frontier = models.filter((entry) =>
     isCloudroomFrontierModel(entry.model),
@@ -136,7 +137,6 @@ export function cloudroomModelLabel(
 ): string {
   const slug = model.replace(/^cloudroom\//u, "");
   if (slug === "deepseek-v4.1-flash-1214") return "DeepSeek 1214";
-  if (slug === "cloudroom-agent") return "Auto";
   if (displayName) {
     return displayName
       .replace(/^DeepSeek V4\.1 Flash 1214$/iu, "DeepSeek 1214")
@@ -236,6 +236,7 @@ export function usePlanLimitAgents(
     if (/^daily/iu.test(label)) return "daily limit";
     return "plan limit";
   })();
+  const lockedModels = useLockedModels();
   const paired = (id: string) => sameLevelModel("", providerId, id) !== null;
   const sameAs = (agent: PlanLimitAgent) => baseModel(agent.model) === baseModel(currentModel);
   const agents = others
@@ -248,9 +249,9 @@ export function usePlanLimitAgents(
       ) {
         return [];
       }
-      const models = isCloud
-        ? catalog.models.filter((entry) => !entry.localOnly)
-        : catalog.models;
+      const models = catalog.models.filter(
+        (entry) => !(isCloud && entry.localOnly) && !lockedModels.includes(entry.model),
+      );
       const selectedOnlyModels = isCloud
         ? catalog.selectedOnlyModels.filter((entry) => !entry.localOnly)
         : catalog.selectedOnlyModels;
@@ -365,6 +366,12 @@ export function usePlanLimitAgents(
     ) ??
     null;
   const canSwitchAgent = !macIsOff();
+  // Our own agents run with full access only, so on a thread with less, the button says it gives them that.
+  const permissionMode = isCloud ? null : (local.data?.permissionMode ?? null);
+  const withAccess = (agent: PlanLimitAgent | undefined): PlanLimitAgent | null =>
+    agent && permissionMode !== null && permissionMode !== "full"
+      ? { ...agent, name: `${agent.name} (full access)`, modelLabel: `${agent.modelLabel}, full access`, permissionMode: "full" }
+      : (agent ?? null);
   return {
     thread,
     environmentId,
@@ -380,13 +387,13 @@ export function usePlanLimitAgents(
     selfResetsAt: resetOf(providerId, currentModel),
     selfLimit,
     reasoningLevel: currentReasoning ?? null,
-    permissionMode: isCloud ? null : (local.data?.permissionMode ?? null),
+    permissionMode,
     agents: canSwitchAgent ? planAgents : [],
     /** Cloudroom Agent, once the thread's own model is known: the switch keeps its reasoning level. */
-    cloudroomAgent: canSwitchAgent && currentModelLoaded ? (own ?? null) : null,
+    cloudroomAgent: canSwitchAgent && currentModelLoaded ? withAccess(own) : null,
     /** Uncensored harness, shown as its own split button on refusals and plan limits. */
     uncensoredAgent:
-      canSwitchAgent && currentModelLoaded ? (uncensored ?? null) : null,
+      canSwitchAgent && currentModelLoaded ? withAccess(uncensored) : null,
     /** Its plugin is on, but the agent is not installed on this computer yet: the card installs it first. */
     cloudroomAgentMissing:
       canSwitchAgent &&

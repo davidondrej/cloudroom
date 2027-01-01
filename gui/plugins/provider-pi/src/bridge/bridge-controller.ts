@@ -783,7 +783,14 @@ export class PiBridgeController {
         }
         return;
       }
-      this.io.sendError(id, -32000, "No active pi session");
+      this.io.sendError(
+        id,
+        -32000,
+        "No active pi session",
+        this.nativePi && !this.registry.get(threadId)
+          ? { reason: "no_active_session" }
+          : undefined,
+      );
       return;
     }
     if (this.nativePi && owner.active.session.exited) {

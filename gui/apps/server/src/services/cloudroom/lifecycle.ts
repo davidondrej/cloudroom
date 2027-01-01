@@ -8,14 +8,14 @@ import { ApiError } from "../../errors.js";
 import { CloudroomClient, CloudroomConnectionError, CloudroomError } from "./client.js";
 import type { CloudChildren } from "./children.js";
 // oxfmt-ignore
-import { appendStartProgress, CLOUD_HARNESSES, HARNESS_NAMES, isCloudProvider, normalizeCloudProvider, projectInitialPrompt, unsupportedCloudProvider, type CloudProvider } from "./events.js";
+import { appendStartProgress, CLOUD_HARNESSES, HARNESS_NAMES, isCloudProvider, normalizeCloudProvider, projectInitialPrompt, saveHistoryProgress, unsupportedCloudProvider, type CloudProvider } from "./events.js";
 import { cloudForkOf, cloudForkPoint, FORK_HARNESSES, localForkPoint, releaseForkThread } from "./fork.js";
-import { copyKey, localProjectNote, planProjectCopy, reportProjectCopy, workspaceId, workspaceName } from "./project-copy.js";
+import { copyKey, localProjectNote, planProjectCopy, workspaceId, workspaceName } from "./project-copy.js";
 import { assertCloudSwitchModel, assertThreadOwner, cloudPromptLimit, cloudStep, coreModel, drainCloudSession, feature, folderWorkspace, harnessProfile, loadSwitchCapabilities, promptPayload, publicError, reasoningLevels, roomIds, ROOT_WORKSPACE, startFailure, takesNoEffort, resolveSwitchTarget, waitQuietSession, WEBSITE_CHILD, WORKING, type Capabilities } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { SANDBOX_PREFIX, SandboxAsleep, sandboxThread } from "./sandboxes.js";
 import { keyFields, requireNoSessionDependents } from "./session-controls.js";
-import { binding, command, commands, coreInUse, projectCopyProgress, saveBinding, saveCommandState, personal, saveStatus, teleportBlocked, type Binding, type Command } from "./store.js";
+import { binding, command, commands, coreInUse, saveBinding, saveCommandState, personal, saveStatus, teleportBlocked, type Binding, type Command } from "./store.js";
 import { importCodexLogin } from "./sync.js";
 import type { CloudTransfers } from "./transfers.js";
 
@@ -23,7 +23,7 @@ export interface LifecycleHooks {
   start: () => void;
   deliver: (threadId: string) => Promise<void>;
   follow: (saved: Binding, client: CloudroomClient) => void;
-  readHistory: (threadId: string, again?: boolean) => Promise<void>;
+  readHistory: (threadId: string) => Promise<void>;
   enqueue: (threadId: string, id: string, action: Command["command"], input: object, at?: number) => void;
   currentReasoning: (threadId: string, saved: Binding) => string;
   saveSpeed: (thread: Thread, speed: ServiceTier, tx: DbTransaction) => void;
@@ -52,6 +52,7 @@ export class CloudLifecycle {
     const status = this.rt.host.getThread(threadId)?.status, behind = status === "active" || status === "stopping";
     this.rt.sandboxes.cancelTransferWake(threadId);
     this.rt.detach(threadId);
+    delete this.rt.peek(threadId)?.coreArchive;
     if (behind) saveStatus(this.rt.host.db, threadId, "idle");
     const saved = binding(this.rt.host.db, threadId), sandbox = saved && sandboxThread(saved.coreUrl);
     // An archive here or from the list ends an Undo still pending: no later wake sends its restore (#2246).
@@ -59,7 +60,7 @@ export class CloudLifecycle {
     if (!behind || !saved?.cursor || sandbox !== threadId) return;
     // At most 3 reads at once, so archiving many threads never sends a burst to the website.
     const lane = this.archiveLane++ % this.archiveLanes.length;
-    this.archiveLanes[lane] = this.archiveLanes[lane]!.then(() => this.hooks.readHistory(threadId, true)).then(() => {
+    this.archiveLanes[lane] = this.archiveLanes[lane]!.then(() => this.hooks.readHistory(threadId)).then(() => {
       try { this.rt.host.pruneEvents("archived", threadId); }
       catch (error) { this.rt.host.warn("An archived Cloud thread's streamed pieces could not be cleared", error, { threadId }); }
     });
@@ -163,7 +164,9 @@ export class CloudLifecycle {
    *  `retry`: a wake sends a pending Undo's restore again, only while it is still pending. */
   async restore(threadId: string, retry = false): Promise<void> {
     const saved = binding(this.rt.host.db, threadId), sandbox = sandboxThread(saved?.coreUrl ?? "");
-    if (!saved || !sandbox) return;
+    delete this.rt.peek(threadId)?.coreArchive;
+    // A VM's stream may have connected while archived, to send Stop, so no new connection goes on with a waiting copy.
+    if (!saved || !sandbox) return this.transfers.resumeConnected(threadId);
     const shared = sandbox !== threadId && saved.sessionId;
     const sending = commands(this.rt.host.db, threadId, "sending");
     if (shared && !retry && !sending.some((c) => c.command === "unarchive_session" && JSON.parse(c.input).session === shared)) {
@@ -214,6 +217,7 @@ export class CloudLifecycle {
 
   /** Delete: the website erases the thread's own sandbox, snapshots, saved copy, and chat history. Children share it. */
   remove(threadId: string): void {
+    delete this.rt.peek(threadId)?.coreArchive;
     this.rt.resetStartClocks(threadId);
     releaseForkThread(this.rt, threadId);
     const saved = binding(this.rt.host.db, threadId);
@@ -501,13 +505,13 @@ export class CloudLifecycle {
   /** ADR 0211: a new Core session in the old session's folder. A thread whose agent never started (a side chat, or a
    *  failed first start, say on a missing login) switches right in SQLite; there is no session to move yet.
    *  Returns true when the switch already restarted the thread's failed first prompt on the new agent. */
-  async switchHarness(thread: Thread, target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null; omitLastReply?: boolean }, prepare: (seed: boolean) => Promise<(tx: DbTransaction) => void>, onStep?: (step: string) => void): Promise<boolean> {
+  async switchHarness(thread: Thread, target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null; omitLastReply?: boolean; record?: boolean; isCancelled?: () => boolean }, prepare: (seed: boolean) => Promise<(tx: DbTransaction) => void>, onStep?: (step: string) => void): Promise<boolean> {
     const saved = binding(this.rt.host.db, thread.id);
     const initial = command(this.rt.host.db, `first_${thread.id}`);
     // A fork's start copies its source's session, so it keeps that agent.
     if (saved && !saved.sessionId && (initial?.command === "side_chat" || (initial?.command === "prompt" && initial.state === "failed" && !cloudForkOf(initial.input)))) {
       onStep?.("validate");
-      return this.switchUnstarted(thread, saved, initial, target);
+      return this.switchUnstarted(thread, saved, initial, target, target.record ? await prepare(false) : undefined);
     }
     await this.restartSession(thread, { ...target, refusal: "Agents started by another agent keep their agent." }, prepare, (tx, started) => {
       this.rt.host.updateThread(tx, thread.id, { providerId: target.providerId });
@@ -519,7 +523,7 @@ export class CloudLifecycle {
     return false;
   }
 
-  private async switchUnstarted(thread: Thread, saved: Binding, initial: Command, target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null }): Promise<boolean> {
+  private async switchUnstarted(thread: Thread, saved: Binding, initial: Command, target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null; isCancelled?: () => boolean }, record?: (tx: DbTransaction) => void): Promise<boolean> {
     const entry = this.rt.state(thread.id);
     if (entry.switching || entry.activeSends > 0) throw new ApiError(409, "thread_busy", "Wait until the message is sent, then switch.");
     // A sent first message is starting the agent; switching now could bind the old agent's session to the new one.
@@ -536,9 +540,9 @@ export class CloudLifecycle {
       const remote = known ? resolveSwitchTarget(known, target.providerId, target.model, target.reasoningLevel, current, Boolean(sandbox)) : null;
       const reasoning = remote?.reasoning ?? target.reasoningLevel ?? current;
       this.rt.host.db.transaction((tx) => {
-        // A retry (say, after a sign-in) may have sent the first message again while this switch waited.
-        if (binding(tx, thread.id)?.sessionId || command(tx, initial.id)?.state !== initial.state) throw new ApiError(409, "thread_busy", "The agent started while switching. Try again.");
-        this.rt.host.updateThread(tx, thread.id, { providerId: target.providerId });
+        // A retry (say, after a sign-in) may have sent the first message again while this switch waited, or a Stop ended it.
+        if (target.isCancelled?.() || binding(tx, thread.id)?.sessionId || command(tx, initial.id)?.state !== initial.state) throw new ApiError(409, "thread_busy", "The agent started while switching. Try again.");
+        this.rt.host.updateThread(tx, thread.id, { providerId: target.providerId }); record?.(tx);
         // A new start ID, so a start already sent for the old agent can't be mistaken for this one.
         saveBinding(tx, thread.id, { model: target.model, reasoning, error: null, startRequestId: randomUUID() });
         // Waiting messages (a failed start's prompt) take the new agent's effort and tier, not the old one's.
@@ -570,22 +574,21 @@ export class CloudLifecycle {
     const workspace = project.id === PERSONAL_PROJECT_ID ? { workspace: ROOT_WORKSPACE } : { workspace: workspaceId(project.id), workspace_name: workspaceName(project.name) };
     const client = await this.rt.client(saved);
     const previousPath = saved.sessionId ? await client.sessionWorkspace(saved.sessionId).then(({ path }) => path, () => null) : null;
-    const continued = await this.restartSession(thread, { providerId: thread.providerId, model: saved.model, reasoningLevel: null, workspace, projectId: project.id, refusal: "Agents started by another agent stay in its project." }, prepare, (tx, started) => {
+    await this.restartSession(thread, { providerId: thread.providerId, model: saved.model, reasoningLevel: null, workspace, projectId: project.id, refusal: "Agents started by another agent stay in its project." }, prepare, (tx, started) => {
       this.rt.host.updateThread(tx, thread.id, { projectId: project.id });
       saveBinding(tx, thread.id, { ...started, cursor: 0, nativeId: null, turnId: null, error: null });
       const first = command(tx, `first_${thread.id}`);
       if (first) tx.update(cloudroomCommands).set({ input: JSON.stringify({ ...JSON.parse(first.input), ...workspace, base_branch: undefined }) }).where(eq(cloudroomCommands.id, first.id)).run();
     });
-    // Core's switch moved the row's session and agent; the project is this computer's change.
-    if (continued) this.children.syncLabel(thread.id, "project");
-    // The old project's copy warning (#3273) doesn't apply to the new one.
-    if (projectCopyProgress(this.rt.host.db, thread.id)?.warning) reportProjectCopy(this.rt.host.deps, thread.id, { phase: "complete", completed: 0, total: 0 });
+    // The old project's copy warning (#3273) doesn't apply to the new one, nor does a copy it was still planning.
+    this.transfers.clearOldCopy(thread.id);
     if (workspace.workspace === ROOT_WORKSPACE) return previousPath;
     const moved = binding(this.rt.host.db, thread.id)!;
     const sandbox = sandboxThread(moved.coreUrl);
     // Only a clone or full upload, or a checkout there before the copy, gets the branch: a later one is the agent's (#1370).
     const checkout = sandbox === thread.id && moved.sessionId ? await client.sessionWorkspace(moved.sessionId).then(({ head }) => head, () => null) : null;
-    const job = await planProjectCopy(this.rt.host.deps, client, thread.id, workspace.workspace, { key: copyKey(sandbox, workspace.workspace) });
+    // The user's own move brings the project's `.env` files, as a start does; an agent's needs every key (docs/scopes/cloud-environments.md).
+    const job = await planProjectCopy(this.rt.host.deps, client, thread.id, workspace.workspace, { projectId: project.id, key: copyKey(sandbox, workspace.workspace), keyList: async () => null });
     if (job && (job.clone || job.copyAll)) this.transfers.copyInto(client, job, () => void this.transfers.ensureBranch(thread.id, true));
     else { if (job) this.transfers.copyInto(client, job); if (checkout) void this.transfers.ensureBranch(thread.id, true); }
     return previousPath;
@@ -600,8 +603,7 @@ export class CloudLifecycle {
     apply: (tx: DbTransaction, started: { sessionId: string; startRequestId: string; reasoning: string }) => void,
     onStep?: (step: string) => void,
   ): Promise<boolean> {
-    const continues = { value: false, done: false };
-    const entry = this.rt.state(thread.id);
+    const entry = this.rt.state(thread.id), continues = { value: false, done: false };
     onStep?.("validate");
     if (entry.switching || entry.activeSends > 0) throw new ApiError(409, "thread_busy", "Wait until the message is sent, then switch.");
     entry.switching = true;
@@ -650,6 +652,7 @@ export class CloudLifecycle {
         this.rt.sandboxes.cancelTransferWake(thread.id);
         this.rt.detach(thread.id);
         this.rt.host.db.transaction((tx) => {
+          saveHistoryProgress(this.rt.host.db, thread.id);
           apply(tx, { sessionId: session, startRequestId, reasoning });
           // The new session starts on its own model and effort: a pick still waiting was for the old one.
           for (const item of commands(tx, thread.id, "sending")) if (item.command === "model") saveCommandState(tx, thread.id, item.id, "cancelled");
@@ -672,6 +675,8 @@ export class CloudLifecycle {
         await drainCloudSession(this.rt.host.db, client, thread.id, oldSession);
         // Core saved the new agent on the website, so the change goes nowhere from here.
         this.rt.quietly(thread.id, () => saveSwitch(started.session_id));
+        // Core's switch moved the row's session and agent; the project is this computer's change, tracked before yielding (#6110).
+        if (target.projectId && target.projectId !== thread.projectId) this.children.syncLabel(thread.id, "project");
         if (target.providerId !== thread.providerId) {
           void this.rt.sandboxes.label(thread.id, { v: 2, harness: target.providerId, model: provider ? `${provider}/${model}` : model, ...(reasoning ? { reasoning } : {}) }).catch(() => {});
         }
@@ -711,7 +716,8 @@ export class CloudLifecycle {
       for (const id of resumeLoops) void this.rt.sandboxes.automations({ action: "delete", id }).catch((error: unknown) => this.rt.host.warn("The old session's resume loop could not be deleted", error, { threadId: thread.id }));
     } finally {
       quietAbort.abort();
-      entry.switching = false;
+      // A switch that failed kept its stream, so no new connection goes on with a copy that waited for it.
+      entry.switching = false; this.transfers.resumeConnected(thread.id);
       if (continues.done) {
         this.rt.notify(thread.id);
         void this.hooks.deliver(thread.id).catch(() => {});

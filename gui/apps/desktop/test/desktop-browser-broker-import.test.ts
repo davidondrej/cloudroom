@@ -23,7 +23,7 @@ function createFakeManager(
     listTabs,
     subscribeAutomationTabs: () => () => undefined,
     profileSession,
-    destroyAll: () => undefined,
+    destroyAll: async () => undefined,
   };
   return manager as DesktopBrowserViewManager;
 }

@@ -11,7 +11,7 @@ Reads local agent chats (Claude Code, Codex, Pi, OpenCode, Hermes), keeps only t
   extract.py reduce OUT [--top 25]                       -> counts the tags in OUT/reports/*.txt, prints a compact digest
   extract.py cleanup OUT                                 -> deletes OUT, only a folder `index` made, with no symlinks
 """
-import glob, hashlib, io, json, locale, os, re, shutil, sqlite3, sys, time
+import glob, hashlib, io, itertools, json, locale, os, re, shutil, sys, time
 from collections import Counter, defaultdict
 
 H = os.path.expanduser("~")
@@ -43,6 +43,41 @@ LINE_VALUE = re.compile(rf"(?i)((?<![\w.\-])(?=[\w.\-]*[\"']? ?[:=：])(?=[\w.\-
 # A password label and a space, then a value with a digit or an inner symbol. Never a key ("pw DB2_PASS: x") or a word holding [masked].
 SPACED_PASSWORD = re.compile(rf"(?i)(\b(?:{PASSWORD}) [\"']?)(?={SHAPE})(?!{VALUE}*\[masked\])"
                              rf"{VALUE}{{6,}}(?!{VALUE})(?<![:=：])(?![\"']? ?[:=：])")
+# More to hide (#2823). These rules only add ranges to the text the rules above masked, so nothing those hide can show again.
+# A label is a word of its own, never part of a code name or call (getAccessToken(), token.length, DB_PASSWORD).
+# Counts and names match first, so "max tokens", "8k tokens", "Input tokens", "Token cost" and "secret name" are no label.
+KEYS = r"secret|token|api[ _\-]?(?:key|token|schlüssel)|access[ _\-]?(?:key|token)|credential|creds?|cl[ée] (?:d['’])?api|clave (?:de )?(?:la )?api"
+END = r"(?![A-Za-z0-9_\-(]|\.\w)"
+LABEL = re.compile(rf"(?i)(?<![A-Za-z0-9_.\-$])(?:(?P<count>max[ _\-]?(?:[a-z]{{1,20}}[ _\-])?tokens?|(?:number|count) of tokens|(?:input|output|prompt|completion|total|cached) tokens?"
+                   rf"|tokens? ?(?:count|limit|usage|budget|cost)|tokens ?(?:[:=] ?\d|used|per)|(?:{PASSWORD}|{KEYS})s? ?names?|\d[\d.,]{{0,15}}[kmb]? ?tokens)"
+                   rf"|(?P<pw>(?:{PASSWORD}|(?:pass|seed|recovery) ?phrase|passcode|pwd)s?){END}|(?P<key>(?:{KEYS})s?|密钥){END}|(?P<weak>keys?){END})")
+# A table cell that is only a label: "| **Password** |", a Pwd column. "Input tokens" or "Tokens used" cells are counts.
+# An older version's flattened table has no line start: there, "Pwd |" starts a header when a "---" row follows.
+CELL = re.compile(rf"(?i)(?P<flat>(?<!\S)[*_`]*pwd[ *_`]*(?=\|.{{0,200}}?---))"
+                  rf"|(?:^|(?<=\|))[ *_`]*(?:(?:{PASSWORD}|pwd|passphrase|secret|api[ _\-]?(?:key|token)|access[ _\-]?key|credential|密钥)s?|token)[ *_`]*(?=\||---|$)")
+CLOSE = r"(?:['’]s(?= )|</?[a-z]{1,10}>|[*_`\"'”’»)\]?]){0,6}"  # markup after a label: "**Password:**", "<b>Password</b>"
+FOR = r"(?: (?:for|on|at|of)(?: [^\s:=|]{1,20}){1,4}?)?"  # which login: "password for staging is"
+LINK = (r" ?(?:[:=：＝→]|[-=]>|[–—])| - | (?:(?:is|was|has been) )?(?:now |set |changed |reset )to(?!\w)| (?:is|are|was|were|should be|will be|ist|sind|war|lautet|est|sont|était"
+        r"|es|son|era|é|è|são|je|jest|это|был[аио]?)(?: now)?(?!\w)| ?[是为為は]")
+OPEN = r"(?:</?[a-z]{1,10}>|[ *_`\"'“‘«„‚‹「『(:=>])*"
+DIRECT = re.compile(rf"(?i){CLOSE}{FOR}(?:{LINK})(?P<open>{OPEN})")  # "password is", "API key:** `"
+CHANGE = re.compile(r"(?i)\b(?:changed?|set|reset|updated?) (?:\w+ ){0,3}$")
+TO = re.compile(rf"(?i){CLOSE} to\b(?P<open>{OPEN})")
+BESIDE = re.compile(rf"(?i){CLOSE}{OPEN}")
+TRAIL = re.compile(rf"(?i){CLOSE}{FOR}\W*$")  # the label ends its line: "Password", "Passwords for staging:"
+POINT = re.compile(rf"(?i){CLOSE}(?: [^\s:=|]{{1,20}}){{0,3}}?(?:{LINK})")  # "password is", "the password we use is"
+# What follows "password is" when the line only talks about it, or is code.
+READABLE = re.compile(r"(?i)(?:not|no|never|still|always|also|only|just|required|optional|needed|missing|empty|blank|invalid|valid|expired|revoked|rotated|wrong|incorrect|broken"
+                      r"|correct|set|stored|saved|sent|shown|hidden|masked|hashed|encrypted|generated|created|deleted|removed|used|loaded|reset|changed|updated|refreshed|validated|passed|synced|rejected|being|too|the|a|an"
+                      r"|in|on|at|from|for|to|of|with|by|there|here|what|why|how|where|when|if|working|failing|leaked|gone|lost|and|or|but|that|this|it|we|you|please|same"
+                      r"|string|number|null|none|undefined|true|false)(?![\w-])|\[masked\](?![&,;，、；]\S)|process\.env|os\.(?:environ|getenv)|\$\{?[A-Z_]|\w+(?:\.\w+)*\(")
+# A value before its label: quoted, whatever its words ('"orchid grove" as the password'), or one long word ("fk7Qa92LmZx8 is my key").
+BEFORE = re.compile(r"(?:[`\"'“‘«]([^`\"“”«»]{1,80})[`\"'”’»]|(?<![^\s*_(])([^\s`\"'*_()]{6,80}))[*_)]*,? (?:is|was|as|=)(?: [^\s:=]{1,20}){0,3} [*_`]{0,4}$")
+WORD = re.compile(r"[^\s`\"'“”‘’«»()<>\[\]|*\u3000-\u30ff\u3400-\u9fff\uac00-\ud7af\uff00-\uffef]+")  # CJK text is no word of a secret
+ID = re.compile(r"[0-9a-f]{6,40}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}|thr_\w+|v?\d[\d.]*|\d{4}-\d\d-\d\d\S*|[A-Z][A-Z\d]*-\d+|\w+://\S*"
+                r"|[\w.+\-]+@[\w\-]+(?:\.[\w\-]+)+|[\w.\-/~]*\.[a-z]{1,5}|[~.]*/[\w.\-/]+")  # commits, UUIDs, threads, versions, dates, tickets, URLs, emails, files
+AUTH = re.compile(r"(?i)authorization[\"']?[ \t]*[:=][ \t]*[\"']?(?:basic|bearer|token)[ \t]+(?=([^\s\"']+))")  # the value may be a next header
+MASKS = 1  # raise it when the rules hide more: load() and readers.py then mask text an older version saved again
 NOISE_TOKEN = re.compile(r"\[MESSAGE FROM NON-USER SOURCE - NOT USER INPUT\]\s*Automatic Cloudroom note: this session has started or resumed\. Messages after this note come from the user\."
                          r"|</?(system-reminder|(?:local-)?command-[a-z-]+|environment_context|user_instructions|cloudroom_custom_instructions)>"
                          r"|\[Cloud workspace context\]", re.S)
@@ -75,22 +110,172 @@ def strip_noise(text):
     return "".join(out) + text[end:]
 
 
-def clean(text):
+def hide(text, spans, gaps=None):
+    # Every rule looks at the same text and all values they find are masked, so one rule's match can't hide another's value.
+    merged = []
+    for a, b in sorted(spans):
+        if merged and a < merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], b)
+        else:
+            merged.append([a, b])
+    out, end = "", 0
+    for a, b in merged:
+        out += text[end:a] + "[masked]"
+        if gaps is not None and b - a > len("[masked]"):
+            gaps.append((len(out), b - a - len("[masked]")))
+        end = b
+    return out + text[end:]
+
+
+def tidy(text):
+    """The rules above up to their ranges, with the line breaks kept."""
     text = strip_noise(text or "")
     # One space per gap, but a line break stays a line break until the end, so a label's value never comes from the next line.
     text = re.sub(r"\s+", lambda m: "\n" if "\n" in m.group() else " ", text)
-    text = URL_PASSWORD.sub(r"\1[masked]\2", SECRET.sub("[masked]", text))
-    # Every rule looks at the same text and all values they find are masked, so one rule's match can't hide another's value.
-    out, end = "", 0
-    for a, b in sorted((m.end(1), m.end()) for rule in (SECRET_VALUE, LINE_VALUE, SPACED_PASSWORD) for m in rule.finditer(text)):
-        if a >= end:
-            out += text[end:a] + "[masked]"
-        end = max(end, b)
-    return (out + text[end:]).replace("\n", " ").strip()
+    return URL_PASSWORD.sub(r"\1[masked]\2", SECRET.sub("[masked]", text))
+
+
+def scrub(text, flat=False):
+    """The range rules on tidy()'s text. flat: they read the text as one line, as for an untitled chat's title."""
+    seen = text.replace("\n", " ") if flat else text
+    return hide(text, [(m.end(1), m.end()) for rule in (SECRET_VALUE, LINE_VALUE, SPACED_PASSWORD) for m in rule.finditer(seen)])
+
+
+def looks(text, password, at=0, a=0, b=None):
+    """(start, end) of the words in text[a:b] that may be the secret: a letter, and for a password a digit or a symbol (6+ characters),
+    else a digit (12+ characters). Never an ID or a function's name. A word's last . , ; : or ? is the sentence's."""
+    found = ((m, m.group().rstrip(".,;:?")) for m in WORD.finditer(text, a, len(text) if b is None else b))
+    return [(at + m.start(), at + m.start() + len(w)) for m, w in found if len(w) >= (6 if password else 12) and re.search(r"[A-Za-z]", w)
+            and re.search(r"\d|\w[^\w\s.,;:?/\-'’=]" if password else r"\d", w) and not ID.fullmatch(w) and text[m.end():m.end() + 1] != "("]
+
+
+def block_end(lines, i):
+    """The last line of the block at line i: a code block to its closing fence, list items or table rows, else line i. At most 40 lines."""
+    if lines[i].startswith(("```", "~~~")):
+        return next((j for j in range(i + 1, min(i + 40, len(lines))) if lines[j].startswith(lines[i][:3])), min(i + 39, len(lines) - 1))
+    kind = lambda line: "|" in line or 2 * bool(re.match(r"(?:[-*+•]|\d+[.)]) ", line))
+    j = i
+    while kind(lines[i]) and j + 1 < min(i + 40, len(lines)) and kind(lines[j + 1]) == kind(lines[i]):
+        j += 1
+    return j
+
+
+def more(text, old=False, shape=None):
+    """(start, end) of more to hide on lines that name a credential: after "password is" or "API key:" the rest of the line,
+    the next line or block when nothing follows, and the words on those lines that look like the secret.
+    old: text an older version saved, its line breaks gone, so everything after a label is hidden.
+    shape: the text before the range rules, whose code fences they may have masked ("password:\n```text" keeps no fence)."""
+    lines, spans, covered = text.split("\n"), [m.span(1) for m in AUTH.finditer(text)], -1
+    shape = shape.split("\n") if shape and shape.count("\n") == len(lines) - 1 else lines
+    starts = list(itertools.accumulate((len(line) + 1 for line in lines), initial=0))
+    rule = lambda j: j < len(lines) and "-" in lines[j] and "|" in lines[j] and re.fullmatch(r"[ :|\-]+", lines[j])  # a table's |---|---| line
+    for i, line in enumerate(lines):
+        if i <= covered:
+            continue
+        at, labels = starts[i], [m for m in LABEL.finditer(line) if m.lastgroup != "count"]
+        cells = list(CELL.finditer(line)) if "|" in line else []
+        if cells and i + 2 < len(lines) and rule(i + 1):
+            covered = i + 1  # a table whose header names a credential: its rows hold the values
+            while covered + 1 < len(lines) and "|" in lines[covered + 1]:
+                covered += 1
+            spans.append((starts[i + 2], starts[covered] + len(lines[covered])))
+            continue
+        # "| Password | x |". A bare "pwd |" starting a line is the shell command ("pwd | pbcopy").
+        spans += [(at + m.end(), at + len(line)) for m in cells if m["flat"] or line[m.start() - 1:m.start()] == "|" or "pwd" not in m.group().lower()]
+        done = {True: 0, False: 0}  # how far each shape was checked on this line, so many labels stay linear
+        for m in labels:
+            kind, end, direct = m.lastgroup, m.end(), DIRECT.match(line, m.end())
+            if not direct and kind == "pw" and CHANGE.search(line, max(0, m.start() - 60), m.start()):
+                direct = TO.match(line, end)
+            v = direct.end() if direct else end
+            word = WORD.match(line, v)
+            key = looks(line, False, at, v, word.end()) if word else []  # the word after "key is", if it looks like a key
+            value = direct and re.search(r"\w", line[v:v + 200])  # something follows "password is"
+            if m.group().lower().startswith("pwd") and not (value and word and looks(line, True, at, v, word.end())):
+                continue  # "pwd" is the shell command unless a password follows: "the pwd is Hunter22x"
+            ends = TRAIL.match(line, end) or direct and not value  # "Password", "My API key is:"
+            # The words it points at: "the password we use is X", "password is wrong, use X", "the API key X". Old text: all after it,
+            # as its next line may follow on the same line now ("my key: X").
+            w = WORD.match(line, BESIDE.match(line, end).end())
+            stop = len(line) if old or kind != "weak" and POINT.match(line, end) else w.end() if w and kind != "weak" else end
+            spans += looks(line, kind == "pw", at, max(end, done[kind == "pw"]), stop) + (key if value else [])
+            done[kind == "pw"] = max(done[kind == "pw"], stop)
+            # "Use 'orchid grove' as the password", "<key> is my key". Old text: the label may have ended its line.
+            before = (ends or old and kind != "weak" or key and value) and BEFORE.search(line, max(0, m.start() - 160), m.start())
+            g = 1 if kind == "pw" and before and before[1] else 2  # "Use Bluebird! as your password"
+            if before and before[g] and (g == 1 or looks(before[g], kind == "pw")):
+                spans.append((at + before.start(g), at + before.end(g)))
+            if old and kind != "weak":
+                spans.append((at + BESIDE.match(line, end).end(), at + len(line)))
+                continue
+            if value and kind != "weak":
+                if kind == "pw" and re.search(r"[`\"'“‘«„‚‹「『]", direct["open"]) or not (READABLE.match(line, v) or kind == "key" and key):
+                    spans.append((at + v, at + len(line)))  # later labels may still end the line: "my token is x password" + value
+                continue
+            intro = not ends and len(line) - v <= 20 and re.search(r"(?i)\b(?:here|these|below|following)\b", line)  # "Here are the passwords we use"
+            if i + 1 == len(lines) or not (ends or intro):
+                continue
+            # The label ends its line ("Password", "API key:"): the value is on the next line or block. A bare "key" only hides a key there.
+            alone = kind != "weak" and (intro or direct or not re.search(r"\w", line[:m.start()]))  # nothing else on the line: "**Password**"
+            j = block_end(shape, i + 1) if alone else i + 1
+            block = lines[i + 1:j + 1]
+            if line.endswith("?") or line.lower().endswith("should be:") and block[0].startswith(("- ", "* ", "• ")):
+                for k in range(i + 1, j + 1):  # keep questions and policy lists, still check each line for values
+                    spans += looks(lines[k], kind == "pw", starts[k])
+                continue
+            limit = 24 if "phrase" in m.group().lower() else 6
+            # A table has its own header ("| Model | Input tokens |"), or is a credential's only when its label is one: not a bare "Tokens:".
+            table = "|" in block[0] and (rule(i + 2) or kind == "key" and re.fullmatch(r"(?i)tokens?", m.group()))
+            if alone and not table and (shape[i + 1].startswith(("```", "~~~")) and len(block) < 6 or all(b.count(" ") < limit for b in block if "|" not in b)):
+                spans.append((starts[i + 1], starts[j] + len(lines[j])))
+                covered = j
+                break
+            spans += looks(lines[i + 1], kind == "pw", starts[i + 1])  # "My password" then "Bluebird!42 (for staging)"
+    return [(a, b) for a, b in spans if re.compile(r"\w").search(text, a, b)]
+
+
+def clean(text, title=False, old=False, n=None, gaps=None):
+    """Masks secrets. title: main's rules a second time on the flattened text, as an untitled chat's title always had.
+    old: text an older version of this file saved. n: cut to n characters where main cut its own masked text, so the new masks
+    never bring in text it left out. The new ranges come from the whole text, so a value across the cut stays hidden."""
+    shape = tidy(text)
+    text = scrub(shape)
+    if title:
+        text = scrub(tidy(text), flat=True)
+    text = text.strip()
+    spans = more(text, old, shape.strip())
+    b = n - 1 if n and len(text) > n else len(text)
+    out = hide(text[:b], [(x, min(y, b)) for x, y in spans if x < b], gaps).replace("\n", " ")
+    return out + "…" if b < len(text) else out
 
 
 def cut(text, n):
     return text if len(text) <= n else text[: n - 1] + "…"
+
+
+def excerpt(text, n, gaps):
+    """Charge shortened masks against the original display budget, including across messages."""
+    used = min(n, len(text) + sum(size for _, size in gaps))
+    for end, size in gaps:
+        if end >= n:
+            break
+        if end + size >= n:
+            return text[:end] + ("…" if len(text) > end else ""), used
+        n -= size
+    return cut(text, n), used
+
+
+def messages(users, reply, old=False):
+    gaps = {}
+
+    def field(name, text):
+        sizes = []
+        masked = clean(text, old=old, n=600, gaps=sizes)
+        if sizes:
+            gaps[name] = sizes
+        return masked
+
+    return {"user": [field(str(i), u) for i, u in enumerate(users)], "reply": field("reply", reply), "gaps": gaps}
 
 
 UNREADABLE = []  # chat files we could not read: skipped and counted, never the end of an agent's chats (#2512)
@@ -147,16 +332,17 @@ def repo_of(cwd):
 
 def record(agent, sid, path, start, cwd, title, users, reply):
     # Notes from Cloudroom or other agents (child results, relayed messages) are not the user's words.
-    users = [u for u in (clean(u) for u in users) if u and not u.startswith("[MESSAGE FROM NON-USER SOURCE")]
-    deduped = [u for i, u in enumerate(users) if i == 0 or u != users[i - 1]]
+    # Main's masked text picks the messages; the stored fields then hide more inside the same cuts.
+    users = [(c, u) for u in users if (c := scrub(tidy(u)).replace("\n", " ").strip()) and not c.startswith("[MESSAGE FROM NON-USER SOURCE")]
+    deduped = [u for i, u in enumerate(users) if i == 0 or u[0] != users[i - 1][0]]
     if not deduped or start is None:
         return None
-    first = deduped[0]
+    first, raw = deduped[0]
     why = next((m for m in AUTO if m.lower() in first[:3000].lower()), None)
     return {"id": f"{agent[0]}-{hashlib.sha1(sid.encode()).hexdigest()[:8]}", "agent": agent, "sid": sid, "path": path,
-            "start": iso(start), "ts": start, "repo": repo_of(cwd), "title": cut(clean(title or first), 120),
-            "n_user": len(deduped), "user": [cut(u, 600) for u in deduped[:20]], "first": cut(first, 1500),
-            "reply": cut(clean(reply or ""), 600), "auto": bool(why), "why": why}
+            "start": iso(start), "ts": start, "repo": repo_of(cwd), "title": clean(title or raw, not title, n=120),
+            "n_user": len(deduped), "first": clean(raw, n=1500), "auto": bool(why), "why": why, "masks": MASKS,
+            **messages((u for _, u in deduped[:20]), reply or "")}
 
 
 def claude(cutoff):
@@ -232,28 +418,39 @@ def text_of(content):
 
 
 def pi(cutoff):
-    for path, mtime in recent(glob.glob(f"{H}/.pi/agent/sessions/**/*.jsonl", recursive=True), cutoff):
+    roots = (".gui-cloudroom/pi-bridge-sessions", ".bb/pi-bridge-sessions", ".pi/agent/sessions")
+    paths = (path for root in roots for path in glob.iglob(f"{H}/{root}/**/*.jsonl", recursive=True))
+    seen = set()
+    for path, mtime in recent(paths, cutoff):
         users, reply, cwd, start, sid, title = [], None, None, None, None, None
         for l in lines(path):
+            # Uncensored shares the bridge folder. Keep the whole chat out of cloud readers' input.
+            if l.get("type") == "model_change" and l.get("provider") == "uncensored":
+                break
             if l.get("type") == "session":
                 sid, cwd, start = l.get("id"), l.get("cwd"), parse_ts(l.get("timestamp"))
             elif l.get("type") == "session_info" and l.get("name"):
                 title = l["name"]
             elif l.get("type") == "message":
                 m = l.get("message") or {}
+                if m.get("provider") == "uncensored":
+                    break
                 if m.get("role") == "user":
                     users.append(text_of(m.get("content")))
                 elif m.get("role") == "assistant":
                     reply = text_of(m.get("content")) or reply
-        r = record("pi", sid or path, path, start or mtime, cwd, title, users, reply)
-        if r and r["ts"] >= cutoff:
-            yield r
+        else:
+            r = record("pi", sid or path, path, start or mtime, cwd, title, users, reply)
+            if r and r["ts"] >= cutoff and r["sid"] not in seen:
+                seen.add(r["sid"])
+                yield r
 
 
 def opencode(cutoff):
     path = f"{H}/.local/share/opencode/opencode.db"
     if not os.path.exists(path):
         return
+    import sqlite3
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     tables = {n for (n,) in db.execute("select name from sqlite_master where type = 'table'")}
     load = lambda data: json.loads(data or "{}") or {}
@@ -301,6 +498,7 @@ def hermes(cutoff):
     path = os.path.join(hermes_home, "state.db")
     if not os.path.exists(path):
         return
+    import sqlite3
     db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
     cols = {r[1] for r in db.execute("PRAGMA table_info(sessions)")}
     opt = lambda c: f"s.{c}" if c in cols else "NULL"
@@ -317,7 +515,11 @@ def hermes(cutoff):
 
 def load(out):
     with open(os.path.join(out, "index.jsonl")) as f:
-        return [json.loads(l) for l in f]
+        chats = [json.loads(l) for l in f]
+    for c in chats:
+        if c.get("masks") != MASKS:  # an index an older version saved (#2823)
+            c.update(title=clean(c["title"], old=True), first=clean(c["first"], old=True), **messages(c["user"], c["reply"], old=True))
+    return chats
 
 
 def kept(chats):
@@ -326,14 +528,14 @@ def kept(chats):
 
 def chat_block(c, chars, full=False):
     head = f"### {c['id']} · {c['start']} · {c['agent']} · repo: {c['repo']} · {c['n_user']} msgs\ntitle: {c['title']}\n"
-    budget, body = chars, []
+    budget, body, gaps = chars, [], c.get("gaps", {})
     for i, u in enumerate(c["user"]):
-        piece = cut(u, max(80, budget // 2) if i == 0 else min(300, budget))
         if budget <= 40:
             break
+        piece, used = excerpt(u, max(80, budget // 2) if i == 0 else min(300, budget), gaps.get(str(i), []))
         body.append("> " + piece)
-        budget -= len(piece)
-    reply = f"\nlast agent reply: {cut(c['reply'], 400)}" if full and c["reply"] else ""
+        budget -= used
+    reply = f"\nlast agent reply: {excerpt(c['reply'], 400, gaps.get('reply', []))[0]}" if full and c["reply"] else ""
     return head + "\n".join(body) + reply + "\n"
 
 
@@ -412,7 +614,7 @@ def cmd_slices(out, chars=900, max_bytes=100_000, max_readers=0):
         per_slice[f"{i:02d}"] = counts
         for d, k in counts.items():
             days[d] += k
-    progress = {"chats": len(keep), "days": days, "secrets": sum(data.count(b"[masked]") for data, _ in slices), "slices": per_slice}
+    progress = {"chats": len(keep), "days": days, "secrets": sum(data.count(b"[masked]") for data, _ in slices), "slices": per_slice, "masks": MASKS}
     json.dump(progress, open(os.path.join(out, "slices", "progress.json"), "w"))
     sizes = [len(data) for data, _ in slices]
     print(f"{len(slices)} slices, {len(keep)} chats, {sum(sizes)} bytes, largest {max(sizes, default=0)}"

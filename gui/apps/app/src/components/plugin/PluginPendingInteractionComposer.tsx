@@ -8,7 +8,6 @@ import {
 } from "@/components/thread/pending-interactions/PendingInteractionShell";
 import { useStopThread } from "@/hooks/mutations/thread-runtime-mutations";
 import {
-  drawsOwnPluginInteractionCard,
   isChatCardPluginInteraction,
   resolvePendingInteraction,
 } from "@/lib/plugins/resolvers";
@@ -132,7 +131,7 @@ function InteractionPresentationFrame({
   sourceThread,
   children,
 }: {
-  mode: "chat-card" | "own-card" | "shell";
+  mode: "chat-card" | "shell";
   interactionId: string;
   pluginId: string;
   title: string;
@@ -154,20 +153,6 @@ function InteractionPresentationFrame({
   if (mode === "chat-card") {
     return (
       <section aria-label={title}>
-        {sourceLink}
-        {children}
-        <InteractionErrorText message={errorText} />
-      </section>
-    );
-  }
-
-  if (mode === "own-card") {
-    return (
-      <section
-        aria-label={title}
-        data-testid="plugin-interaction-own-card"
-        className="mb-2"
-      >
         {sourceLink}
         {children}
         <InteractionErrorText message={errorText} />
@@ -289,9 +274,7 @@ export function PluginPendingInteractionComposer({
     request.rendererId,
   )
     ? "chat-card"
-    : drawsOwnPluginInteractionCard(request.pluginId, request.rendererId)
-      ? "own-card"
-      : "shell";
+    : "shell";
 
   return (
     <InteractionPresentationFrame

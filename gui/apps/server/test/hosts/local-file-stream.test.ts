@@ -1,5 +1,15 @@
 import { Buffer } from "node:buffer";
-import { mkdir, mkdtemp, rm, symlink, truncate, writeFile } from "node:fs/promises";
+import {
+  link,
+  mkdir,
+  mkdtemp,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  truncate,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -237,6 +247,59 @@ describe("colocated local file streaming", () => {
       expect(rpcCalls).toEqual(["host.read_file"]);
     });
   });
+
+  // Lease reads take any local caller and run outside every sandbox, in a folder an agent can write
+  // (docs/scopes/security.md).
+  it.skipIf(process.platform === "win32")(
+    "serves a preview lease only from the real folder it pinned, and never a hard link",
+    async () => {
+      const baseDir = await realpath(await makeTempDir());
+      const real = path.join(baseDir, "real");
+      const folder = path.join(real, "proj");
+      await mkdir(path.join(folder, "sub"), { recursive: true });
+      await writeFile(path.join(folder, "notes.txt"), "notes");
+      await writeFile(path.join(folder, "sub", "inner.txt"), "inner");
+      await symlink(path.join("sub", "inner.txt"), path.join(folder, "link.txt"));
+      await writeFile(path.join(baseDir, "auth.json"), "SECRET");
+      await link(path.join(baseDir, "auth.json"), path.join(folder, "hard.txt"));
+      await symlink(real, path.join(baseDir, "alias"));
+
+      await withTestHarness(async (harness) => {
+        const rpcCalls: string[] = [];
+        await seedColocatedThread(harness, folder, rpcCalls);
+        const leaseResponse = await harness.app.request("/api/v1/files/previews", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            hostId: "host_colocated",
+            rootPath: path.join(baseDir, "alias", "proj"),
+          }),
+        });
+        expect(leaseResponse.status).toBe(200);
+        const { baseUrl } = (await leaseResponse.json()) as { baseUrl: string };
+        const read = async (name: string) => {
+          const response = await harness.app.request(`${baseUrl}/${name}`);
+          return { status: response.status, text: await response.text() };
+        };
+
+        expect(await read("notes.txt")).toEqual({ status: 200, text: "notes" });
+        expect(await read("link.txt")).toEqual({ status: 200, text: "inner" });
+        const hard = await read("hard.txt");
+        expect(hard.status).toBe(400);
+        expect(hard.text).toContain("more than one name");
+
+        // An agent swaps a folder above the lease for a link to another folder.
+        await rename(real, path.join(baseDir, "real-old"));
+        await mkdir(path.join(baseDir, "other", "proj"), { recursive: true });
+        await writeFile(path.join(baseDir, "other", "proj", "notes.txt"), "SECRET");
+        await symlink(path.join(baseDir, "other"), real);
+        const swapped = await read("notes.txt");
+        expect(swapped.status).toBe(400);
+        expect(swapped.text).toContain("changed");
+        expect(rpcCalls).toEqual([]);
+      });
+    },
+  );
 
   it("reports a host file's metadata and refuses a folder as not a file (#4190)", async () => {
     const workspaceRoot = await makeTempDir();

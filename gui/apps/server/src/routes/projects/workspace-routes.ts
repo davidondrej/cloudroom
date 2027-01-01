@@ -237,7 +237,10 @@ export function registerProjectWorkspaceRoutes(
       projectId,
     });
     const { relativePath } = parseSafeRelativeRoutePath(query.path);
+    const isGet = context.req.method === "GET";
     const ifNoneMatch = context.req.header("if-none-match");
+    const ifRange = isGet ? context.req.header("if-range") : undefined;
+    const range = isGet ? context.req.header("range") : undefined;
 
     return serveDaemonFileContent(
       deps,
@@ -254,12 +257,14 @@ export function registerProjectWorkspaceRoutes(
             "x-room-content-encoding": result.contentEncoding,
           },
           ifNoneMatch,
+          ifRange,
+          range,
         }),
       {
         directLocal: {
-          ifRange: context.req.header("if-range"),
+          ifRange,
           includeContentEncodingHeader: true,
-          range: context.req.header("range"),
+          range,
         },
       },
     );
@@ -401,7 +406,9 @@ export function registerProjectWorkspaceRoutes(
     );
 
     const enabledCloudroomCommands = CLOUDROOM_COMMANDS.filter(
-      (cmd) => getInstalledPlugin(deps.db, cmd.pluginId)?.enabled,
+      (cmd) =>
+        !("pluginId" in cmd) ||
+        getInstalledPlugin(deps.db, cmd.pluginId)?.enabled,
     );
 
     return context.json(

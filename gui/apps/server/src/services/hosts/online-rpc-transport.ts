@@ -9,7 +9,9 @@ import type { WorkSessionDeps } from "../../types.js";
 import { HostOnlineRpcCancelledError } from "../../ws/hub.js";
 import { cloudroom, localBurnCoach } from "../cloudroom/commands.js";
 import { inactiveHostUnavailableDetails } from "../lib/lifecycle-api-errors.js";
+import { perDbRegistry } from "../lib/per-db-registry.js";
 import {
+  SLASH_COMMAND,
   takesInstructions,
   withInstructionInput,
 } from "../threads/custom-instructions.js";
@@ -27,15 +29,6 @@ export interface RpcDispatchArgs {
 // Commands to a host leave in the order they were made, also after a wait,
 // so a cancel never overtakes the command it cancels (#2171).
 const sendTailsByHub = new WeakMap<object, Map<string, Promise<void>>>();
-
-function getSendTailMap(hub: object): Map<string, Promise<void>> {
-  let byHost = sendTailsByHub.get(hub);
-  if (!byHost) {
-    byHost = new Map();
-    sendTailsByHub.set(hub, byHost);
-  }
-  return byHost;
-}
 
 export function assertRpcNotAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
@@ -159,7 +152,12 @@ function prepareBurnCoachDispatch(
     return { command, ...(onSent ? { onSent } : {}) };
   }
   const coach = localBurnCoach(deps.db, command.threadId);
-  if (!coach || !takesInstructions(command.input)) {
+  const first = command.input[0];
+  if (
+    !coach ||
+    !takesInstructions(command.input) ||
+    (first?.type === "text" && SLASH_COMMAND.test(first.text))
+  ) {
     return { command, ...(onSent ? { onSent } : {}) };
   }
   const augmented = withInstructionInput(command, [
@@ -213,7 +211,7 @@ export function dispatchHostOnlineRpc(
     });
   };
 
-  const tails = getSendTailMap(deps.hub);
+  const tails = perDbRegistry(sendTailsByHub, deps.hub);
   const previous = tails.get(args.hostId);
   if (
     previous === undefined &&

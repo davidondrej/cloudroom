@@ -29,7 +29,7 @@ import {
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { failurePause, type FailurePause } from "./lib/paused.js";
-import { loginOf } from "./paused-notice.js";
+import { loginOf, useFixThread } from "./paused-notice.js";
 import {
   Select,
   SelectContent,
@@ -61,6 +61,7 @@ import {
 } from "./jev-loop.js";
 import { SecretsPicker } from "./secrets-picker.js";
 import { LOOP_PRIORITY_STYLE, shareLabel } from "./templates-view.js";
+import { MY_TIME } from "./src/limits.js";
 import type { ReviewItemStatus } from "./src/rpc-types.js";
 import type { automationRpcContract } from "./src/rpc.js";
 import type { LoopUsage } from "./src/usage.js";
@@ -211,6 +212,8 @@ function cloudAgentValues(
 export type LoopDialogChanges = {
   prompt?: string;
   cron?: string;
+  /** A zone, or `MY_TIME`. */
+  timezone?: string;
   intervalSeconds?: number;
   agent?: ExperimentalProviderModelPickerValue;
   /** Two or more agents that take turns, one per run; a single one is `agent`. */
@@ -235,6 +238,8 @@ export type LoopDialogLoop = {
   intervalSeconds?: number | null;
   allowIntervals?: boolean;
   timezone: string;
+  /** It moves with the user's time zone. */
+  myTime: boolean;
   webhook: boolean;
   agent: ExperimentalProviderModelPickerValue | null;
   /** Two or more agents that take turns; `agent` is the first. */
@@ -259,7 +264,7 @@ export type LoopDialogLoop = {
   /** Optional git change gate (--if-changed) and backoff (--backoff), shown only when enabled. */
   ifChanged?: string | true | null;
   backoff?: { maxMs: number; streak: number } | null;
-  /** Its own failures paused it (not turned off by hand). */
+  /** Its own failures paused it, or a plan limit holds it (not turned off by hand). */
   paused?: FailurePause | null;
   /** Why a due Local loop hasn't started yet (#4321). */
   waiting?: string;
@@ -373,6 +378,52 @@ function ReadOnlyValue({ children }: { children: ReactNode }) {
     <span className="flex h-8 min-w-0 items-center gap-1.5 px-2 text-sm text-muted-foreground">
       {children}
     </span>
+  );
+}
+
+const cityOf = (timezone: string) =>
+  timezone.split("/").at(-1)!.replaceAll("_", " ");
+
+/** My time moves with the user. The zone the loop had when its dialog opened stays on offer, to go back. */
+function TimeZoneRow({
+  timezone,
+  myTime,
+  onChange,
+}: {
+  timezone: string;
+  myTime: boolean;
+  onChange: (timezone: string, undo: () => void) => void;
+}) {
+  const [opened] = useState(timezone);
+  const [value, setValue] = useDraft(myTime ? MY_TIME : timezone, Object.is);
+  return (
+    <SettingRow label="Time zone">
+      <Select
+        value={value}
+        onValueChange={(next) => {
+          setValue(next);
+          onChange(next, () => setValue(value));
+        }}
+      >
+        <SelectTrigger aria-label="Time zone" className={QUIET_CONTROL}>
+          <SelectValue>
+            {value !== MY_TIME
+              ? cityOf(value)
+              : myTime
+                ? `My time (${cityOf(timezone)})`
+                : "My time"}
+          </SelectValue>
+        </SelectTrigger>
+        <SelectContent>
+          <SelectItem value={MY_TIME}>My time</SelectItem>
+          {[...new Set([opened, timezone])].map((zone) => (
+            <SelectItem key={zone} value={zone}>
+              Always {cityOf(zone)}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </SettingRow>
   );
 }
 
@@ -606,10 +657,15 @@ function nextRunText(loop: LoopDialogLoop, schedule: string, now: number) {
       big: "Waiting",
       small: `Due ${formatScheduleRunTime(loop.nextRunAt)}: ${loop.waiting}`,
     };
+  // The next run is in the viewer's time, a fixed loop's schedule in its city's.
+  const city =
+    !loop.myTime && /[AP]M/u.test(schedule)
+      ? ` ${cityOf(loop.timezone)} time`
+      : "";
   return {
     label: "Next run",
     big: formatTimeUntil(loop.nextRunAt, now),
-    small: `${formatScheduleRunTime(loop.nextRunAt)} · ${schedule}`,
+    small: `${formatScheduleRunTime(loop.nextRunAt)} · ${schedule}${city}`,
   };
 }
 
@@ -631,7 +687,7 @@ export function LoopDialog({
   context: LoopDialogContext;
   priority: Priority;
   onPriorityChange: (priority: Priority) => void;
-  onEnabledChange: (enabled: boolean) => void;
+  onEnabledChange: (enabled: boolean) => void | Promise<void>;
   onRun: () => void;
   onFix?: () => void;
   fixing?: boolean;
@@ -682,6 +738,9 @@ export function LoopDialog({
     loop.fallback === undefined
       ? undefined
       : fallbackAgents.find((each) => each.provider !== loop.agent?.providerId);
+  // A paused loop's Resume waits for its first run, to say whether it worked.
+  const [trying, setTrying] = useState(false);
+  const fix = useFixThread(loop.name);
   const [savingPrompt, setSavingPrompt] = useState(false);
   const [savingAgent, setSavingAgent] = useState(false);
   const [savedPrompt, setSavedPrompt] = useState<string | null>(null);
@@ -912,11 +971,15 @@ export function LoopDialog({
             <Switch
               size="default"
               checked={loop.enabled}
+              disabled={trying}
               aria-label={`${loop.enabled ? "Pause" : "Resume"} ${loop.name}`}
-              onCheckedChange={onEnabledChange}
+              onCheckedChange={(enabled) => {
+                setTrying(enabled && Boolean(loop.paused));
+                void Promise.resolve(onEnabledChange(enabled)).finally(() => setTrying(false));
+              }}
             />
             <span className="text-sm text-foreground">
-              {loop.enabled ? "Active" : loop.paused ? "Paused" : "Off"}
+              {trying ? "Trying…" : loop.paused ? "Paused" : loop.enabled ? "Active" : "Off"}
             </span>
             <span className="flex-1" />
             <DropdownMenu>
@@ -1033,6 +1096,13 @@ export function LoopDialog({
                   </Select>
                 )}
               </SettingRow>
+              {loop.cron === null ? null : (
+                <TimeZoneRow
+                  timezone={loop.timezone}
+                  myTime={loop.myTime}
+                  onChange={(timezone, undo) => apply({ timezone }, undo)}
+                />
+              )}
               <SettingRow label={agents && agents.length > 1 ? "Agents" : "Agent"}>
                 {jev ? (
                   <ReadOnlyValue>
@@ -1304,9 +1374,9 @@ export function LoopDialog({
                   type="button"
                   className={loop.webhook ? "w-full" : "flex-1"}
                   disabled={fixing}
-                  onClick={onFix}
+                  onClick={fix ? fix.open : onFix}
                 >
-                  {fixing ? "Starting…" : "Fix"}
+                  {fix ? fix.label : fixing ? "Starting…" : "Fix"}
                 </Button>
               ) : null}
               {loop.webhook ? null : (
@@ -1418,6 +1488,7 @@ export function CloudLoopDialog({
       prompt: automation.prompt,
       cron: automation.cron,
       timezone: automation.timezone,
+      myTime: automation.my_time === true,
       webhook: isCloudWebhook(automation),
       agent: automation.jev_action ? null : pickerValue(automation.agent),
       ...(cloudAgentValues(automation)
@@ -1505,6 +1576,8 @@ export function CloudLoopDialog({
         }
         if (changes.prompt !== undefined) cloudChanges.prompt = changes.prompt;
         if (changes.cron !== undefined) cloudChanges.cron = changes.cron;
+        if (changes.timezone !== undefined)
+          cloudChanges.timezone = changes.timezone;
         if (changes.secrets !== undefined)
           cloudChanges.secrets = changes.secrets;
         if (changes.allowMac !== undefined)

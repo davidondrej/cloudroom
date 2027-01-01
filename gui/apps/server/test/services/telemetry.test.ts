@@ -781,7 +781,9 @@ describe("telemetry service", () => {
           from: undefined,
           to: undefined,
         },
+        { name: "agents_snapshot", provider: undefined, model: undefined, from: undefined, to: undefined },
       ]);
+      expect(batch!.events.at(-1)!.properties).toMatchObject({ local: "acp-opencode,claude-code,cloudroom-agent,custom,pi", cloud: "", signed_out: "" });
     } finally {
       db.$client.close();
     }

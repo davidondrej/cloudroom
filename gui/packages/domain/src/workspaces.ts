@@ -222,11 +222,28 @@ export function evaluateEnvironmentLifecycleEvent({
 
 export const PERSONAL_PROJECT_ID = "proj_personal";
 
+/** Which of the user's own MCP servers an agent may start. */
+export const mcpScopeSchema = z.discriminatedUnion("mode", [
+  z.strictObject({ mode: z.enum(["all", "none"]) }),
+  z.strictObject({
+    mode: z.literal("selected"),
+    allow: z.array(nonEmpty.max(128)).max(200),
+  }),
+]);
+export type McpScope = z.infer<typeof mcpScopeSchema>;
+
+export interface ProjectMcpServerEntry {
+  name: string;
+  /** claude-user, claude-project, claude-plugin, or codex-config. */
+  sources: string[];
+}
+
 export const projectSchema = z.object({
   id: text,
   kind: z.enum(["standard", "personal"]),
   name: text,
   gitRemoteUrl: text.nullable(),
+  mcpConfig: mcpScopeSchema.nullable().optional(),
   ...timestamps,
 });
 export type Project = z.infer<typeof projectSchema>;

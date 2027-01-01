@@ -13,7 +13,7 @@ import {
 
 const OriginalSlotNodeContext = createContext<ReactNode>(null);
 
-function RenderOriginalSlot() {
+export function RenderOriginalSlot() {
   return useContext(OriginalSlotNodeContext);
 }
 

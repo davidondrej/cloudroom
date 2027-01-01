@@ -21,6 +21,7 @@ import {
   clipboard,
   dialog,
   ipcMain,
+  Menu,
   nativeImage,
   nativeTheme,
   net,
@@ -30,6 +31,7 @@ import {
   screen,
   session,
   shell,
+  Tray,
   type Event,
   type IpcMainEvent,
   type IpcMainInvokeEvent,
@@ -213,6 +215,7 @@ import {
   resumeThreadsAfterUpdate,
   runningLocalThreadIds,
   hasLocalBackgroundWork,
+  hasWork,
   noteUpdateAttempt,
   readUpdateAttempt,
   saveUpdateAttempt,
@@ -297,8 +300,10 @@ import {
   ensurePackagedUserShellPath,
 } from "./desktop-shell-path.js";
 import {
+  guardLocalWindowLoad,
   reloadWhenRendererGone,
   resolveDesktopReloadShortcut,
+  type LocalLoadGuardHandle,
 } from "./desktop-reload-shortcut.js";
 import {
   createRendererAutoRefresh,
@@ -375,9 +380,12 @@ interface StartOwnedRuntimeArgs {
   userDataPath: string;
 }
 
-// Windows: the first launch after an update can find some backend files missing (ERR_MODULE_NOT_FOUND),
-// and the next launch works. Wait and start it again before showing an error.
-const MISSING_FILE_RETRY_DELAYS_MS = [5_000, 15_000];
+// The backend can exit by itself and work on the next start: the last run still held its port or lock, the computer was
+// slow, or files were missing right after a Windows update. So it gets 3 starts in a row before the app shows an error.
+// Never start it at once: whatever ended it, like an installer or Task Manager, may be closing the whole app.
+const BACKEND_RETRY_DELAYS_MS = [5_000, 15_000];
+// A backend that ran this long was fine, so its exit starts a new count.
+const BACKEND_STABLE_MS = 10 * 60_000;
 
 interface SendLogViewerSnapshotArgs {
   browserWindow: BrowserWindow;
@@ -434,6 +442,8 @@ const logViewerCopyRequestSchema = z
   .strict();
 
 let desktopWindowFactory: DesktopWindowFactory | null = null;
+// Windows only. Kept here so it is never garbage collected, which would remove the icon.
+let tray: Tray | null = null;
 let desktopBrowserViewManager: DesktopBrowserViewManager | null = null;
 let desktopBrowserBroker: DesktopBrowserBroker | null = null;
 let desktopBrowserBrokerClient: ReturnType<
@@ -466,22 +476,26 @@ function prependPackagedMacGitBin(): void {
   process.env.PATH = `${gitBin}:${current}`;
 }
 
-// True on this version's first launch here; the marker's mtime is when that was.
+// `versionChanged` on this version's first launch here; the marker's mtime is when that was. Clearing takes about 0.6 s on
+// a Mac, so the backend starts meanwhile: only loading a page has to wait for `cleared`.
 async function clearRendererCacheOnVersionChange(
   userDataPath: string,
   desktopVersion: string,
-): Promise<boolean> {
+): Promise<{ versionChanged: boolean; cleared: Promise<void> }> {
   const markerPath = join(userDataPath, RENDERER_CACHE_VERSION_FILE);
   const previous = await readFile(markerPath, "utf8").then(
     (text) => text.trim(),
     () => null,
   );
   if (previous === desktopVersion) {
-    return false;
+    return { versionChanged: false, cleared: Promise.resolve() };
   }
-  await session.defaultSession.clearCache();
-  await writeFile(markerPath, desktopVersion, "utf8").catch(() => undefined);
-  return true;
+  // A failed clear must not stop the app from opening: the page itself is never reused without asking the server.
+  const cleared = session.defaultSession.clearCache().then(
+    () => writeFile(markerPath, desktopVersion, "utf8").catch(() => undefined),
+    (error: unknown) => desktopLogger.warn(`Clearing the page cache failed; the next start tries again: ${String(error)}`),
+  );
+  return { versionChanged: true, cleared };
 }
 let currentWindowUrl: string | null = null;
 let logViewerLineBuffer: LogLineBuffer | null = null;
@@ -510,6 +524,11 @@ const localServerGate = createLocalServerGate({
 let roomAppLoaded = false;
 let startupRetryUrl: string | null = null;
 let startupRetryPending = false;
+const windowLoadGuards = new WeakMap<BrowserWindow, LocalLoadGuardHandle>();
+const windowLoadRetries = new WeakMap<
+  WebContents,
+  { errorUrl: string; retryUrl: string }
+>();
 let stoppingForQuit = false;
 let quitting = false;
 // Set once an update install starts, until it fails without exiting.
@@ -1445,8 +1464,11 @@ function deliverOpenLink(url: string): void {
 
 function registerApplicationWindow(browserWindow: DesktopBrowserWindow): void {
   const webContentsId = browserWindow.webContents.id;
-  (browserWindow as BrowserWindow).webContents.on("did-navigate", () => {
+  (browserWindow as BrowserWindow).webContents.on("did-navigate", (_event, url) => {
     activeVoiceWebContentsIds.delete(webContentsId);
+    if (windowLoadRetries.get(browserWindow.webContents as WebContents)?.errorUrl !== url) {
+      windowLoadRetries.delete(browserWindow.webContents as WebContents);
+    }
   });
   (browserWindow as BrowserWindow).webContents.on("render-process-gone", () => {
     activeVoiceWebContentsIds.delete(webContentsId);
@@ -1499,7 +1521,7 @@ function registerApplicationWindow(browserWindow: DesktopBrowserWindow): void {
 }
 
 /** "unverified": a program on this computer's port could not prove it is this user's Cloudroom, so it was not attached. */
-async function ensureBuiltinRuntimeAttached(): Promise<"attached" | "failed" | "unverified"> {
+async function ensureBuiltinRuntimeAttached(attempt = 1): Promise<"attached" | "failed" | "unverified"> {
   if (currentRuntime !== null) {
     return "attached";
   }
@@ -1543,6 +1565,7 @@ async function ensureBuiltinRuntimeAttached(): Promise<"attached" | "failed" | "
   }
 
   const runtime = await startOwnedRuntime({
+    attempt,
     bridgePath: desktopBridgePath,
     serverUrl: builtinServerUrl,
     userDataPath: desktopUserDataPath,
@@ -2044,6 +2067,11 @@ async function openServerDaemonLogs(): Promise<void> {
 async function loadWindowUrl(args: LoadWindowUrlArgs): Promise<void> {
   startupRetryUrl = null;
   currentWindowUrl = args.url;
+  for (const browserWindow of BrowserWindow.getAllWindows()) {
+    if (!browserWindow.isDestroyed()) {
+      windowLoadRetries.delete(browserWindow.webContents);
+    }
+  }
   if (desktopWindowFactory === null) {
     return;
   }
@@ -2250,6 +2278,56 @@ async function loadStartupError(args: LoadStartupErrorArgs): Promise<void> {
   await loading;
 }
 
+function isLocalAppWindowUrl(url: string): boolean {
+  const target = serverTargetStore?.getTarget();
+  if (target?.kind === "custom") return false;
+  if (target?.kind === "connect" && computerFallback === null) return false;
+  try {
+    const expected = new URL(
+      resolveDesktopWindowUrl({
+        env: process.env,
+        serverUrl: currentRuntime?.serverUrl ?? builtinServerUrl,
+      }),
+    );
+    const candidate = new URL(url);
+    return (
+      (candidate.protocol === "http:" || candidate.protocol === "https:") &&
+      candidate.origin === expected.origin
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function showWindowLoadError(
+  browserWindow: BrowserWindow,
+  args: { details: string; retryUrl: string },
+): Promise<void> {
+  if (browserWindow.isDestroyed() || quitting) return;
+  const url = createLocalViewUrl({
+    viewModel: {
+      details: `${args.details} Logs are under ${formatLogDirectory()}/.`,
+      kind: "error",
+      logText: "",
+      retryable: true,
+      title: "Could not load Cloudroom",
+    },
+  });
+  windowLoadRetries.set(browserWindow.webContents, {
+    errorUrl: url,
+    retryUrl: args.retryUrl,
+  });
+  await browserWindow.loadURL(url).catch((error: unknown) => {
+    const message = error instanceof Error ? error.message : String(error);
+    if (
+      !message.includes("ERR_ABORTED") &&
+      !message.includes("ERR_BLOCKED_BY_CLIENT")
+    ) {
+      desktopLogger.warn(`[desktop] could not show load error view: ${message}`);
+    }
+  });
+}
+
 async function loadRoomApp(serverUrl: string): Promise<void> {
   // After a reply failed its server proof, the app loads nothing from the port until a check passes.
   if (localServerGate.blocked && !(await recheckLocalServer())) {
@@ -2261,7 +2339,25 @@ async function loadRoomApp(serverUrl: string): Promise<void> {
     currentRuntime?.serverUrl ?? builtinServerUrl,
     serverUrl,
   );
-  await loadWindowUrl({ url: serverUrl });
+  try {
+    await loadWindowUrl({ url: serverUrl });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    desktopLogger.warn(`[desktop] local app load failed: ${message}`);
+    const anyRecovering = BrowserWindow.getAllWindows().some(
+      (win) =>
+        !win.isDestroyed() && windowLoadGuards.get(win)?.isRecovering() === true,
+    );
+    if (!anyRecovering && !localServerGate.blocked && !quitting) {
+      await loadStartupError({
+        details: `Cloudroom could not load its interface (${message}). Click Try again to reload.`,
+        logs: "",
+        retryable: true,
+        title: "Could not load Cloudroom",
+      });
+    }
+    return;
+  }
   if (shouldOpenDevTools()) {
     desktopWindowFactory?.openDevTools();
   }
@@ -2312,6 +2408,29 @@ async function stopOwnedRuntime(): Promise<void> {
   }
 }
 
+/** Windows: with the tray icon up and a server running, closing the window leaves Cloudroom running, as on a Mac. */
+function staysInTray(): boolean {
+  return tray !== null && currentRuntime !== null && !isSessionEnding();
+}
+
+/** Hides the last app window instead of closing it: its page sends the finish notifications. */
+function closeToTray(event: Event, browserWindow: BrowserWindow): void {
+  const { id } = browserWindow.webContents;
+  const lastAppWindow = applicationWindowWebContentsIds.size === 1 && applicationWindowWebContentsIds.has(id);
+  // With the mic on, really close it, so nothing listens out of sight.
+  if (!lastAppWindow || activeVoiceWebContentsIds.has(id)) return;
+  event.preventDefault();
+  browserWindow.hide();
+  if (currentRuntime === null || !desktopAutoUpdateService?.getInfo().updateDownloaded) return;
+  // A waiting update installs when the app quits, so with nothing running, still quit.
+  void hasWork(currentRuntime.serverUrl).then(
+    (working) => {
+      if (!working && !browserWindow.isDestroyed() && !browserWindow.isVisible()) app.quit();
+    },
+    () => undefined,
+  );
+}
+
 function handleBeforeQuit(event: Event): void {
   // The update install sets `quitting` first, so it never asks.
   const runtimeUrl = currentRuntime?.serverUrl ?? null;
@@ -2340,7 +2459,11 @@ async function finishQuit(): Promise<void> {
     desktopUpdateService?.stop();
     desktopAutoUpdateService?.stop();
     idleInstall?.stop();
-    desktopBrowserViewManager?.destroyAll();
+    // Agents' saved logins reach the disk first: usually 0.1 s, 0.6 s on a busy Windows PC. Never waits more than 5 s.
+    await Promise.race([
+      desktopBrowserViewManager?.destroyAll(),
+      new Promise((resolve) => setTimeout(resolve, 5_000)),
+    ]);
     await desktopWindowFactory?.persistOpenWindows().catch((error: unknown) => {
       desktopLogger.warn(
         `Could not save window state during quit: ${error instanceof Error ? error.message : String(error)}`,
@@ -2371,7 +2494,8 @@ function appUpdateNeedsPassword(): boolean {
   );
 }
 
-async function installDownloadedUpdate(): Promise<void> {
+/** `unattended`: nobody at this computer clicked, so Windows' installer must not show a window. */
+async function installDownloadedUpdate(unattended = false): Promise<void> {
   if (desktopAutoUpdateService === null) {
     return;
   }
@@ -2381,6 +2505,8 @@ async function installDownloadedUpdate(): Promise<void> {
   }
   // Before anything stops: a newer download may have deleted the staged installer.
   if (!desktopAutoUpdateService.installerReady()) {
+    // The top bar stays hidden until the update is ready again, so download it now, not at the next check.
+    void desktopAutoUpdateService.checkForUpdates();
     return;
   }
   const appImagePath = process.env.APPIMAGE?.trim() ?? "";
@@ -2482,7 +2608,7 @@ async function installDownloadedUpdate(): Promise<void> {
       app.once("before-quit", (event) => event.preventDefault());
       setTimeout(() => app.exit(0), UPDATE_QUIT_TIMEOUT_MS);
     }
-    handedOff = desktopAutoUpdateService.installUpdate();
+    handedOff = desktopAutoUpdateService.installUpdate(unattended);
   } finally {
     if (!handedOff && !reopens) updateInstallStarted = false;
     // Windows: the backend may already be stopped, so an install that didn't hand off reopens this version.
@@ -2674,6 +2800,7 @@ function registerDesktopUpdateIpc(): void {
     const window = BrowserWindow.fromWebContents(event.sender);
     if (!window) return;
     if (window.isMinimized()) window.restore();
+    if (tray !== null) window.show(); // Closing it only hid it.
     // Sign-in finishes in the browser, so the app must take focus from it.
     app.focus({ steal: true });
     window.focus();
@@ -2681,9 +2808,31 @@ function registerDesktopUpdateIpc(): void {
   ipcMain.on(STARTUP_RETRY_CHANNEL, (event, ...payload: unknown[]) => {
     if (
       payload.length !== 0 ||
-      startupRetryUrl === null ||
       !applicationWindowWebContentsIds.has(event.sender.id) ||
-      event.senderFrame !== event.sender.mainFrame ||
+      event.senderFrame !== event.sender.mainFrame
+    ) {
+      return;
+    }
+    const windowRetry = windowLoadRetries.get(event.sender);
+    if (
+      windowRetry !== undefined &&
+      event.senderFrame?.url === windowRetry.errorUrl
+    ) {
+      windowLoadRetries.delete(event.sender);
+      const browserWindow = resolveApplicationWindow(event.sender);
+      if (browserWindow === null || browserWindow.isDestroyed()) return;
+      if (currentRuntime === null) {
+        startupRetryUrl = windowRetry.errorUrl;
+        void retryStartup();
+        return;
+      }
+      desktopBrowserViewManager?.prepareWindowReload(browserWindow);
+      windowLoadGuards.get(browserWindow)?.reset();
+      void browserWindow.loadURL(windowRetry.retryUrl).catch(() => undefined);
+      return;
+    }
+    if (
+      startupRetryUrl === null ||
       event.senderFrame?.url !== startupRetryUrl
     ) {
       return;
@@ -2789,6 +2938,22 @@ function registerDesktopBrowserWindowLifecycle({
   });
 }
 
+/** Starts the backend again after it exited by itself. False: show the crash screen instead. */
+async function restartBackend(attempt: number): Promise<boolean> {
+  const delayMs = BACKEND_RETRY_DELAYS_MS[attempt - 1];
+  if (delayMs === undefined) return false;
+  desktopLogger.warn(`The Cloudroom backend stopped; starting it again in ${delayMs / 1000} s.`);
+  await new Promise((resolve) => setTimeout(resolve, delayMs));
+  if (quitting || isSessionEnding()) return true;
+  // On macOS and Linux its server can outlive it. Then this only attaches to that server, and agents never stop.
+  if ((await ensureBuiltinRuntimeAttached(attempt + 1)) === "attached") {
+    await applyServerTarget();
+    return true;
+  }
+  // A start that failed already shows its own error.
+  return startupRetryUrl !== null;
+}
+
 async function startOwnedRuntime(
   args: StartOwnedRuntimeArgs & { windowsReady?: Promise<unknown> },
 ): Promise<DesktopRuntime | null> {
@@ -2845,6 +3010,7 @@ async function startOwnedRuntime(
   refreshApplicationMenu();
   sendDesktopInfoChanged();
   const attempt = args.attempt ?? 1;
+  const startedAt = Date.now();
   let ready = false;
 
   void roomProcess.exit.then((exit) => {
@@ -2859,19 +3025,24 @@ async function startOwnedRuntime(
     }
     // Before it was ready, the start below shows the error or tries again.
     if (!ready) return;
-    // A crash while windows still restore shows once they exist.
-    void Promise.resolve(args.windowsReady)
-      .catch(() => undefined)
-      .then(() =>
-        loadStartupError({
+    void restartBackend(Date.now() - startedAt > BACKEND_STABLE_MS ? 1 : attempt)
+      .catch((error: unknown) => {
+        desktopLogger.error(`Starting the Cloudroom backend again failed: ${String(error)}`);
+        return false;
+      })
+      .then(async (handled) => {
+        if (handled) return;
+        // A crash while windows still restore shows once they exist.
+        await Promise.resolve(args.windowsReady).catch(() => undefined);
+        await loadStartupError({
           details: `The Cloudroom backend stopped with ${formatExitResult(
             exit,
           )}.`,
           logs: roomProcess.logs.text(),
-          retryable: false,
+          retryable: true,
           title: "Cloudroom stopped",
-        }),
-      );
+        });
+      });
   });
 
   const raceResult = await Promise.race<StartupRaceResult>([
@@ -2891,11 +3062,12 @@ async function startOwnedRuntime(
   ]);
 
   if (raceResult.kind === "process-exited") {
-    const retryDelayMs = MISSING_FILE_RETRY_DELAYS_MS[attempt - 1];
-    if (process.platform === "win32" && retryDelayMs !== undefined && /ERR_MODULE_NOT_FOUND|Cannot find (module|package)/.test(roomProcess.logs.text())) {
-      desktopLogger.warn(`The Cloudroom backend is missing a file; starting it again in ${retryDelayMs / 1000} s.`);
+    const retryDelayMs = BACKEND_RETRY_DELAYS_MS[attempt - 1];
+    if (retryDelayMs !== undefined) {
+      desktopLogger.warn(`The Cloudroom backend exited before it was ready; starting it again in ${retryDelayMs / 1000} s.`);
       await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
-      return quitting ? null : startOwnedRuntime({ ...args, attempt: attempt + 1 });
+      // Switching computers in the menu can start it meanwhile.
+      return quitting || currentRuntime !== null ? currentRuntime : startOwnedRuntime({ ...args, attempt: attempt + 1 });
     }
     await args.windowsReady;
     await loadStartupError({
@@ -3164,6 +3336,8 @@ async function initializeRuntime(args: InitializeRuntimeArgs): Promise<void> {
 }
 
 async function runDesktopApp(): Promise<void> {
+  // Never add Chromium's `ignore-connections-limit` switch for 127.0.0.1: on macOS it overflows the
+  // 128-slot listen backlog during startup and strands windows blank (see docs/incidents/2026-12-31-v229-macos-blank-white-startup-window.md).
   // Must run before the first await: Electron reads feature switches once the main script's
   // synchronous part has finished.
   if (process.platform === "win32") {
@@ -3189,7 +3363,8 @@ async function runDesktopApp(): Promise<void> {
     process.env.CURL_SSL_BACKEND ??= "secure-transport";
   }
   // The probe spawns its shell synchronously, before bundled Git joins this process's PATH below, so the user's
-  // PATH it reads (saved as CLOUDROOM_SHELL_PATH for Mac jobs) never contains it.
+  // PATH it reads (saved as CLOUDROOM_SHELL_PATH for Mac jobs) never contains it. An AppImage's shell inherits its
+  // mount, so the saved copy drops AppImage folders (#5638).
   shellPathReady = ensurePackagedUserShellPath({
     env: process.env,
     isPackaged: app.isPackaged,
@@ -3217,8 +3392,7 @@ async function runDesktopApp(): Promise<void> {
     return;
   }
 
-  app.on("second-instance", (_event, argv) => {
-    deliverArgvShareLink(argv);
+  const showWindow = () => {
     if (
       desktopWindowFactory === null ||
       updateInstallStarted ||
@@ -3241,6 +3415,10 @@ async function runDesktopApp(): Promise<void> {
       initialUrl: currentWindowUrl,
       stateKey: null,
     });
+  };
+  app.on("second-instance", (_event, argv) => {
+    deliverArgvShareLink(argv);
+    showWindow();
   });
   // cloudroom:// links bring the app forward. Share links also go to the app, which copies the shared thread.
   app.on("open-url", (event, url) => {
@@ -3299,7 +3477,7 @@ async function runDesktopApp(): Promise<void> {
   }
   app.on("before-quit", handleBeforeQuit);
   app.on("window-all-closed", () => {
-    if (process.platform !== "darwin") {
+    if (process.platform !== "darwin" && !staysInTray()) {
       app.quit();
     }
   });
@@ -3340,9 +3518,13 @@ async function runDesktopApp(): Promise<void> {
         browserWindow.hide();
       });
     }
-    // Windows and Linux quit when the last window closes, so ask while it is still open.
+    // Linux, and Windows with no tray or server, quit when the last window closes, so ask while it is still open.
     if (process.platform !== "darwin") {
       browserWindow.on("close", (event) => {
+        if (!quitting && staysInTray()) {
+          closeToTray(event, browserWindow);
+          return;
+        }
         const lastWindow = BrowserWindow.getAllWindows().every(
           (other) => other === browserWindow || other.isDestroyed(),
         );
@@ -3401,6 +3583,7 @@ async function runDesktopApp(): Promise<void> {
             appImagePath:
               process.platform === "linux" ? appImagePath : undefined,
             cliPath,
+            dataDir: appDataDir(),
             homeDir: homedir(),
           }).then((result) => [result])
     )
@@ -3450,9 +3633,9 @@ async function runDesktopApp(): Promise<void> {
   });
   const userDataPath = app.getPath("userData");
   desktopUserDataPath = userDataPath;
-  const versionChanged =
-    app.isPackaged &&
-    (await clearRendererCacheOnVersionChange(userDataPath, desktopVersion));
+  const { versionChanged, cleared: rendererCacheCleared } = app.isPackaged
+    ? await clearRendererCacheOnVersionChange(userDataPath, desktopVersion)
+    : { versionChanged: false, cleared: Promise.resolve() };
 
   assertPathExists({ label: "room-runtime bridge", path: bridgePath });
   assertPathExists({
@@ -3500,6 +3683,18 @@ async function runDesktopApp(): Promise<void> {
 
   await initOpenAtLogin(userDataPath, appImagePath);
 
+  if (process.platform === "win32" && !hideWindowsForTests) {
+    // The file is 1024 px and the tray draws it at 16 to 32.
+    tray = new Tray(nativeImage.createFromPath(iconPath).resize({ width: 32 }));
+    tray.setToolTip(applicationName);
+    tray.setContextMenu(
+      Menu.buildFromTemplate([
+        { click: showWindow, label: "Open" },
+        { click: () => app.quit(), label: "Quit" },
+      ]),
+    );
+    tray.on("click", showWindow);
+  }
   if (hideWindowsForTests) {
     app.dock?.hide();
   } else if (
@@ -3751,25 +3946,23 @@ async function runDesktopApp(): Promise<void> {
         ),
     );
   }
-  if (process.platform === "win32") {
-    void takeFailedWindowsUpdate(userDataPath, desktopVersion)
-      .then((version) => {
-        if (version === null) return;
-        desktopLogger.error(`Restart to update didn't install ${version}; offering the download again.`);
-        desktopAutoUpdateService?.markInstallFailed(version);
-      })
-      .catch(() => undefined);
+  const failedWindowsUpdate =
+    process.platform === "win32" ? await takeFailedWindowsUpdate(userDataPath, desktopVersion).catch(() => null) : null;
+  if (failedWindowsUpdate !== null) {
+    desktopLogger.error(`Restart to update didn't install ${failedWindowsUpdate}; offering the download again.`);
+    desktopAutoUpdateService.markInstallFailed(failedWindowsUpdate);
   }
   desktopAutoUpdateService.subscribe(() => {
     sendDesktopInfoChanged();
   });
-  // A password prompt or Windows installer must never pop up unattended, so skip idle and remote-window installs.
-  if (process.platform !== "win32" && !updateNeedsPassword) {
+  // Nothing may pop up unattended. A password prompt would, so skip idle and remote-window installs then. On Windows they
+  // wait for a staged version: the installer swaps it in silently, or reopens the old one (build/installer.nsh).
+  if (!updateNeedsPassword) {
     idleInstall = startIdleInstall({
-      // After a failed install only a click (here, a browser, or a phone) tries again, never an idle Mac.
-      autoInstall: !restartFailed && !shipItFailed,
+      // After a failed install only a click (here, a browser, or a phone) tries again, never an idle computer.
+      autoInstall: !restartFailed && !shipItFailed && failedWindowsUpdate === null,
       isUpdateDownloaded: () =>
-        desktopAutoUpdateService?.getInfo().updateDownloaded === true,
+        desktopAutoUpdateService?.getInfo().updateDownloaded === true && windowsUpdateStager?.ready() !== false,
       systemIdleSeconds: () => powerMonitor.getSystemIdleTime(),
       isBusyNow: () => activeVoiceWebContentsIds.size > 0,
       hasRunningThreads: async () =>
@@ -3784,7 +3977,8 @@ async function runDesktopApp(): Promise<void> {
       },
       install: async () => {
         desktopLogger.info("Installing the downloaded update: this computer was idle, or a window asked to restart.");
-        await installDownloadedUpdate();
+        // "restart now" in a window here was clicked at most 15 s ago: then Cloudroom reopens in front, as usual.
+        await installDownloadedUpdate(powerMonitor.getSystemIdleTime() >= 60);
       },
     });
   }
@@ -3799,6 +3993,11 @@ async function runDesktopApp(): Promise<void> {
     sendDesktopInfoChanged();
   }, { working: async () => (currentRuntime ? runningLocalThreadIds(currentRuntime.serverUrl) : []), quitFile: quitFile() });
   desktopBrowserViewManager = createDesktopBrowserViewManager({
+    pageToolsPreloadPath: join(
+      paths.appPath,
+      "dist",
+      "page-tools-preload.cjs",
+    ),
     sessionDataPath: app.getPath("sessionData"),
     isLiteMode: () => currentLiteMode,
     dispatchAppShortcut(target) {
@@ -3836,6 +4035,7 @@ async function runDesktopApp(): Promise<void> {
       ? undefined
       : createBrowserImportService({
           context: { platform: process.platform, home: homedir() },
+          dataDir: app.getPath("userData"),
           resolveIcon: (appPath) => readMacAppIcon(appPath),
           log(message, details) {
             desktopLogger.info(
@@ -3996,6 +4196,20 @@ async function runDesktopApp(): Promise<void> {
         beforeReload: () =>
           desktopBrowserViewManager?.prepareWindowReload(window),
       });
+      windowLoadGuards.set(
+        window,
+        guardLocalWindowLoad(window, {
+          beforeReload: () =>
+            desktopBrowserViewManager?.prepareWindowReload(window),
+          checkBlank: app.isPackaged,
+          isBackendReady: () =>
+            currentRuntime !== null && !localServerGate.blocked,
+          isLocalUrl: isLocalAppWindowUrl,
+          isQuitting: () => quitting || isSessionEnding(),
+          log: writeDesktopLog,
+          showError: (args) => showWindowLoadError(window, args),
+        }),
+      );
       rendererAutoRefresh?.watch(window);
       return window;
     },
@@ -4004,12 +4218,16 @@ async function runDesktopApp(): Promise<void> {
   serverUrlDialogPreloadPath = resolvedServerUrlDialogPreloadPath;
   existingServerDialogPreloadPath = resolvedExistingServerDialogPreloadPath;
   desktopWindowFactory = createDesktopWindowFactory({
+    backgroundColor: () =>
+      nativeTheme.shouldUseDarkColors ? "#101010" : "#f4f4f4",
     browserWindowCreator,
     createWindowStateKey() {
       return `window-${randomUUID()}`;
     },
     displayWorkAreas: null,
     hideWindows: hideWindowsForTests,
+    // Set by the Windows installer after an idle update (build/installer.nsh).
+    startMinimized: process.argv.includes("--cloudroom-minimized"),
     icon: nativeImage.createFromPath(iconPath),
     isLinuxTransparent: hasLinuxWindowArgument({
       argument: LINUX_TRANSPARENT_WINDOW_ARGUMENT,
@@ -4040,9 +4258,10 @@ async function runDesktopApp(): Promise<void> {
   roomAppLoaded = false;
   startupRetryUrl = null;
   currentWindowUrl = createLoadingViewUrl();
-  const windowsReady = desktopWindowFactory.restoreSavedWindows({
-    initialUrl: currentWindowUrl,
-  });
+  const windowsReady = Promise.all([
+    desktopWindowFactory.restoreSavedWindows({ initialUrl: currentWindowUrl }),
+    rendererCacheCleared,
+  ]);
   // Marks a failed restore handled while the server starts; the awaits below still throw it.
   void windowsReady.catch(() => undefined);
   if (serverTargetStore.getTarget().kind === "builtin") {

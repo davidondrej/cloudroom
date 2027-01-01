@@ -7,7 +7,7 @@ const app = await loadPluginApp(() => import("./app"));
 
 afterEach(cleanup);
 
-function render(volume?: { name: string; credits_per_gb_month: number }) {
+function render(volume?: { name: string; credits_per_gb_month: number }, error?: string) {
   const submit = vi.fn(async () => undefined);
   const slot = renderSlot(app.pendingInteractions[0]!, {
     interaction: {
@@ -27,6 +27,7 @@ function render(volume?: { name: string; credits_per_gb_month: number }) {
         max_credits: 20_522,
         credits_left: 131_400,
         ...(volume && { volume }),
+        ...(error && { error }),
       },
       createdAt: 0,
       expiresAt: null,
@@ -61,6 +62,10 @@ it("shows a failed storage approval and lets the user retry with the displayed p
   fireEvent.click(approve);
   expect(submit).toHaveBeenLastCalledWith({ approve: true, volume });
   expect(slot.queryByRole("alert")).toBeNull();
+});
+
+it("comes back with why the last click didn't go through", () => {
+  expect(render(undefined, "The website can't be reached.").slot.getByRole("alert").textContent).toBe("The website can't be reached.");
 });
 
 it("denies on Escape", () => {

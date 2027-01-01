@@ -22,10 +22,12 @@ import {
   listWorkspacePaths,
 } from "./file-list.js";
 import {
+  createMissingTargetError,
   readFileForTransport,
   readFileFromGitRef,
   readFileMetadataForTransport,
   readRootRelativeFileForTransport,
+  translateReadPermissionError,
   type ReadFileContentForTransportResult,
 } from "./file-read.js";
 import {
@@ -308,7 +310,30 @@ export async function readHostFile(
     resolvedPath: command.path,
     resultPath: command.path,
     ...(command.rootPath !== undefined ? { rootPath: command.rootPath } : {}),
+    ...(command.pinnedRoot === true ? { pinnedRoot: true } : {}),
   });
+}
+
+/** `host.real_folder`: the real path of the folder a file preview lease reads from, resolved once when the user opens
+ *  the file, so a link an agent swaps in above it later can't move the lease (docs/scopes/security.md). */
+export async function resolveHostRealFolder(
+  command: CommandOf<"host.real_folder">,
+): Promise<HostDaemonOnlineRpcResult<"host.real_folder">> {
+  const folder = normalizeWindowsDrivePath(command.path);
+  assertAbsoluteHostDiskPathCommand({ path: folder });
+  try {
+    return {
+      path: await resolveNonSymlinkDirectoryPath({
+        description: "Folder",
+        path: folder,
+      }),
+    };
+  } catch (caught) {
+    if (isFsErrorWithCode(caught, "ENOENT")) {
+      throw createMissingTargetError(command.path);
+    }
+    throw translateReadPermissionError(caught);
+  }
 }
 
 export async function readHostFileMetadata(

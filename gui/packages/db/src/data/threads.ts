@@ -1,6 +1,7 @@
 import { eq, isNotNull, isNull } from "drizzle-orm";
 import type {
   JsonObject,
+  McpScope,
   ServiceTier,
   ThreadChangeKind,
   ThreadOriginKind,
@@ -12,6 +13,7 @@ import type { DbQueryConnection } from "../connection.js";
 import type { DbNotifier } from "../notifier.js";
 import { createThreadId } from "../ids.js";
 import { environments, threads } from "../schema.js";
+import { getMcpScope, setMcpScope } from "./app-settings.js";
 import { executeNeighborReorder } from "./neighbor-reorder.js";
 import { createOrderKeyBetween } from "./order-keys.js";
 import {
@@ -147,6 +149,7 @@ export interface CreateThreadInput {
   pluginMetadata?: { pluginId: string; metadata: JsonObject } | null;
   visibility?: ThreadVisibility;
   serviceTierOverride?: ServiceTier;
+  mcpConfig?: McpScope | null;
   createdAt?: number;
   latestAttentionAt?: number;
 }
@@ -364,6 +367,12 @@ export function createThread(
         titleFallback: row.titleFallback,
         updatedAt: now,
       });
+
+      // A fork keeps its source's MCP servers.
+      const mcpConfig =
+        input.mcpConfig ??
+        (row.sourceThreadId ? getMcpScope(tx, row.sourceThreadId) : null);
+      if (mcpConfig) setMcpScope(tx, id, mcpConfig);
 
       if (
         input.pluginMetadata &&

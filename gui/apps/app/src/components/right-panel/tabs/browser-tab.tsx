@@ -36,7 +36,10 @@ import {
   useAppCommandShortcut,
 } from "@/components/commands/AppCommandProvider";
 import { PluginBrowserToolbarActions } from "@/components/plugin/PluginBrowserToolbarActions";
-import type { BrowserFixedPanelTab } from "@/components/right-panel/store/tab-model";
+import {
+  isUserBrowserTab,
+  type BrowserFixedPanelTab,
+} from "@/components/right-panel/store/tab-model";
 import type { UpdateBrowserTabArgs } from "@/components/right-panel/store/use-panel-tabs";
 import {
   useIsBrowserDimmingModalOpen,
@@ -70,6 +73,7 @@ export {
   buildBrowserTabIdSet,
   selectActiveBrowserTab,
 };
+import { PageTools } from "./PageTools";
 import { PublishSite } from "./PublishSite";
 import {
   LAUNCHER_ROW_BASE_CLASS,
@@ -546,6 +550,10 @@ function BrowserPageLoadError({
   );
 }
 
+/** A page that comes back by itself leaves the keyboard in the message box. */
+const isWritingMessage = () =>
+  document.activeElement?.closest("[data-promptbox]") != null;
+
 export function BrowserTabContent({
   tabId,
   existingOnly,
@@ -720,7 +728,10 @@ export function BrowserTabContent({
       prevState = next;
       setState(next);
       setCurrentUrl(next.url);
-      onUpdateRef.current({ tabId, url: next.url, title: next.title });
+      // Empty until a page starts to arrive. The saved address stays, or a restart would lose it.
+      if (next.url) {
+        onUpdateRef.current({ tabId, url: next.url, title: next.title });
+      }
       if (!next.isLoading && next.url.length > 0) {
         recordVisitRef.current({ url: next.url, title: next.title });
       }
@@ -818,7 +829,7 @@ export function BrowserTabContent({
     if (!visibilityCoordinator) return;
     if (isViewVisible) {
       visibilityCoordinator.show(tabId, syncBoundsForce, {
-        focus: canHandleBrowserCommands,
+        focus: canHandleBrowserCommands && !isWritingMessage(),
       });
       return () => visibilityCoordinator.hide(tabId);
     }
@@ -839,7 +850,7 @@ export function BrowserTabContent({
   }, [desktopBrowser, onNativeFocus, tabId]);
 
   useEffect(() => {
-    if (isViewVisible && canHandleBrowserCommands) {
+    if (isViewVisible && canHandleBrowserCommands && !isWritingMessage()) {
       desktopBrowser?.focus?.(tabId);
     }
   }, [canHandleBrowserCommands, desktopBrowser, isViewVisible, tabId]);
@@ -1077,6 +1088,15 @@ export function BrowserTabContent({
         />
       ) : null}
 
+      <PageTools
+        desktopBrowser={desktopBrowser}
+        isPageShown={isPageShown}
+        isFocused={canHandleBrowserCommands}
+        isControlled={control !== null}
+        tabId={tabId}
+        threadId={threadId}
+        url={currentUrl}
+      />
       <div ref={viewportRef} className="relative min-h-0 flex-1">
         {hasLoadError ? (
           <BrowserPageLoadError
@@ -1127,7 +1147,7 @@ export function BrowserTabDeck({
   environmentId: string | null;
   canShowNativeBrowserView: boolean;
   canHandleBrowserCommands?: boolean;
-  /** Its thread is a real one, so its localhost pages get the Publish button. */
+  /** Its thread is a real one, so its localhost pages get the Deploy button. */
   canPublish?: boolean;
   onNativeFocus?: () => void;
   threadId: string;
@@ -1143,7 +1163,11 @@ export function BrowserTabDeck({
   );
 
   const activeTab = selectActiveBrowserTab(browserTabs, activeBrowserTabId);
-  const target = activeTab?.desktopTarget;
+  // An agent's tab ends with the app run it was opened in. The user's own just opens again.
+  const target =
+    activeTab && !isUserBrowserTab(activeTab)
+      ? activeTab.desktopTarget
+      : undefined;
   const [verifiedTarget, setVerifiedTarget] =
     useState<RoomDesktopBrowserTarget | null>(null);
 

@@ -5,6 +5,7 @@ import {
   lstatSync,
   mkdirSync,
   readdirSync,
+  realpath as resolveLinks,
   realpathSync,
 } from "node:fs";
 import { mkdir, mkdtemp, realpath, stat } from "node:fs/promises";
@@ -117,7 +118,12 @@ export const DATA_TEMP_DIR_NAME = ".cloudroom-tmp";
 
 async function privateDataTempDir(dataDir: string): Promise<string> {
   await mkdir(dataDir, { recursive: true });
-  const realDataDir = await realpath(dataDir);
+  const realDataDir = await realpath(dataDir).catch((error: NodeJS.ErrnoException) => {
+    // On Windows the native resolver can reject a directory. Walk its links with Node's callback API.
+    if (process.platform === "win32" && error.code === "EISDIR")
+      return promisify(resolveLinks)(dataDir);
+    throw error;
+  });
   // No other account may be able to replace the data folder or a folder above it.
   if (process.platform !== "win32" && (await othersCanChange(realDataDir))) {
     throw new Error(
@@ -197,6 +203,18 @@ export const CACHE_DIR_NAME = "cache";
 export const CLOUD_HISTORY_CACHE_DIR_NAME = join(CACHE_DIR_NAME, "cloud");
 export const SEARCH_INDEX_DIR_NAME = "search";
 export const PI_BRIDGE_SESSIONS_DIR_NAME = "pi-bridge-sessions";
+/**
+ * `<dataDir>/claude-unsaved-sessions`: Local Claude Code bridge notes tracking
+ * fresh sessions Claude has not saved yet (#568). Owner-only and on the list
+ * below, so sandboxed agents cannot read or alter which session resumes.
+ */
+export const CLAUDE_UNSAVED_SESSIONS_DIR_NAME = "claude-unsaved-sessions";
+/**
+ * `<dataDir>/worktree-notes`: parked Local worktrees' `private/` notes and
+ * own ignored files (such as `.env` files). Owner-only and on the list below,
+ * so sandboxed agents can't read another thread's parked secrets.
+ */
+export const WORKTREE_NOTES_DIR_NAME = "worktree-notes";
 
 // A Pi-based provider's Pi home, in its bridge's data folder
 // (provider-cloudroom-agent/src/host.ts): the live inference token Pi reads
@@ -215,10 +233,12 @@ export const CALLER_PROOF_DIR_NAME = "caller-proofs";
 // Listed folders that something writes while agents run.
 const PRIVATE_DATA_DIRS = [
   DATA_TEMP_DIR_NAME,
+  WORKTREE_NOTES_DIR_NAME,
   THREAD_HISTORY_DIR_NAME,
   CACHE_DIR_NAME,
   SEARCH_INDEX_DIR_NAME,
   PI_BRIDGE_SESSIONS_DIR_NAME,
+  CLAUDE_UNSAVED_SESSIONS_DIR_NAME,
   ...PI_HOME_PLUGINS.map((plugin) => join("plugins", plugin, PI_HOME)),
   CALLER_PROOF_DIR_NAME,
 ];
@@ -293,6 +313,15 @@ const PRIVATE_DATA_FILES = [
 const DESKTOP_APPS = ["Cloudroom", "Cloudroom Nightly", "Cloudroom Dev"];
 const MACHINE_ROOTS = [".cloudroom-machines", ".bb-machines"];
 
+// Sandboxes match real paths. One that can't be resolved stays as given.
+function real(path: string): string {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return path;
+  }
+}
+
 function appDataPaths(root: string): string[] {
   const home = homedir();
   const profiles =
@@ -301,13 +330,6 @@ function appDataPaths(root: string): string[] {
       : process.platform === "win32"
         ? process.env.APPDATA || join(home, "AppData", "Roaming")
         : process.env.XDG_CONFIG_HOME || join(home, ".config");
-  const real = (path: string) => {
-    try {
-      return realpathSync.native(path);
-    } catch {
-      return path;
-    }
-  };
   const own = [root, real(root)];
   const piSessions = process.env.ROOM_PI_BRIDGE_SESSION_DIR?.trim();
   return [
@@ -315,7 +337,6 @@ function appDataPaths(root: string): string[] {
       ...DESKTOP_APPS.map((name) => join(profiles, name)),
       join(root, "desktop"),
       process.env.ROOM_DESKTOP_USER_DATA_DIR?.trim() || "",
-      join(home, ".gui-cloudroom", PI_BRIDGE_SESSIONS_DIR_NAME),
       join(home, ".bb", PI_BRIDGE_SESSIONS_DIR_NAME),
       piSessions ? resolve(piSessions) : "",
       join(
@@ -343,6 +364,49 @@ function childPaths(dir: string, pick: (name: string) => string | null): string[
   }
 }
 
+/** What one data folder holds that no sandboxed agent may read. */
+function dataFolderPaths(root: string): string[] {
+  const plugins = join(root, "plugins");
+  const guarded = [
+    join(root, CALLER_PROOF_DIR_NAME),
+    join(root, CLAUDE_UNSAVED_SESSIONS_DIR_NAME),
+    join(root, DATA_TEMP_DIR_NAME),
+    join(root, WORKTREE_NOTES_DIR_NAME),
+  ];
+  return [
+    ...PRIVATE_DATA_FILES.map((name) => join(root, name)),
+    // Every plugin's secret settings and HTTP token.
+    ...childPaths(plugins, (name) => join(name, "secrets")),
+    // Every plugin's own database (`room.storage.database()`), once it
+    // exists: Loops' holds the API keys of its scripts, Workflows' and
+    // Director's what users and agents wrote. Never the plugin's whole
+    // folder: worktrees and attachments are in some.
+    ...["data.db", "data.db-wal", "data.db-shm", "data.db-journal"].flatMap(
+      (file) =>
+        childPaths(plugins, (name) =>
+          existsSync(join(plugins, name, "data.db")) ? join(name, file) : null,
+        ),
+    ),
+    // Any other plugin's Pi home, once it exists.
+    ...childPaths(plugins, (name) =>
+      existsSync(join(plugins, name, PI_HOME)) ? join(name, PI_HOME) : null,
+    ),
+    // Claude logins of added accounts (Linux and Windows keep them in a file).
+    ...childPaths(join(plugins, "accounts", "profiles"), (name) =>
+      join(name, ".credentials.json"),
+    ),
+    // In-flight Antigravity Cloud sign-in folders (antigravity-mac-cloud-<uuid>)
+    // and atomic backup temp files beside the fixed paths above.
+    ...childPaths(join(plugins, "accounts"), (name) =>
+      name.startsWith("antigravity-") ? name : null,
+    ),
+    // The preview helper's SSH key, including parked account folders.
+    ...childPaths(root, (name) =>
+      name.startsWith("cloudroom-preview") ? join(name, "id_ed25519") : null,
+    ),
+  ].filter((path) => !guarded.includes(path) || !isNonFolder(path));
+}
+
 /**
  * Paths a sandboxed agent must never read (#2191) or write (#2192); empty
  * without a data folder. Makes the listed folders that get written while
@@ -352,43 +416,18 @@ export function privateDataPaths(dataDir: string | undefined): string[] {
   const root = dataDir?.trim();
   if (!root) return [];
   makePrivateDataDirs(root);
-  const plugins = join(root, "plugins");
+  // This computer's own Cloudroom, when these agents belong to another one
+  // here: a machine install for another Mac, or a Dev build.
+  const app = real(join(homedir(), ".gui-cloudroom"));
+  const roots = existsSync(app) && app !== real(root) ? [root, app] : [root];
   const paths = [
-    ...new Set([
-      ...PRIVATE_DATA_FILES.map((name) => join(root, name)),
-      // Every plugin's secret settings and HTTP token.
-      ...childPaths(plugins, (name) => join(name, "secrets")),
-      // Any other plugin's Pi home, once it exists.
-      ...childPaths(plugins, (name) =>
-        existsSync(join(plugins, name, PI_HOME)) ? join(name, PI_HOME) : null,
-      ),
-      // Claude logins of added accounts (Linux and Windows keep them in a file).
-      ...childPaths(join(plugins, "accounts", "profiles"), (name) =>
-        join(name, ".credentials.json"),
-      ),
-      // In-flight Antigravity Cloud sign-in folders (antigravity-mac-cloud-<uuid>)
-      // and atomic backup temp files beside the fixed paths above.
-      ...childPaths(join(plugins, "accounts"), (name) =>
-        name.startsWith("antigravity-") ? name : null,
-      ),
-      // The preview helper's SSH key, including parked account folders.
-      ...childPaths(root, (name) =>
-        name.startsWith("cloudroom-preview") ? join(name, "id_ed25519") : null,
-      ),
-      ...appDataPaths(root),
-    ]),
+    ...new Set([...roots.flatMap(dataFolderPaths), ...appDataPaths(root)]),
   ];
   // Leave out paths inside a listed folder, like `plugins/snapshots/secrets`:
   // the folder covers them, and Codex's Linux sandbox fails to start when an
   // existing one is hidden under it (#2579).
-  const guarded = [
-    join(root, CALLER_PROOF_DIR_NAME),
-    join(root, DATA_TEMP_DIR_NAME),
-  ];
   return paths.filter(
-    (path) =>
-      !paths.some((dir) => path.startsWith(dir + sep)) &&
-      (!guarded.includes(path) || !isNonFolder(path)),
+    (path) => !paths.some((dir) => path.startsWith(dir + sep)),
   );
 }
 

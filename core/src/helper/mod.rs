@@ -420,6 +420,10 @@ fn launch(folder: &Path, stop: bool) -> Result<()> {
             "launchctl failed (exit code {code}){reason}. {LOGIN_ITEMS}"
         )));
     }
+    // launchd can register the job without starting it (#5562). Without -k, a concurrent start is left alone.
+    if !running(folder)? {
+        let _ = launchctl(&["kickstart", &service]);
+    }
     Ok(())
 }
 
@@ -954,14 +958,23 @@ impl Previews {
                 shared.clone(),
                 device.clone(),
             );
+            let reasons = tunnel.endpoint["reasons"] == true;
             reports.spawn(async move {
-                let ready = alive && info.healthy().await;
+                let (ready, why) = match alive {
+                    true => info.healthy().await,
+                    false => (false, Some(String::new())),
+                };
+                // Cores that say `reasons` take where the tunnel stopped, such as the HTTP status it got (#3896).
+                let unavailable = match why.as_deref() {
+                    Some(why) if reasons && !why.is_empty() => format!("Tunnel unavailable: {why}"),
+                    _ => "Tunnel unavailable".into(),
+                };
                 let error = match () {
                     _ if ready => None,
-                    _ if !alive => Some(if info.relay { "Tunnel unavailable" } else { "SSH connection unavailable" }),
-                    // Nothing came back through the tunnel, so this says nothing about the app (#1798, #2016).
-                    _ if info.refused() => Some("Tunnel unavailable"),
-                    _ if info.reachable() => Some("Cloud HTTP server unavailable"),
+                    _ if !alive && !info.relay => Some("SSH connection unavailable".into()),
+                    // Nothing came back through the probe's own tunnel, so this says nothing about the app (#1798, #2016).
+                    _ if info.relay && why.is_some() => Some(unavailable),
+                    _ if info.reachable() => Some("Cloud HTTP server unavailable".to_owned()),
                     _ => None,
                 };
                 let local_port = if ready { json!(info.local_port) } else { Value::Null };

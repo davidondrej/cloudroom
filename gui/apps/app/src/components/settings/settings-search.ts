@@ -55,6 +55,8 @@ const entries = (
 const DEEPAPI_SEARCH_ENTRIES = entries("general", "DeepAPI", [
   ["DeepAPI", "web search research scrape agents"],
   ["Pay with Cloud Credits", "deepapi cloud credits charge cost"],
+  ["Daily limit", "deepapi cloud credits cap spending budget percent"],
+  ["DeepAPI key", "replace rotate revoke reset leaked new api key"],
 ]);
 
 const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
@@ -168,7 +170,6 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Navigation", "sidebar"],
     ["Auto-lift active projects", "sidebar sort order recent activity top"],
     ["Collapse subagents", "sidebar child threads subthreads fold hide expand"],
-    ["Subagent bar", "child threads subthreads top bar header hide show"],
     ["Archived threads", "sidebar archive line footer hide show"],
     ["Harness icons", "sidebar claude code codex provider agent logo"],
     ["Source code", "syntax highlighting renderer"],
@@ -186,6 +187,10 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Question cards", "agent questions ask"],
     ["Wallpaper", "background image photo picture gif"],
     ["Always show one-click scans", "workflow cyber scan new thread loops"],
+  ]),
+  // After Appearance, so the typo "thme" finds Theme first.
+  ...entries("general", "Time zone", [
+    ["Time zone", "timezone clock hours city travel local loops"],
   ]),
   ...entries("keyboard", undefined, [
     ["Keyboard shortcuts", "hotkeys keybindings keys"],
@@ -248,7 +253,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Or connect your own Core", "self-hosted core url api token server"],
   ]),
   ...entries("analytics", undefined, [
-    ["Cloud Credits", "analytics usage credits used when hour by hour threads wave busiest day left"],
+    ["Cloud Credits", "analytics usage credits used burned what loops threads models runs out refill left"],
     ["Agent hours", "analytics agents working hours time leverage local cloud your hours"],
     ["Models", "analytics models most used share of prompts top model local cloud"],
     ["Tokens", "analytics tokens written read cache usage threads wave"],
@@ -280,6 +285,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
   ]),
   ...entries("limits", "Never Stop", [
     ["Never Stop", "plan limit reset failover fallback model bridge auto-continue cloudroom agent"],
+    ["Answer failed first messages", "never stop fallback deepseek first message failed not signed in"],
   ]),
   ...entries("limits", "Retry", [
     ["Retry", "provider retry overload rate limit wait reset"],

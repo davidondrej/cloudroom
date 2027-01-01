@@ -1,4 +1,8 @@
 import { type ReactNode } from "react";
+import {
+  FileBarProvider,
+  FileBarSlot,
+} from "@/components/right-panel/shell/file-bar";
 import { FilePreview } from "@/components/right-panel/tabs/file-preview";
 import { StoryCard, StoryRow } from "../../../.ladle/story-card";
 
@@ -8,14 +12,17 @@ export default {
 
 function PreviewStage({ children }: { children: ReactNode }) {
   return (
-    <div className="flex h-[360px] w-full max-w-[640px] min-w-0 flex-col overflow-hidden bg-background px-4 pb-3 pt-1">
-      <div
-        className="min-h-0 flex-1 overflow-auto"
-        data-file-preview-scroll-container
-      >
-        {children}
+    <FileBarProvider>
+      <div className="flex h-[360px] w-full max-w-[640px] min-w-0 flex-col overflow-hidden bg-background px-4 pb-3 pt-1">
+        <FileBarSlot className="self-end" />
+        <div
+          className="min-h-0 flex-1 overflow-auto"
+          data-file-preview-scroll-container
+        >
+          {children}
+        </div>
       </div>
-    </div>
+    </FileBarProvider>
   );
 }
 
@@ -114,7 +121,6 @@ Katherine Johnson,Active,9600,"Needs ""Executive Summary"" column added"
 const README_PATH = "docs/right-panel/README.md";
 const DIAGRAM_PATH = "docs/right-panel/preview-flow.md";
 const BUTTON_PATH = "apps/app/src/components/ui/button.tsx";
-const DELETED_BUTTON_PATH = "apps/app/src/components/ui/legacy-button.tsx";
 const METRICS_PATH = "reports/customers.csv";
 const SCREENSHOT_PATH = "docs/screenshots/right-panel.svg";
 const STORY_WORKSPACE_ROOT = "/Users/alex/Code/bb";
@@ -178,7 +184,7 @@ export function Overview() {
       </StoryRow>
       <StoryRow
         label="markdown file with Mermaid"
-        hint="Preview mode renders the Mermaid diagram; the header copy icon copies the original markdown"
+        hint="Preview mode renders the Mermaid diagram; Copy markdown copies the original"
       >
         <PreviewStage>
           <FilePreview
@@ -311,31 +317,8 @@ export function Overview() {
         </div>
       </StoryRow>
       <StoryRow
-        label="deleted file"
-        hint="Opened from HEAD or the merge base; a muted (deleted) tag sits next to the path"
-      >
-        <PreviewStage>
-          <FilePreview
-            path={DELETED_BUTTON_PATH}
-            copyPath={copyPathFor(DELETED_BUTTON_PATH)}
-            onOpenInEditor={noopOpenInEditor}
-            onRevealInFinder={noopOpenInEditor}
-            statusLabel="deleted"
-            state={{
-              kind: "ready",
-              lineRange: null,
-              textPreviewKind: null,
-              file: {
-                name: "legacy-button.tsx",
-                contents: SAMPLE_BUTTON_TSX,
-              },
-            }}
-          />
-        </PreviewStage>
-      </StoryRow>
-      <StoryRow
         label="image file"
-        hint="Image previews keep the same copyable path and open-in-editor header chrome"
+        hint="Images get the same buttons as other files"
       >
         <PreviewStage>
           <FilePreview

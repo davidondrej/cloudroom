@@ -1,11 +1,12 @@
 import { writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { createThread, ensurePersonalProject, events, listThreadsWithPendingInteractionState, upsertProjectExecutionDefaults } from "@cloudroom/db";
+import { createThread, deleteThread, ensurePersonalProject, events, listThreadsWithPendingInteractionState, upsertProjectExecutionDefaults } from "@cloudroom/db";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { expect, it, vi } from "vitest";
+import { CloudroomError } from "../../src/services/cloudroom/client.js";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import * as sandboxesMod from "../../src/services/cloudroom/sandboxes.js";
-import { continueShare, scheduleAutoUpdateShare, shareThread, threadShare } from "../../src/services/cloudroom/shares.js";
+import { continueShare, redactSecrets, scheduleAutoUpdateShare, shareThread, stopSharing, stopSharingDeleted, threadShare } from "../../src/services/cloudroom/shares.js";
 import { getLastExecutionOptions } from "../../src/services/threads/thread-events.js";
 import { installFakePersonalWorkspaceProvider } from "../helpers/environment-provider.js";
 import { registerHostRpcResponder } from "../helpers/host-rpc.js";
@@ -123,11 +124,91 @@ it("auto-updates new shares fail-closed with 30s cooldown, account isolation, an
     await wait(50);
     expect(await threadShare(harness.deps, thread.id)).toBeNull();
 
-    // Legacy share without `autoUpdate` stays manual even after a manual Update click.
+    // Legacy share without `autoUpdate` or `accountId` stays manual even after a manual Update click.
+    remote = { url: "https://cloudroom.dev/s/BBBBBBBBBBBBBBBBBBBBBB", updatedAt: "2026-11-20T00:00:00.000Z" };
     await writeFile(join(harness.config.dataDir, "thread-shares.json"), JSON.stringify({
-      [thread.id]: { url: "https://cloudroom.dev/s/BBBBBBBBBBBBBBBBBBBBBB", updatedAt: "2026-11-20T00:00:00.000Z" },
+      [thread.id]: remote,
     }));
     expect((await threadShare(harness.deps, thread.id))?.autoUpdate).toBe(false);
     expect((await shareThread(harness.deps, thread.id)).autoUpdate).toBe(false);
   });
+});
+
+// The website changes only the signed-in account's shares: another one's Update makes a second link, and its stop says "stopped".
+it("never forgets another account's public link while it still opens", async () => {
+  await withTestHarness(async (harness) => {
+    ensurePersonalProject(harness.db);
+    const [thread, legacy, old] = ["Share test", "Legacy share without accountId", "Shared from a deleted account"].map((title) => {
+      const created = createThread(harness.db, harness.deps.hub, { projectId: PERSONAL_PROJECT_ID, providerId: "claude-code", title });
+      harness.db.insert(events).values({
+        id: `evt_${created.id}`, threadId: created.id, scopeKind: "thread", sequence: 1, type: "client/turn/requested", itemKind: null,
+        data: JSON.stringify({ input: [{ type: "text", text: "Hi" }] }), createdAt: Date.now(),
+      }).run();
+      return created;
+    }) as [ReturnType<typeof createThread>, ReturnType<typeof createThread>, ReturnType<typeof createThread>];
+    const link = (letter: string) => `https://cloudroom.dev/s/${letter.repeat(22)}`, updatedAt = "2026-12-01T00:00:00.000Z";
+    await writeFile(join(harness.config.dataDir, "thread-shares.json"), JSON.stringify({
+      [thread.id]: { url: link("A"), updatedAt, accountId: "usr_work" },
+      [legacy.id]: { url: link("D"), updatedAt },
+      [old.id]: { url: link("B"), updatedAt, accountId: "usr_deleted" },
+    }));
+    let userId = "usr_personal";
+    const live = new Map([[`usr_work ${thread.id}`, link("A")], [`usr_work ${legacy.id}`, link("D")]]);
+    vi.spyOn(sandboxesMod, "readMacVariables").mockResolvedValue({});
+    const sandboxes = cloudroom(harness.deps).sandboxes;
+    const account = vi.spyOn(sandboxes, "account").mockImplementation(async () => ({ userId }) as never);
+    const website = vi.spyOn(sandboxes, "shares").mockImplementation(async (body) => {
+      const key = `${userId} ${String(body.thread)}`;
+      if (body.action === "open" && ![...live.values()].some((url) => url.endsWith(`/${String(body.token)}`))) throw new CloudroomError("This share link was turned off or does not exist.", 404);
+      if (body.action === "save") live.set(key, link("C"));
+      if (body.action === "stop") live.delete(key);
+      return { share: live.has(key) ? { url: live.get(key), updatedAt } : null };
+    });
+
+    // The user's other account is signed in, or the account can't be read: Update and Stop sharing refuse, even for legacy records without accountId.
+    for (const target of [thread.id, legacy.id]) {
+      for (const change of [shareThread, stopSharing]) {
+        await expect(change(harness.deps, target)).rejects.toMatchObject({ status: 409, body: { code: "cloudroom_other_account" } });
+        account.mockRejectedValueOnce(new Error("The account could not be read."));
+        await expect(change(harness.deps, target)).rejects.toThrow("The account could not be read.");
+      }
+    }
+    expect([...live.keys()]).toEqual([`usr_work ${thread.id}`, `usr_work ${legacy.id}`]);
+    // Deleting either thread keeps its link for later, without loading the shared thread from the website.
+    website.mockClear();
+    deleteThread(harness.db, harness.deps.hub, thread.id);
+    deleteThread(harness.db, harness.deps.hub, legacy.id);
+    await stopSharingDeleted(harness.deps);
+    expect(website.mock.calls.map(([body]) => body.action)).toEqual(["get"]);
+    expect((await threadShare(harness.deps, thread.id))?.url).toBe(link("A"));
+    expect((await threadShare(harness.deps, legacy.id))?.url).toBe(link("D"));
+    // A deleted account's link no longer opens, so the thread can be shared again.
+    expect((await shareThread(harness.deps, old.id)).url).toBe(link("C"));
+
+    // Back in the account that shared them, the next delete of any thread stops both links.
+    userId = "usr_work";
+    await stopSharingDeleted(harness.deps);
+    expect([...live.keys()]).toEqual([`usr_personal ${old.id}`]);
+    expect(await threadShare(harness.deps, thread.id)).toBeNull();
+    expect(await threadShare(harness.deps, legacy.id)).toBeNull();
+  });
+});
+
+it("a public link loses every known key and short password, and keeps normal text", () => {
+  // Fakes only, joined here so no scanner takes them for real ones. web/lib/shares.test.ts checks the website's copy.
+  const random = "aB3dE5fG7hJ9kL1mN2pQ4rS6tU8vW0xY";
+  for (const secret of [
+    `whsec_${random}`, ["sbp", "0123456789abcdef".repeat(3).slice(0, 40)].join("_"), `hf_${random}`, `gsk_${random}`, `vcp_${random}`, `tvly-dev-${random}`, `fc-${"0123456789abcdef".repeat(2)}`,
+    ["ASIA", "2B4D6F8H0J2L4N6P"].join(""), ["123456789", `AA${random}x`].join(":"),
+    `https://hooks.slack.com/services/T012AB3CD/B045EF6GH/${random.slice(0, 24)}`, `https://discord.com/api/webhooks/123456789012345678/${random}${random}abcd`,
+  ]) {
+    const safe = redactSecrets(`It is ${secret} now.`, []);
+    expect(safe).toMatch(/^It is .*\[secret removed\].* now\.$/);
+    expect(safe).not.toContain(secret.slice(-20));
+  }
+  for (const line of ["DB_PASSWORD=hunter2 psql", "password: hunter2", '{"password":"hunter2"}', '{\\"password\\": \\"hunter2\\"}', "PGPASSWORD='hunter2' psql"]) {
+    expect(redactSecrets(line, [])).toBe(line.replace("hunter2", "[secret removed]"));
+  }
+  for (const kept of ["password: string;", "const password = hash2(x);", "export PASSWORD_ALGORITHM=sha256", "echo ${DB_PASSWORD:-dev123}", "PGPASSWORD=$PG_PW1 psql", "password=<pass-1>", "Passwords: 8 or more characters", "commit 9e16411141788c67954bceb753bb64ac1dc7057f",
+    `https://hooks.slack.com/services/T00000000/B00000000/${"X".repeat(24)}`, 'hf_hub_download_v2("model")', "STRIPE_WEBHOOK_SECRET=whsec_xxxxxxxxxxxxxxxxxxxxxxxx"]) expect(redactSecrets(kept, [])).toBe(kept);
 });

@@ -43,6 +43,8 @@ export const desktopBrowserCreateRequestSchema = z.strictObject({
     .pipe(text.max(4096))
     .default("about:blank"),
   presentation: z.enum(["hidden", "reveal"]).default("hidden"),
+  /** A clean, temporary profile instead of the project's saved logins. */
+  fresh: z.boolean().default(false),
 });
 export type ExperimentalDesktopBrowserCreateRequest = z.infer<
   typeof desktopBrowserCreateRequestSchema

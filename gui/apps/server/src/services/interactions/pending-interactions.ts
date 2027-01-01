@@ -194,8 +194,7 @@ interface InterruptPendingInteractionsForThreadIdsLifecycleArgs {
   threadIds: readonly string[];
 }
 
-type CreateLifecycleDeps = LoggedWorkSessionDeps &
-  Pick<AppDeps, "terminalSessions">;
+type CreateLifecycleDeps = LoggedWorkSessionDeps;
 
 function buildResolveConflictError(interaction: PendingInteraction): ApiError {
   return new ApiError(
@@ -359,7 +358,6 @@ export class PendingInteractionLifecycle {
       aiServices: args.aiServices,
       skillTreeRegistry: args.skillTreeRegistry,
       telemetry: args.telemetry,
-      terminalSessions: args.terminalSessions,
     };
   }
 

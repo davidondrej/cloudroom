@@ -67,8 +67,8 @@ describe("secrets plugin server", () => {
     expect(result.exitCode).toBe(0);
     expect(result.stdout).not.toContain("secret-one");
     expect(result.stdout).not.toContain("secret-two");
-    expect(writtenContent).toContain("API_KEY='secret-one'");
-    expect(writtenContent).toContain("TOKEN='secret-two'");
+    expect(writtenContent).toContain("API_KEY=secret-one\n");
+    expect(writtenContent).toContain("TOKEN=secret-two\n");
     const writeArgs = host.harness.sdk.callsTo("files.write")[0]?.[0];
     expect(writeArgs).toMatchObject({
       hostId: "host-test",

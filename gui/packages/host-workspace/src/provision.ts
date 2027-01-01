@@ -9,7 +9,8 @@ import type {
 } from "@cloudroom/domain";
 import { pathExists } from "@cloudroom/process-utils";
 import { GIT_NO_FETCH_ENV } from "room-environment-provider-host/git";
-import { withCheckoutMutationLock } from "./checkout-mutation-lock.js";
+import { withCheckoutMutationLock } from "room-environment-provider-host/locks";
+import { throwIfProvisionAborted } from "room-environment-provider-host/transcript";
 import { coreGit, coreGitTarget } from "./core-git.js";
 import {
   getPullRequestForCurrentBranch,
@@ -22,6 +23,7 @@ import {
   detectGitRepo,
   detectLinkedWorktree,
   ensureGitRepo,
+  getAbsoluteGitDir,
   getCurrentBranch,
   readDefaultBranch,
   runGit,
@@ -30,13 +32,9 @@ import {
 } from "./git.js";
 import { resolveAdditionalWorkspaceWriteRoots } from "./workspace-write-roots.js";
 
-type ProvisionProgressCallback = (entry: ProvisioningTranscriptEntry) => void;
+export { throwIfProvisionAborted };
 
-export function throwIfProvisionAborted(signal: AbortSignal | undefined): void {
-  if (signal?.aborted) {
-    throw new WorkspaceError("provision_cancelled", "Workspace provisioning was cancelled", { cause: signal.reason });
-  }
-}
+type ProvisionProgressCallback = (entry: ProvisioningTranscriptEntry) => void;
 
 export interface ProvisionWorkspaceArgs {
   path: string;
@@ -244,13 +242,16 @@ class ProvisionedHostWorkspace implements HostWorkspace {
   }
 
   commit(options: CommitOptions): Promise<CommitResult> {
-    return withCheckoutMutationLock(
-      this.path,
+    return withCheckoutMutationLock({
+      checkoutPath: this.path,
+      resolveGitDir: () => getAbsoluteGitDir(this.path, this.git),
       // Hooks can be slow, but a commit stuck on a hidden prompt must not hold the checkout's lock forever.
-      () => this.core(["commit", "--message", options.message, ...(options.noVerify ? ["--no-verify"] : [])], { timeoutMs: COMMIT_TIMEOUT_MS }),
-      undefined,
-      this.git,
-    );
+      work: () =>
+        this.core(
+          ["commit", "--message", options.message, ...(options.noVerify ? ["--no-verify"] : [])],
+          { timeoutMs: COMMIT_TIMEOUT_MS },
+        ),
+    });
   }
 }
 

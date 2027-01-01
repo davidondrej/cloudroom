@@ -9,6 +9,7 @@ import { usePathPickerHost } from "@/hooks/useLocalPathPicker";
 import { useSetRootComposeProjectId } from "@/lib/composer/new-thread";
 import { relayConnectionError, OtherMacUnavailableError, viewingOtherMac } from "@/cloud/mac-connection";
 import { fetchWithAppSurface } from "@/lib/shell/surface";
+import { appQueryClient } from "@/lib/net/app-query";
 import { sdk } from "@/lib/net/sdk";
 import { noteModelNames } from "@/lib/settings/caches";
 import { sidebarNavigationQueryKey, threadReasoningSaveKey } from "@/hooks/queries/query-keys";
@@ -72,7 +73,7 @@ export const cloudroomStatusSchema = z.object({
 });
 
 // Uncensored and Cloudroom run on Core's Pi (ADR 20261206-131201, docs/scopes/cloudroom-agent.md).
-const CORE_HARNESS_IDS: Record<string, string> = { uncensored: "pi", "cloudroom-agent": "pi", "acp-cursor": "cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "hermes", "acp-devin": "devin", "acp-droid": "droid", "acp-kimi": "kimi", "acp-antigravity": "antigravity", "acp-openclaw": "openclaw", "acp-agent-zero": "agent-zero", "acp-omp": "omp", [DSH.providerId]: DSH.harness, "acp-a0lite": "a0lite" };
+const CORE_HARNESS_IDS: Record<string, string> = { uncensored: "pi", "cloudroom-agent": "pi", "acp-cursor": "cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "hermes", "acp-devin": "devin", "acp-droid": "droid", "acp-kimi": "kimi", "acp-antigravity": "antigravity", "acp-openclaw": "openclaw", "acp-agent-zero": "agent-zero", "acp-omp": "omp", "acp-grok": "grok", [DSH.providerId]: DSH.harness, "acp-a0lite": "a0lite" };
 
 /** Core's name for one of the app's harnesses. */
 export const coreHarnessId = (harness: string) => CORE_HARNESS_IDS[harness] ?? harness;
@@ -97,7 +98,7 @@ export function canCloudChangeModelInSession(
   return providerId === "claude-code" || providerId === "acp-hermes-agent";
 }
 
-const CLOUD_HARNESS_IDS = new Set(["claude-code", "codex", "pi", "cursor", "fx", "opencode", "hermes", "devin", "droid", "kimi", "antigravity", "openclaw", "agent-zero", "omp", DSH.harness, "a0lite"]);
+const CLOUD_HARNESS_IDS = new Set(["claude-code", "codex", "pi", "cursor", "fx", "opencode", "hermes", "devin", "droid", "kimi", "antigravity", "openclaw", "agent-zero", "omp", "grok", DSH.harness, "a0lite"]);
 export function cloudCanRunHarness(harness: string): boolean {
   return CLOUD_HARNESS_IDS.has(coreHarnessId(harness));
 }
@@ -107,7 +108,7 @@ export function cloudCatalogKnown(status: z.infer<typeof cloudroomStatusSchema> 
   return status?.ready === true && status.harnesses !== null;
 }
 
-const HARNESS_NAMES: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex", pi: "Pi", cursor: "Cursor", fx: "fx", opencode: "opencode", hermes: "Hermes Agent", devin: "Devin", droid: "Droid", kimi: "Kimi Code", antigravity: "Antigravity", openclaw: "OpenClaw", "agent-zero": "Agent Zero", omp: "omp", [DSH.harness]: DSH.name, a0lite: "A0 Lite" };
+const HARNESS_NAMES: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex", pi: "Pi", cursor: "Cursor", fx: "fx", opencode: "opencode", hermes: "Hermes Agent", devin: "Devin", droid: "Droid", kimi: "Kimi Code", antigravity: "Antigravity", openclaw: "OpenClaw", "agent-zero": "Agent Zero", omp: "omp", grok: "Grok Build", [DSH.harness]: DSH.name, a0lite: "A0 Lite" };
 export const cloudHarnessName = (harness: string) => HARNESS_NAMES[coreHarnessId(harness)] ?? harness;
 export function cloudHarnessOption(coreId: string) {
   const label = HARNESS_NAMES[coreId];
@@ -275,7 +276,7 @@ export type CloudRestore = z.infer<typeof cloudRestoreSchema>;
 const cloudMemoryOfferSchema = z.object({ itemId: z.string(), sequence: z.number(), gb: z.number(), creditsPerHour: z.number() });
 /** Twice the memory for a thread whose command ran out of it: which command, which event ended it, and what a click gives. */
 export type CloudMemoryOffer = z.infer<typeof cloudMemoryOfferSchema>;
-const threadStatusSchema = z.object({ cloudEnvironmentId: z.string().nullable().optional(), authRequired: z.boolean().default(false), codexHealing: z.boolean().default(false), starting: z.boolean().default(false), sessionId: z.string().nullable(), paused: z.boolean(), failedStart: z.boolean().default(false), model: z.string(), reasoning: reasoningLevelSchema, serviceTier: serviceTierSchema.default("default"), error: z.string().nullable(), reconnecting: z.boolean().default(false), reconnectReason: z.string().optional(), usageLimit: z.boolean().default(false), launchCap: z.boolean().default(false), disk: cloudDiskSchema.nullable().default(null), awake: z.boolean().default(false), waking: z.boolean().default(false), agentWaking: z.boolean().default(false), vps: z.boolean().default(false), move: z.enum(["moving", "failed"]).nullable().default(null), waiting: z.string().nullable().default(null), restore: cloudRestoreSchema.nullable().default(null), fromCopy: z.boolean().default(false), outOfMemory: z.boolean().default(false), memoryOffer: cloudMemoryOfferSchema.nullable().default(null), pendingDelivery: z.number() }).nullable();
+const threadStatusSchema = z.object({ cloudEnvironmentId: z.string().nullable().optional(), authRequired: z.boolean().default(false), codexHealing: z.boolean().default(false), starting: z.boolean().default(false), sessionId: z.string().nullable(), paused: z.boolean(), failedStart: z.boolean().default(false), model: z.string(), reasoning: reasoningLevelSchema, serviceTier: serviceTierSchema.default("default"), error: z.string().nullable(), reconnecting: z.boolean().default(false), reconnectReason: z.string().optional(), usageLimit: z.boolean().default(false), launchCap: z.boolean().default(false), disk: cloudDiskSchema.nullable().default(null), awake: z.boolean().default(false), waking: z.boolean().default(false), agentWaking: z.boolean().default(false), commandWaiting: z.boolean().default(false), vps: z.boolean().default(false), move: z.enum(["moving", "failed"]).nullable().default(null), waiting: z.string().nullable().default(null), restore: cloudRestoreSchema.nullable().default(null), fromCopy: z.boolean().default(false), outOfMemory: z.boolean().default(false), memoryOffer: cloudMemoryOfferSchema.nullable().default(null), pendingDelivery: z.number(), switchAgent: z.boolean().default(false) }).nullable();
 
 const accountQuery = { queryKey: ["cloudroom-account"], queryFn: async ({ signal }: { signal: AbortSignal }) => {
   const status = await sdk.cloudroom.status(signal);
@@ -314,6 +315,22 @@ export function useOutOfCredits(): boolean {
   return useQuery({ enabled: false, queryKey: accountQuery.queryKey, queryFn: accountQuery.queryFn,
     select: ({ planUsage: usage }: CloudroomStatus) =>
       Boolean(usage && usage.credits !== null && usage.credits >= usage.creditsLimit && !usage.extraCredits) }).data ?? false;
+}
+
+const NO_LOCKED_MODELS: string[] = [];
+const lockedModelsOf = ({ lockedModels }: CloudroomStatus) =>
+  lockedModels?.length ? lockedModels.map((id) => `cloudroom/${id}`) : NO_LOCKED_MODELS;
+/** Cloudroom's models that need a plan or extra credits this account doesn't have, by the ID every agent lists them under
+ *  (docs/scopes/cloudroom-agent.md). The website decides and enforces it. Empty while unknown. Only reads what the app's
+ *  other users of the account loaded. */
+export function useLockedModels(): string[] {
+  return useQuery({ enabled: false, queryKey: accountQuery.queryKey, queryFn: accountQuery.queryFn, select: lockedModelsOf }).data ?? NO_LOCKED_MODELS;
+}
+
+/** Asks the website again, so credits bought a moment ago, here or on another device, count at once. */
+export async function refreshLockedModels(): Promise<string[]> {
+  await fetchWithAppSurface("/api/v1/cloudroom/account/refresh-usage", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  return lockedModelsOf(await appQueryClient.fetchQuery({ queryKey: accountQuery.queryKey, queryFn: accountQuery.queryFn, staleTime: 0 }));
 }
 
 export const threadPublishKey = (threadId: string) => ["cloudroom-thread-publish", threadId];
@@ -510,6 +527,11 @@ export function useCloudroomThread(threadId: string, enabled: boolean) {
   }, refetchInterval: 1500 });
 }
 
+/** Whether a command in this thread waits for the user's computer to take it. Only reads what the open thread loaded. */
+export function useCommandWaiting(threadId = ""): boolean {
+  return useCloudroomThread(threadId, false).data?.commandWaiting ?? false;
+}
+
 const cloudLoginsSchema = z.object({ issues: z.array(z.object({ provider: z.enum(["codex", "claude-code", "acp-cursor", "acp-antigravity"]), threads: z.number(), loops: z.number() })) });
 /** Agents Cloud refused for their login, with the threads and loops waiting on each. A local call; the server reads the
  *  website's loops at most every 15 minutes. */
@@ -630,21 +652,21 @@ export function useSetMacAccess(onSaved?: (access: MacAccessChoice) => void, opt
   });
 }
 
-/** Settings → General → DeepAPI: whether DeepAPI is paid from the account's Cloud Credits (ADR 20261115-235507). The
- *  account cache changes at once and rolls back on failure. */
+/** Settings → General → DeepAPI: whether DeepAPI is paid from the account's Cloud Credits (ADR 20261115-235507), and its
+ *  daily cap. The account cache changes at once and rolls back on failure. `replace` swaps a leaked key for a new one. */
 export function useSetDeepapi() {
   const client = useQueryClient();
   type Account = Awaited<ReturnType<typeof sdk.cloudroom.status>>;
   return useMutation({
     meta: { errorMessage: "Couldn't change DeepAPI." },
-    mutationFn: (enabled: boolean) => sdk.cloudroom.setDeepapi(enabled),
-    onMutate: async (enabled) => {
+    mutationFn: (change: Parameters<typeof sdk.cloudroom.setDeepapi>[0]) => sdk.cloudroom.setDeepapi(change),
+    onMutate: async (change) => {
       await client.cancelQueries({ queryKey: ["cloudroom-account"] });
       const previous = client.getQueryData<Account>(["cloudroom-account"]);
-      if (previous?.deepapi) client.setQueryData<Account>(["cloudroom-account"], { ...previous, deepapi: { ...previous.deepapi, enabled } });
+      if (previous?.deepapi) client.setQueryData<Account>(["cloudroom-account"], { ...previous, deepapi: { ...previous.deepapi, ...change } });
       return { previous };
     },
-    onError: (_error, _enabled, context) => { if (context?.previous) client.setQueryData(["cloudroom-account"], context.previous); },
+    onError: (_error, _change, context) => { if (context?.previous) client.setQueryData(["cloudroom-account"], context.previous); },
     onSettled: () => client.invalidateQueries({ queryKey: ["cloudroom-account"] }),
   });
 }

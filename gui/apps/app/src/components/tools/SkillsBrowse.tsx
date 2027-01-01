@@ -342,6 +342,7 @@ export function RegistrySkillsBrowsePage({
   query,
   leading,
   action,
+  teamShelf,
   onRetry,
   onQueryChange,
   onLoadMore,
@@ -368,6 +369,8 @@ export function RegistrySkillsBrowsePage({
   query: string;
   leading?: ReactNode;
   action?: ReactNode;
+  /** Above the Starter pack: what teammates shared and this person hasn't added. */
+  teamShelf?: ReactNode;
   onRetry?: () => void;
   onQueryChange: (query: string) => void;
   onLoadMore: () => void;
@@ -462,6 +465,7 @@ export function RegistrySkillsBrowsePage({
             </Button>
           </div>
         ) : null}
+        {!isSearching && activeCategory === "All" ? teamShelf : null}
         {!isSearching &&
         activeCategory === "All" &&
         featuredSkills.length > 0 ? (

@@ -65,12 +65,16 @@ const CLAUDE_REASONING_LEVELS = [
 
 // `claude auth status` sees only host-local logins; Cloudroom can also inject
 // a cloud login (ADR 0175), which provider health reports as ready.
+// Ask about Claude only: checking every agent made the signed-out warning seconds late.
 async function hasReadyProviderState(
   room: RoomPluginApi,
   hostId: string,
 ): Promise<boolean> {
   try {
-    const { providers } = await room.sdk.system.providerStates({ hostId });
+    const { providers } = await room.sdk.system.providerStates({
+      hostId,
+      providerId: "claude-code",
+    });
     return providers.some(
       (entry) => entry.providerId === "claude-code" && entry.status === "ready",
     );

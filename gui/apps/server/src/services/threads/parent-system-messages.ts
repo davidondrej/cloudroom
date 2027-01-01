@@ -3,6 +3,7 @@ import {
   getThread,
   hasQueuedThreadNoticeWaitingForTurnEnd,
   isThreadQueueAutoSendPaused,
+  listQueuedThreadMessagesWaitingOnKind,
   requireThreadLifecycleEventApplied,
   type DbQueryConnection,
   type DbTransaction,
@@ -69,6 +70,7 @@ import { dispatchEnvironmentAndHost } from "./dispatch-hooks.js";
 import { captureQueueDeliveryProblem } from "./queue-drain-failure.js";
 import { failureHold } from "./turn-failed.js";
 import {
+  clearQueuedMessageWait,
   createQueuedMessageAutoSendPausedError,
   isQueuedMessageAutoSendPausedError,
 } from "./queue-waits.js";
@@ -97,6 +99,11 @@ export interface ParentSystemMessageTaxonomy {
    * still queue: a queued child report is checked again at delivery (#2255).
    */
   stillAccurate?: () => boolean;
+  /**
+   * Until when a notice that would wake an idle parent waits in its queue, or
+   * undefined to send it now. Asked again right before the row is written.
+   */
+  waitUntil?: () => number | undefined;
   /**
    * Runs once the host accepted the notice, or once it is durably queued.
    * Never for one only sent and not yet acknowledged (#3574).
@@ -564,6 +571,21 @@ async function queueReadyParentSystemMessage(
   return true;
 }
 
+/** Lets the notices that wait for a time go now. True when there were any. */
+function releaseWaitingNotices(
+  deps: LoggedPendingInteractionWorkSessionDeps,
+  threadId: string,
+): boolean {
+  const waiting = listQueuedThreadMessagesWaitingOnKind(deps.db, {
+    kind: "time",
+    threadId,
+  }).filter((row) => row.systemNotice !== null);
+  for (const row of waiting) {
+    clearQueuedMessageWait(deps, { queuedMessageId: row.id, threadId });
+  }
+  return waiting.length > 0;
+}
+
 export async function queueParentSystemMessage(
   deps: LoggedPendingInteractionWorkSessionDeps,
   args: QueueParentSystemMessageArgs,
@@ -597,7 +619,19 @@ export async function queueParentSystemMessage(
     parentThread.id,
   );
   let compacting = isManualCompactionActive(deps, parentThread);
-  let held = behind || compacting;
+  const waits =
+    parentThread.status === "idle" &&
+    !hasPendingInteraction &&
+    !behind &&
+    !compacting &&
+    // A Stop holds it for the user instead (#821).
+    !isThreadQueueAutoSendPaused(deps.db, parentThread.id) &&
+    args.waitUntil?.() !== undefined;
+  // A notice that wakes the parent takes the waiting ones along, oldest first.
+  if (!waits && parentThread.status !== "active") {
+    behind = releaseWaitingNotices(deps, parentThread.id) || behind;
+  }
+  let held = behind || compacting || waits;
   // Delivery throws only before it sends anything, so a notice that hit an
   // offline host or a transient fault stays queued instead of being lost: a
   // reconnect, the idle sweep, or the next turn end retries it (#917).
@@ -661,6 +695,7 @@ export async function queueParentSystemMessage(
     },
   );
   throwIfStale(args, true);
+  const waitUntil = waits ? args.waitUntil?.() : undefined;
   createQueuedThreadMessage(deps.db, deps.hub, {
     threadId: parentThread.id,
     content: args.input,
@@ -671,12 +706,14 @@ export async function queueParentSystemMessage(
     serviceTier: execution.serviceTier,
     // A held repeat of a tell waits for its turn, not the approval (#2671).
     waitingOn:
-      hasPendingInteraction && args.toldRequest === undefined && !behind
-        ? { kind: "interaction" }
-        : host?.status === "disconnected"
-          ? { kind: "host-offline", hostName: host.name }
-          : { kind: "thread-busy" },
-    sendAt: null,
+      waitUntil !== undefined
+        ? { kind: "time" }
+        : hasPendingInteraction && args.toldRequest === undefined && !behind
+          ? { kind: "interaction" }
+          : host?.status === "disconnected"
+            ? { kind: "host-offline", hostName: host.name }
+            : { kind: "thread-busy" },
+    sendAt: waitUntil ?? null,
     payload: { kind: "inline" },
     systemNotice: {
       kind: args.systemMessageKind,
@@ -687,8 +724,11 @@ export async function queueParentSystemMessage(
     },
   });
   args.delivered?.();
+  if (waitUntil !== undefined) return true;
   const current =
-    behind || compacting ? getThread(deps.db, parentThread.id) : null;
+    behind || compacting || waits
+      ? getThread(deps.db, parentThread.id)
+      : null;
   if (
     current !== null &&
     !hasPendingInteraction &&

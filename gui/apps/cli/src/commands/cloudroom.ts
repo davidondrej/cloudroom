@@ -1,16 +1,15 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { chmod, constants, copyFile, cp, link, lstat, mkdir, mkdtemp, open, readdir, readlink, realpath, rename, rm, rmdir, stat, symlink } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, constants, copyFile, cp, link, lstat, mkdir, mkdtemp, readdir, readlink, realpath, rename, rm, rmdir, stat, symlink } from "node:fs/promises";
 import { basename, dirname, join, posix, resolve } from "node:path";
-import { promisify } from "node:util";
+import { gunzipSync } from "node:zlib";
 import { Command } from "commander";
 import type { AutoDeleteDays, CloudEnvironmentChange, CloudVps } from "@cloudroom/sdk";
 import { action } from "../action.js";
 import { createCliRoomSdk } from "../client.js";
 import { resolveContextThreadId } from "../context-env.js";
 import { resolveLocalHostId } from "../daemon.js";
-import { outputJson, requireThreadIdOrSelf, type JsonOutputOptions } from "./helpers.js";
+import { CLOUD_CREDIT_LIMIT, FREE_THREAD_LIMIT, cloudStartWait, outputJson, requireThreadIdOrSelf, type JsonOutputOptions } from "./helpers.js";
 import { VPS_HINT_TIMEOUT_MS, vpsDiskLine } from "./machine.js";
 
 /** VM paths may start with ~ (the agent home); everything else stays literal. */
@@ -27,7 +26,7 @@ const TAR = process.platform === "win32" ? `${process.env.SystemRoot ?? "C:\\Win
 
 // One `&&` step, so a missing path fails here instead of sending an empty archive. A pulled symlink is followed (-H, -h):
 // skipping it also left nothing to unpack (#1454).
-export const WINDOWS_PULL_ARCHIVE = `ls -d -- "$n" >/dev/null && { l=$(find -H "$n" -type l | wc -l); [ "$l" = 0 ] || printf 'Skipped %s symlink(s): Windows tar cannot create them.\\n' "$l" >&2; find -H "$n" ! -type l -print0 | tar -h --null --no-recursion -czf - -T -; }`;
+export const WINDOWS_PULL_ARCHIVE = `ls -d -- "$n" >/dev/null && { l=$(find -H "$n" -type l | wc -l); [ "$l" = 0 ] || printf 'Skipped %s symlink(s): Windows tar cannot create them.\\n' "$l" >&2; find -H "$n" ! -type l -print0 | tar -h --null --no-recursion -cf - -T -; }`;
 
 const THIS_COMPUTER = process.platform === "win32" ? "this PC" : process.platform === "darwin" ? "this Mac" : "this computer";
 const COMPUTER_TITLE = process.platform === "darwin" ? "Mac" : "Computer";
@@ -87,35 +86,134 @@ type VmTarget = { thread?: string };
 const THREAD_OPTION = ["--thread <id>", "Cloud thread whose sandbox to use; required unless you have a cloud VM"] as const;
 
 /** Runs on the VM or sandbox and fails with its error output unless the command succeeds. */
-async function runOnVm(url: string, target: VmTarget, command: string, stdin = Buffer.alloc(0)): Promise<{ stdout: Buffer; stderr: Buffer }> {
+async function runOnVm(url: string, target: VmTarget, command: string, stdin: Buffer = Buffer.alloc(0)): Promise<{ stdout: Buffer; stderr: Buffer }> {
   const result = await createCliRoomSdk(url).cloudroom.runOnVm({ command, stdin: stdin.toString("hex"), threadId: target.thread });
   if (result.truncated) throw new Error("Transfer exceeded the 16 MiB limit.");
   if (result.code !== 0) throw new Error(Buffer.from(result.stderr, "hex").toString().trimEnd() || `VM command failed (${result.code})`);
   return { stdout: Buffer.from(result.stdout, "hex"), stderr: Buffer.from(result.stderr, "hex") };
 }
 
-// Under the app's 16 MiB stdin limit; the app splits each piece again for the sandbox proxy.
-const PUSH_PIECE = 12 * 1024 * 1024;
+// Under the 16 MiB a command may take in or print; the app splits a pushed piece again for the sandbox proxy.
+const PIECE = 12 * 1024 * 1024;
 
-/** Appends `file` to `remote` on the VM piece by piece, so big pushes never sit in memory (feedback #490).
- *  Each piece first truncates to its offset, so a retry never duplicates data. */
-async function uploadFile(url: string, target: VmTarget, file: string, remote: string): Promise<void> {
-  const handle = await open(file);
-  try {
-    const { size } = await handle.stat();
-    for (let offset = 0; offset < size; offset += PUSH_PIECE) {
-      const length = Math.min(PUSH_PIECE, size - offset);
-      const { buffer, bytesRead } = await handle.read(Buffer.alloc(length), 0, length, offset);
-      const piece = buffer.subarray(0, bytesRead);
-      for (let attempt = 1; ; attempt++) {
-        try { await runOnVm(url, target, `mkdir -p ~/.cache/cloudroom && truncate -s ${offset} ${remote} && cat >> ${remote}`, piece); break; }
-        catch (error) { if (attempt === 3) throw error; }
-      }
-      if (size > PUSH_PIECE) process.stderr.write(`Sent ${Math.round((offset + bytesRead) / 2 ** 20)} of ${Math.round(size / 2 ** 20)} MiB\n`);
-    }
-  } finally {
-    await handle.close();
+/** Moves one piece, up to three times. */
+async function retried<T>(move: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try { return await move(); }
+    catch (error) { if (attempt === 3) throw error; }
   }
+}
+
+/** Streams `from` as a gzipped tar directly to `remote` on the VM piece by piece, so big pushes never sit in memory
+ *  or stage archives in the OS temp folder (feedback #490, #6074). Each piece first truncates to its offset, so a
+ *  retry never duplicates data. Calls `onUpload` before the first remote write so callers know whether to clean up. */
+async function uploadTar(url: string, target: VmTarget, from: string, remote: string, onUpload: () => void): Promise<void> {
+  const tar = spawn(TAR, ["--no-xattrs", "-czf", "-", "-C", dirname(from), "--", basename(from)], {
+    stdio: ["ignore", "pipe", "pipe"],
+    env: { ...process.env, COPYFILE_DISABLE: "1" },
+  });
+  const stderrChunks: Buffer[] = [];
+  let stderrBytes = 0;
+  tar.stderr.on("data", (chunk: Buffer) => {
+    if (stderrBytes >= 65_536) return;
+    const slice = chunk.subarray(0, 65_536 - stderrBytes);
+    stderrChunks.push(slice);
+    stderrBytes += slice.length;
+  });
+  let tarExited = false;
+  const tarDone = new Promise<void>((resolve, reject) => {
+    tar.on("error", (error) => { tarExited = true; reject(error); });
+    tar.on("close", (code, signal) => {
+      tarExited = true;
+      if (code === 0) resolve();
+      else reject(new Error(Buffer.concat(stderrChunks).toString().trimEnd() || `tar failed (${signal ?? code})`));
+    });
+  });
+  tarDone.catch(() => {});
+
+  let pending: Buffer[] = [];
+  let buffered = 0;
+  let offset = 0;
+  const sendPiece = async (piece: Buffer, more: boolean) => {
+    onUpload();
+    await retried(() => runOnVm(url, target, `mkdir -p ~/.cache/cloudroom && truncate -s ${offset} ${remote} && cat >> ${remote}`, piece));
+    offset += piece.length;
+    if (more || offset > piece.length) process.stderr.write(`Sent ${Math.round(offset / 2 ** 20)} MiB\n`);
+  };
+  try {
+    for await (const raw of tar.stdout) {
+      let chunk = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+      while (buffered + chunk.length > PIECE) {
+        const need = PIECE - buffered;
+        pending.push(chunk.subarray(0, need));
+        const piece = Buffer.concat(pending, PIECE);
+        pending = [];
+        buffered = 0;
+        chunk = chunk.subarray(need);
+        await sendPiece(piece, true);
+      }
+      if (chunk.length > 0) {
+        pending.push(chunk);
+        buffered += chunk.length;
+      }
+    }
+    await tarDone;
+    if (buffered > 0) await sendPiece(Buffer.concat(pending, buffered), false);
+  } catch (error) {
+    tar.stdout.destroy();
+    if (!tarExited) tar.kill();
+    await tarDone.catch(() => {});
+    throw error;
+  }
+}
+
+/** Streams the tar that `pack` prints on the VM piece by piece, so big pulls never sit in memory or stage archives in
+ *  the OS temp folder (#6074). The first piece comes with the answer, so a small pull takes one request; the rest waits
+ *  in the VM's /tmp. Each piece is gzipped, not the whole tar: gzipping a big one outlasts the 100 s a proxy waits. */
+async function startPull(url: string, target: VmTarget, pack: string): Promise<{ stderr: Buffer; stream: AsyncIterable<Buffer>; close: () => Promise<void> }> {
+  const rest = `/tmp/cloudroom-pull-${randomUUID()}.tar`;
+  let cleaned = false;
+  const close = async () => {
+    if (cleaned) return;
+    cleaned = true;
+    await runOnVm(url, target, `rm -f ${rest}`).catch(() => {});
+  };
+  let first: { stdout: Buffer; stderr: Buffer };
+  let size: number;
+  let head: Buffer;
+  try {
+    first = await runOnVm(url, target, `set -o pipefail; { ${pack}; } | { head -c ${PIECE} | gzip -1; cat > ${rest}; } && wc -c < ${rest} >&2 && { [ -s ${rest} ] || rm ${rest}; }`);
+    const rawSize = lastLine(first.stderr).trim();
+    size = /^\d+$/.test(rawSize) ? Number(rawSize) : Number.NaN;
+    if (size === 0) cleaned = true;
+    if (!Number.isSafeInteger(size) || size < 0) throw new Error("Could not unpack the copied files.");
+    head = gunzipSync(first.stdout, { maxOutputLength: PIECE });
+  } catch (error) {
+    await close();
+    throw error;
+  }
+  const headLength = head.length;
+  let firstPiece: Buffer | null = head;
+  async function* stream(): AsyncGenerator<Buffer> {
+    try {
+      if (firstPiece !== null) {
+        const piece = firstPiece;
+        firstPiece = null;
+        yield piece;
+      }
+      for (let offset = 0; offset < size; offset += PIECE) {
+        const piece = await retried(async () =>
+          gunzipSync((await runOnVm(url, target, `set -o pipefail; dd bs=${PIECE} skip=${offset / PIECE} count=1 iflag=fullblock status=none < ${rest} | gzip -1`)).stdout, { maxOutputLength: PIECE }),
+        );
+        if (piece.length === 0) throw new Error("Could not unpack the copied files.");
+        yield piece;
+        process.stderr.write(`Received ${Math.round((headLength + offset + piece.length) / 2 ** 20)} of ${Math.round((headLength + size) / 2 ** 20)} MiB\n`);
+      }
+    } finally {
+      await close();
+    }
+  }
+  return { stderr: first.stderr, stream: stream(), close };
 }
 
 /** A pulled copy's name in a folder: the VM path's last part, or null for `.`, `..`, and `~`, which only the VM can name. */
@@ -137,19 +235,83 @@ async function discard(staging: string): Promise<void> {
   });
 }
 
+/** Pipes tar bytes straight into `tar -xf - -C staging` without touching the OS temp folder. */
+async function unpackTar(archive: Uint8Array | AsyncIterable<Uint8Array>, staging: string): Promise<void> {
+  const tar = spawn(TAR, ["-xf", "-", "-C", staging], { stdio: ["pipe", "inherit", "inherit"] });
+  let tarExited = false;
+  let stdinClosed = false;
+  let stdinError: Error | null = null;
+  const tarDone = new Promise<void>((resolve, reject) => {
+    tar.on("error", (error) => { tarExited = true; reject(error); });
+    tar.on("close", (code) => {
+      tarExited = true;
+      if (code === 0) resolve();
+      else reject(new Error("Could not unpack the copied files."));
+    });
+  });
+  tarDone.catch(() => {});
+  tar.stdin.on("close", () => { stdinClosed = true; });
+  tar.stdin.on("error", (error: NodeJS.ErrnoException) => {
+    if (error.code === "EPIPE" || error.code === "ERR_STREAM_DESTROYED") { stdinClosed = true; return; }
+    stdinError ??= error;
+  });
+
+  const writeChunk = (chunk: Uint8Array): Promise<boolean> => {
+    if (tarExited || stdinClosed || stdinError || tar.stdin.destroyed || tar.stdin.writableEnded) return Promise.resolve(false);
+    return new Promise<boolean>((resolve, reject) => {
+      let settled = false;
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        tar.stdin.off("drain", onDrain);
+        tar.stdin.off("close", onClose);
+        tar.stdin.off("error", onError);
+        tar.off("close", onClose);
+        tar.off("error", onClose);
+        fn();
+      };
+      const onDrain = () => finish(() => resolve(true));
+      const onClose = () => finish(() => resolve(false));
+      const onError = (error: NodeJS.ErrnoException) =>
+        finish(() => (error.code === "EPIPE" || error.code === "ERR_STREAM_DESTROYED" ? resolve(false) : reject(error)));
+      tar.stdin.on("drain", onDrain);
+      tar.stdin.on("close", onClose);
+      tar.stdin.on("error", onError);
+      tar.on("close", onClose);
+      tar.on("error", onClose);
+      if (tar.stdin.write(chunk)) finish(() => resolve(true));
+    });
+  };
+
+  try {
+    if (archive instanceof Uint8Array) {
+      await writeChunk(archive);
+    } else {
+      for await (const chunk of archive) {
+        if (tarExited || stdinClosed || stdinError) break;
+        if (!(await writeChunk(chunk))) break;
+      }
+    }
+    if (!tar.stdin.destroyed && !tar.stdin.writableEnded) tar.stdin.end();
+  } catch (error) {
+    tar.stdin.destroy();
+    if (!tarExited) tar.kill();
+    await tarDone.catch(() => {});
+    throw error;
+  }
+  await tarDone;
+  if (stdinError) throw stdinError;
+}
+
 /** Unpacks a pulled archive in a temp folder and places only its one item, so the VM can't add other files. `inside`:
  *  into the `target` folder, under a name chosen here; else at `target`, a new name. Returns where the copy landed.
  *  Into a folder it is like `cp -R`: a folder merges with one of the same name (which keeps its own mode),
  *  a file or symlink replaces what is there, and a type clash is refused. A symlink at `to` is replaced, never followed. */
-export async function placePull(archive: Buffer, source: string, target: string, inside: boolean): Promise<string> {
+export async function placePull(archive: Uint8Array | AsyncIterable<Uint8Array>, source: string, target: string, inside: boolean): Promise<string> {
   const taken = (path: string) => new Error(`${path} already exists; nothing was copied.`);
   const staging = await mkdtemp(join(await realpath(inside ? target : dirname(target)), ".cloudroom-"));
   try {
-    await new Promise<void>((resolve, reject) => {
-      const tar = spawn(TAR, ["-xzf", "-", "-C", staging], { stdio: ["pipe", "inherit", "inherit"] });
-      tar.on("error", reject).on("close", (code) => code === 0 ? resolve() : reject(new Error("Could not unpack the copied files.")));
-      tar.stdin.end(archive);
-    });
+    await unpackTar(archive, staging);
     const [entry, ...rest] = await readdir(staging);
     if (!entry || rest.length) throw new Error("Could not unpack the copied files.");
     const copy = join(staging, entry);
@@ -205,34 +367,34 @@ export function registerVmCommands(program: Command, getUrl: () => string): void
       const inside = endsWithSeparator(target) || await stat(target).then((s) => s.isDirectory(), () => false);
       const taken = new Error(`${target} already exists; nothing was copied.`);
       if (!inside && await lstat(target).then(() => true, () => false)) throw taken;
-      const { stdout: archive, stderr } = await runOnVm(getUrl(), options, `p=${quote(source)}; case $p in */) [ -L "\${p%/}" ] && p=$p.;; esac; case $(basename -- "$p") in .|..) p=$(cd -P -- "$p" >/dev/null && pwd -P) || exit 1;; esac; `
-        + `n=$(basename -- "$p"); cd -- "$(dirname -- "$p")" && ${process.platform === "win32" ? WINDOWS_PULL_ARCHIVE : `tar -czf - -- "$n"`} && printf '%s\\n' "$n" >&2`);
-      if (process.platform === "win32") process.stderr.write(stderr.toString().trim().split("\n").slice(0, -1).map((line) => `${line}\n`).join(""));
-      await mkdir(inside ? target : dirname(target), { recursive: true });
-      console.log(JSON.stringify({ copied: source, to: await placePull(archive, source, target, inside) }));
+      const pull = await startPull(getUrl(), options, `p=${quote(source)}; case $p in */) [ -L "\${p%/}" ] && p=$p.;; esac; case $(basename -- "$p") in .|..) p=$(cd -P -- "$p" >/dev/null && pwd -P) || exit 1;; esac; `
+        + `n=$(basename -- "$p"); cd -- "$(dirname -- "$p")" && ${process.platform === "win32" ? WINDOWS_PULL_ARCHIVE : `tar -cf - -- "$n"`}`);
+      try {
+        if (process.platform === "win32") process.stderr.write(pull.stderr.toString().trim().split("\n").slice(0, -1).map((line) => `${line}\n`).join(""));
+        await mkdir(inside ? target : dirname(target), { recursive: true });
+        console.log(JSON.stringify({ copied: source, to: await placePull(pull.stream, source, target, inside) }));
+      } finally {
+        await pull.close();
+      }
     }));
   vm.command("push <local-path> [vm-path]").description(`Copy a file or folder from ${THIS_COMPUTER} to the VM or sandbox, like cp: into an existing folder or a path ending in / (default: agent home), else under that new name, which must not exist yet.`)
     .option(...THREAD_OPTION)
     .action(action(async (source: string, target = "~", options: VmTarget = {}) => {
       const linked = source.endsWith("/") && await lstat(source.replace(/\/+$/, "")).then((s) => s.isSymbolicLink(), () => false);
       const from = linked || [".", ".."].includes(basename(source)) ? await realpath(source) : source;
-      const local = await mkdtemp(join(tmpdir(), "room-push-"));
-      const archive = join(local, "push.tgz");
       const remote = `~/.cache/cloudroom/push-${randomUUID()}.tgz`;
+      let uploaded = false;
       let to: string;
       try {
-        await promisify(execFile)(TAR, ["--no-xattrs", "-czf", archive, "-C", dirname(from), "--", basename(from)], { env: { ...process.env, COPYFILE_DISABLE: "1" } });
-        await uploadFile(getUrl(), options, archive, remote);
+        await uploadTar(getUrl(), options, from, remote, () => { uploaded = true; });
         to = lastLine((await runOnVm(getUrl(), options, `f=${remote}; d=${quote(target)}; n=${literal(basename(from))}; p=$(dirname -- "$d"); mkdir -p -- "${target.endsWith("/") ? "$d" : "$p"}" || exit 1; `
           + `used() { [ -e "$d" ] || [ -L "$d" ] && printf 'VM path %s already exists; nothing was copied.\\n' "$d" >&2; }; `
           + `if [ -d "$d" ]; then x=$d; to=\${d%/}/$n; else used && exit 1; x=$(mktemp -d "$p/.cloudroom.XXXXXX"); trap 'rm -rf "$x"; exit 1' 1 2 15; to=$d; fi; `
           + `tar -xzf "$f" -C "$x"; s=$?; [ "$x" = "$d" ] || { [ $s = 0 ] && ! used && mv -- "$x/$n" "$d" || s=1; rm -rf "$x"; }; `
           + `rm -f -- "$f"; [ $s != 0 ] || printf '%s\\n' "$to"; exit $s`)).stdout);
       } catch (error) {
-        await runOnVm(getUrl(), options, `rm -f -- ${remote}`).catch(() => {});
+        if (uploaded) await runOnVm(getUrl(), options, `rm -f -- ${remote}`).catch(() => {});
         throw error;
-      } finally {
-        await rm(local, { recursive: true, force: true });
       }
       console.log(JSON.stringify({ copied: source, to }));
     }));
@@ -257,10 +419,11 @@ export function registerImportCommands(program: Command, getUrl: () => string): 
     ["antigravity", "acp-antigravity", "Antigravity"],
     ["opencode", "acp-opencode", "OpenCode"],
     ["cursor", "acp-cursor", "Cursor"],
+    ["grok", "acp-grok", "Grok Build"],
     ["t3code", "t3code", "T3 Code"],
     ["conductor", "conductor", "Conductor"],
   ] as const) {
-    const textOnly = harness === "acp-hermes-agent" || harness === "acp-antigravity" || harness === "acp-cursor";
+    const textOnly = harness === "acp-hermes-agent" || harness === "acp-antigravity" || harness === "acp-cursor" || harness === "acp-grok";
     const sub = group.command(command).description(`Copy recent ${app} chats from ${THIS_COMPUTER} into idle Local threads with their messages.${textOnly ? " Text only: the agent reads the old messages instead of resuming the session." : harness === "t3code" || harness === "conductor" ? " Claude Code and Codex chats keep their memory; chats from other agents come over as text." : ""}${harness === "conductor" ? " --path imports every chat in a Conductor Cloud export (its unzipped folder or the .zip)." : ""} Sends no prompts; ${app} is never changed.`)
       .option("--days <days>", "Only chats active in the last N days", "30")
       .option("--id <id>", "Only this chat, by the ID --dry-run prints. Repeat for more. Ignores --days", (id: string, ids: string[]) => [...ids, id], [] as string[])
@@ -375,6 +538,10 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
       createCliRoomSdk(getUrl(), VPS_HINT_TIMEOUT_MS).cloudroom.vps().then((found) => (found.connected ? found : null), () => null),
     ]);
     if (!outputJson(options, { ...status, vps })) console.log(`${status.account?.email ?? "Signed out"}\n${status.signingIn ? "Waiting for browser confirmation" : status.ready ? "Cloud connected" : status.error ?? "Cloud unavailable"}${status.signInError ? `\n${status.signInError}` : ""}${status.previews?.explained && status.previews.state === "offline" && status.previews.message ? `\n${COMPUTER_TITLE} access and previews can't connect: ${status.previews.message}` : ""}${vps ? `\n${vpsDiskLine(vps)}` : ""}`);
+    if (!options.json) {
+      if (status.cloudLimit?.kind === "threads") console.log(FREE_THREAD_LIMIT);
+      else if (status.cloudLimit?.kind === "credits") console.log(CLOUD_CREDIT_LIMIT);
+    }
   }));
   group.command("check").description(`Make ${COMPUTER_TITLE} access and previews check their connection to Cloudroom now`).option("--json", "Print JSON").action(action(async (options: JsonOutputOptions) => {
     await createCliRoomSdk(getUrl()).cloudroom.checkPreviews();
@@ -659,8 +826,11 @@ export function registerCloudCommands(program: Command, getUrl: () => string): v
       if (!outputJson(options, share)) console.log(share ? share.url : "Not shared.");
     }));
   group.command("retry-start <thread-id>").description("Explicitly retry a rejected cloud start with its saved prompt").option("--json", "Print JSON").action(action(async (threadId: string, options: JsonOutputOptions) => {
-    await createCliRoomSdk(getUrl()).cloudroom.retryStart(threadId);
-    if (!outputJson(options, { ok: true })) console.log("Cloud start retried with the original request ID.");
+    const cloud = createCliRoomSdk(getUrl()).cloudroom;
+    await cloud.retryStart(threadId);
+    if (outputJson(options, { ok: true })) return;
+    const status = await cloud.threadStatus(threadId, AbortSignal.timeout(5_000)).catch(() => null);
+    console.log(cloudStartWait(status) ?? "Cloud start retried with the original request ID.");
   }));
   group.command("clear-disk <thread-id>").description("Free a full Cloud disk: deletes package caches and Git-ignored node_modules, dist, .next and other build folders. Code, .env files and chats stay").option("--json", "Print JSON").action(action(async (threadId: string, options: JsonOutputOptions) => {
     const result = await createCliRoomSdk(getUrl()).cloudroom.clearDisk(threadId);

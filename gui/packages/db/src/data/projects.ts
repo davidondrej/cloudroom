@@ -8,6 +8,7 @@ import type {
 import type { DbNotifier } from "../notifier.js";
 import { createProjectId, createProjectSourceId } from "../ids.js";
 import { projects, projectSources } from "../schema.js";
+import { setMcpScope } from "./app-settings.js";
 import { hostPathEquals } from "./host-path-sql.js";
 import { executeNeighborReorder } from "./neighbor-reorder.js";
 import { createOrderKeyAfter, createOrderKeyBetween } from "./order-keys.js";
@@ -444,6 +445,7 @@ export function deleteProject(
     return false;
   }
   deleteWhere(db, projects, eq(projects.id, id));
+  setMcpScope(db, id, null);
   notifier.notifyProject(id, ["project-deleted"]);
   return true;
 }

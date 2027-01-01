@@ -20,6 +20,7 @@ import {
   reasoningLevelSchema,
   THREAD_HARNESS_SWITCH_OPERATION,
   THREAD_MODEL_SELECTION_OPERATION,
+  threadScope,
   type CallerExecutionInputSource,
   type NeverStopBridge,
   type PromptInput,
@@ -29,12 +30,13 @@ import {
 import type { PluginTurnFailedEvent } from "@cloudroom/plugin-sdk";
 import { ApiError } from "../../errors.js";
 import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
-import { isCloudThread } from "../cloudroom/commands.js";
+import { cloudroom, isCloudThread } from "../cloudroom/commands.js";
 import { binding } from "../cloudroom/store.js";
 import { emitPluginTurnFailed } from "../plugins/plugin-thread-events.js";
 import { queueChildThreadContinuedNotificationBestEffort } from "./child-thread-notifications.js";
+import { firstMessageFailure } from "./first-message.js";
 import { requestQueuedMessageDispatch } from "./queued-message-dispatch.js";
-import { getLastExecutionOptions } from "./thread-events.js";
+import { appendSystemErrorEvent, getLastExecutionOptions } from "./thread-events.js";
 import { resolveExistingThreadPermissionMode } from "./thread-execution-plan.js";
 import { switchThreadHarness } from "./thread-harness-switch.js";
 import { buildTurnFailedEvent, loadFailedTurn } from "./turn-failed.js";
@@ -222,6 +224,16 @@ export function isNeverStopInFlight(threadId: string): boolean {
   return neverStopInFlight.has(threadId);
 }
 
+/** The switch is over, so the app shows the thread's own status again (`shownStatus`). */
+function endNeverStopBridge(
+  deps: Pick<LoggedPendingInteractionWorkSessionDeps, "hub">,
+  threadId: string,
+): void {
+  neverStopInFlight.delete(threadId);
+  neverStopCancelled.delete(threadId);
+  deps.hub.notifyThread(threadId, ["status-changed"]);
+}
+
 /** Cancels any in-flight Never Stop bridge when the user explicitly presses Stop. */
 export function cancelNeverStopBridge(threadId: string): void {
   if (neverStopInFlight.has(threadId)) neverStopCancelled.add(threadId);
@@ -275,6 +287,7 @@ export function getActiveNeverStopBridge(
       if (
         bridge &&
         bridge.kind === "bridge" &&
+        !bridge.firstFailure &&
         bridge.toProvider === thread.providerId
       ) {
         return swappedModel ? { ...bridge, toModel: swappedModel } : bridge;
@@ -486,8 +499,8 @@ async function recoverFromBridgeFailure(
     error?: unknown;
   },
 ): Promise<void> {
-  neverStopInFlight.delete(args.threadId);
   if (args.requestKey) markSkippedRequest(args.requestKey);
+  endNeverStopBridge(deps, args.threadId);
   deps.logger.warn(
     { err: args.error, threadId: args.threadId, reason: args.reason },
     "Never Stop bridge unavailable; falling back to normal retry",
@@ -498,9 +511,11 @@ async function recoverFromBridgeFailure(
     return;
   }
 
+  const { firstFailure } = args.bridge;
   // Still on the original limited agent: re-emit turn.failed so provider-retry schedules its standard wait retry.
   if (current.providerId === args.bridge.fromProvider && current.status === "error") {
-    emitPluginTurnFailed(args.threadId);
+    // Core retries Cloud turns itself, except after a plan limit.
+    if (!firstFailure || !isCloudThread(current)) emitPluginTurnFailed(args.threadId);
     return;
   }
 
@@ -511,6 +526,21 @@ async function recoverFromBridgeFailure(
     current.status !== "active" &&
     current.status !== "starting"
   ) {
+    // A first message stays with its new agent. A resend that never became a turn left no error to show.
+    if (firstFailure) {
+      const last = loadFailedTurn(deps.db, args.threadId)?.request.requestId;
+      if (args.requestKey === `${args.threadId}:${last}`) {
+        appendSystemErrorEvent(deps, {
+          threadId: args.threadId,
+          environmentId: current.environmentId,
+          code: "first_message_fallback_failed",
+          message: "DeepSeek couldn't start either",
+          detail: args.reason,
+          scope: threadScope(),
+        });
+      }
+      return;
+    }
     try {
       await switchThreadHarness(
         deps,
@@ -547,7 +577,8 @@ export function handleNeverStopTurnFailed(
   const thread = getThread(deps.db, threadId);
   if (
     !thread ||
-    thread.status !== "error" ||
+    // Cloud also shows a failed turn's error on an idle thread.
+    (thread.status !== "error" && !(isCloudThread(thread) && thread.status === "idle")) ||
     thread.archivedAt !== null ||
     thread.deletedAt !== null
   ) {
@@ -579,20 +610,19 @@ export function handleNeverStopTurnFailed(
   if (neverStopSkippedRequests.has(requestKey)) return;
 
   const settings = getAppSettings(deps.db);
-  if (!settings.neverStopEnabled) return;
-
   const failed = loadFailedTurn(deps.db, threadId);
   const failedSequence = failed?.requestSequence ?? null;
   const errorText = readFailureErrorText(deps.db, threadId, failedSequence ?? 0);
-  const decision = decideNeverStopFailover({
-    enabled: settings.neverStopEnabled,
+  const backupLoginEnabled = isBackupLoginEnabledForProvider(
+    deps.db,
+    thread.providerId,
+  );
+  const limit = decideNeverStopFailover({
+    enabled: settings.neverStopEnabled && thread.status === "error",
     fallbackModel: settings.neverStopModel,
     providerId: thread.providerId,
     originPluginId: thread.originPluginId,
-    backupLoginEnabled: isBackupLoginEnabledForProvider(
-      deps.db,
-      thread.providerId,
-    ),
+    backupLoginEnabled,
     failure,
     alreadyBridgedInWindow: hitLimitImmediatelyAfterReturn(
       deps.db,
@@ -602,7 +632,27 @@ export function handleNeverStopTurnFailed(
     now: Date.now(),
     errorText,
   });
-  if (decision.kind !== "bridge") return;
+  // The first message to every agent gets an answer, whatever stopped the agent.
+  const firstFailure =
+    limit.kind !== "bridge" &&
+    settings.firstMessageFallback &&
+    failed !== null &&
+    (chosenStopSequence(threadId) ?? 0) < failed.requestSequence &&
+    !EXCLUDED_PROVIDERS.has(thread.providerId) &&
+    !settings.hiddenProviderIds.includes(NEVER_STOP_PROVIDER_ID) &&
+    !(backupLoginEnabled && failure.errorInfo?.category === "rate-limit")
+      ? firstMessageFailure(deps.db, thread, failed, failure)
+      : null;
+  if (limit.kind !== "bridge" && !firstFailure) return;
+  const decision =
+    limit.kind === "bridge"
+      ? limit
+      : {
+          targetProvider: NEVER_STOP_PROVIDER_ID,
+          targetModel: NEVER_STOP_DEFAULT_MODEL,
+          resetsAtMs: null,
+          limitLabel: null,
+        };
 
   // Verify Local Cloudroom Agent readiness synchronously before claiming the failure from provider-retry.
   if (!isCloudThread(thread)) {
@@ -636,11 +686,13 @@ export function handleNeverStopTurnFailed(
     toModel: decision.targetModel,
     resetsAtMs: decision.resetsAtMs,
     limitLabel: decision.limitLabel,
+    ...(firstFailure ? { firstFailure } : {}),
     bridgedAt: Date.now(),
   };
 
   neverStopCancelled.delete(threadId);
   neverStopInFlight.add(threadId);
+  deps.hub.notifyThread(threadId, ["status-changed"]);
   const originalProviderId = thread.providerId;
   const stopSeqAtStart = chosenStopSequence(threadId);
   const stoppedSince = () => {
@@ -653,39 +705,47 @@ export function handleNeverStopTurnFailed(
     );
   };
 
-  void switchThreadHarness(
-    deps,
-    threadId,
-    { providerId: decision.targetProvider, model: decision.targetModel },
-    {
-      resend: true,
-      neverStop: bridge,
-      isCancelled: stoppedSince,
-      beforeSwitch: (current) => {
-        if (
-          stoppedSince() ||
-          current.status !== "error" ||
-          current.providerId !== originalProviderId ||
-          (failedSequence !== null &&
-            loadFailedTurn(deps.db, threadId)?.requestSequence !== failedSequence)
-        ) {
-          throw new ApiError(
-            409,
-            "never_stop_stale",
-            "Thread moved on before Never Stop could bridge it.",
-          );
-        }
+  const bridgeNow = () =>
+    switchThreadHarness(
+      deps,
+      threadId,
+      { providerId: decision.targetProvider, model: decision.targetModel },
+      {
+        resend: true,
+        neverStop: bridge,
+        isCancelled: stoppedSince,
+        beforeSwitch: (current) => {
+          if (
+            stoppedSince() ||
+            current.status !== thread.status ||
+            current.providerId !== originalProviderId ||
+            (failedSequence !== null &&
+              loadFailedTurn(deps.db, threadId)?.requestSequence !== failedSequence)
+          ) {
+            throw new ApiError(
+              409,
+              "never_stop_stale",
+              "Thread moved on before Never Stop could bridge it.",
+            );
+          }
+        },
       },
-    },
-  )
+    );
+  const switched = firstFailure
+    ? cloudroom(deps)
+        .sandboxes.firstMessageFallback()
+        .then((allowed) => {
+          if (!allowed) throw new Error("The website is out of reach or said no");
+          return bridgeNow();
+        })
+    : bridgeNow();
+  void switched
     .then(async (result) => {
       if (stoppedSince()) {
-        neverStopInFlight.delete(threadId);
-        neverStopCancelled.delete(threadId);
+        endNeverStopBridge(deps, threadId);
         return;
       }
       if (result?.delivery === "failed") {
-        neverStopCancelled.delete(threadId);
         await recoverFromBridgeFailure(deps, {
           threadId,
           bridge,
@@ -694,8 +754,7 @@ export function handleNeverStopTurnFailed(
         });
         return;
       }
-      neverStopInFlight.delete(threadId);
-      neverStopCancelled.delete(threadId);
+      endNeverStopBridge(deps, threadId);
       const updated = getThread(deps.db, threadId);
       if (updated && updated.parentThreadId !== null) {
         queueChildThreadContinuedNotificationBestEffort(
@@ -706,13 +765,11 @@ export function handleNeverStopTurnFailed(
       }
     })
     .catch(async (error: unknown) => {
-      const wasStopped = stoppedSince();
-      neverStopCancelled.delete(threadId);
       if (
-        wasStopped ||
+        stoppedSince() ||
         (error instanceof ApiError && error.body.code === "never_stop_stale")
       ) {
-        neverStopInFlight.delete(threadId);
+        endNeverStopBridge(deps, threadId);
         return;
       }
       await recoverFromBridgeFailure(deps, {

@@ -26,18 +26,24 @@ host, and the command resolves the thread's host automatically.
    thread (or with the same `--host`) so the share is cleaned up. Use
    `room-cli connect shares [--host <name-or-id>]` to inspect that host's shares.
 
-Server-host shares use `https://<server-label>--<port>.<base-domain>` through
-the server tunnel. Other enrolled hosts use
-`https://<machine-label>--<port>.<base-domain>` through their daemon. If a
-machine was not enrolled through Connect, expose fails with instructions to
+If a machine was not enrolled through Connect, expose fails with instructions to
 remove and re-add it under Settings > Machines.
+
+## Link names
+
+- The link says what it opens, like `https://todo-list-app.cloudroom.run`.
+- The name comes from the page's title and folder.
+- Start the server first, so there is a page to name.
+- The app keeps its name, on another port or after a restart.
+- To pick a name yourself, add `--name todo-list-app`. Use 2 or more words with dashes.
+- The port's own address, `https://<label>--<port>.<base-domain>`, works too.
 
 ## Apps that build absolute URLs
 
-- The app sees `Host: 127.0.0.1:<port>` and `X-Forwarded-Proto: https`.
-- A same-site `Origin` arrives as `http://127.0.0.1:<port>`.
+- The app sees `Host: localhost:<port>` and `X-Forwarded-Proto: https`.
+- A same-site `Origin` arrives as `http://localhost:<port>`, so Vite and Next.js need no setup.
 - No `X-Forwarded-Host` arrives.
-- So Rails redirects to `https://127.0.0.1:<port>` and fails CSRF on form posts.
+- So Rails redirects to `https://localhost:<port>` and fails CSRF on form posts.
 - Fix it in the app, in development only.
 - Set `SHARE_URL` to the URL from `room-cli connect shares`.
 - The `https` check leaves local browsing unchanged.

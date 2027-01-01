@@ -18,6 +18,11 @@ const NAME = "streamer-mode";
 const MARK = "data-streamer-mode-hide";
 const IGNORE = "[data-streamer-mode-ignore]";
 const HOVER = "data-streamer-mode-hover";
+/** What the mask can't read, so it is covered whole until a click shows it. The app's own icons are pictures too, so one
+ *  that holds the user's content is marked. */
+const MEDIA = `iframe,video,img[${MARK}]`;
+const SHOWN = "data-streamer-mode-shown";
+const COVERED = `:where(${MEDIA}):not([${SHOWN}])`;
 /** Text the system or a field draws, so the mask can't draw over it. */
 const ATTRS = ["title", "placeholder"];
 const LABELS: Record<string, readonly string[]> = {
@@ -31,6 +36,17 @@ const BACKGROUND = ["image", "position", "size", "repeat", "attachment", "origin
 const EDITOR = '[contenteditable]:not([contenteditable="false"])';
 const EDITABLE = `input,textarea,select,${EDITOR}`;
 const CONTROL = 'a[href],button,summary,label,[role="button"],[role="menuitem"],[role="option"],[role="tab"],[role="link"]';
+
+/** A cover: the faint fill, with the words that fit. A picture can't hold an element, so it is a background image. */
+const cover = (name: string): string =>
+  `url("data:image/svg+xml,${encodeURIComponent(
+    `<svg xmlns="http://www.w3.org/2000/svg"><style>text{font:500 12px system-ui,sans-serif;fill:#888;text-anchor:middle;dominant-baseline:central}` +
+      `.b,.c{display:none}@media(min-width:52px){.a{display:none}.b{display:block}}@media(min-width:150px){.b{display:none}.c{display:block}}` +
+      // In a page-long picture the words sit near the top, where they are seen.
+      `@media(min-height:1400px){text{transform:translateY(calc(300px - 50%))}}</style><rect width="100%" height="100%" fill="#888" fill-opacity=".14"/>` +
+      ["•••", name, `${name} · Click to show`].map((words, index) => `<text class="${"abc"[index]}" x="50%" y="50%">${words}</text>`).join("") +
+      `</svg>`,
+  )}")`;
 
 type Block = Element | ShadowRoot;
 interface Hit {
@@ -56,6 +72,10 @@ let onShadowRoot: ((root: ShadowRoot) => void) | null = null;
 
 /** Starts following the Streamer mode switch. Called once, before the app draws. */
 export function installStreamerModeMask(): void {
+  // For plugins, which can't import the switch: a notification names nothing while this is set.
+  const flag = () => document.documentElement.toggleAttribute("data-streamer-mode", isStreamerModeOn());
+  subscribeStreamerMode(flag);
+  flag();
   if (typeof Highlight === "undefined" || typeof CSS === "undefined" || !CSS.highlights) return;
   const attachShadow = Element.prototype.attachShadow;
   Element.prototype.attachShadow = function (init) {
@@ -85,7 +105,15 @@ function startMask(mine: RegExp | null): () => void {
   sheet.replaceSync(
     `::highlight(${NAME}){color:transparent;-webkit-text-fill-color:transparent;text-shadow:none}` +
       // A selection with no text color of its own keeps the color under it, so hidden text stays hidden when selected.
-      `::selection{background-color:var(--text-selection,Highlight)}[${HOVER}]{cursor:pointer!important}`,
+      `::selection{background-color:var(--text-selection,Highlight)}[${HOVER}]{cursor:pointer!important}` +
+      // The picture itself moves out of its own box, which keeps its size and shows the cover.
+      `${COVERED}{color:transparent!important;object-fit:fill!important;object-position:-9999px 0!important;-webkit-user-drag:none;background:${cover("Picture")} 0 0/100% 100% no-repeat!important}` +
+      // A playing GIF is drawn on top of its picture.
+      `${COVERED}~[data-over-picture]{display:none!important}` +
+      `video:not([${SHOWN}]){background-image:${cover("Video")}!important}` +
+      // A frame would keep its clicks, so they go through to the element around it. One that hasn't told its height yet gets some.
+      `iframe:not([${SHOWN}]){background-image:${cover("Preview")}!important;content-visibility:hidden!important;pointer-events:none!important;min-height:80px!important}` +
+      `@supports not (content-visibility:hidden){iframe:not([${SHOWN}]){visibility:hidden!important}}`,
   );
   const roots = new Set<Document | ShadowRoot>();
   const hits = new Map<Block, Hit[]>();
@@ -100,6 +128,8 @@ function startMask(mine: RegExp | null): () => void {
   const newImages: [name: string, value: string][] = [];
   const fields = new Set<HTMLElement>();
   const swapped = new Set<[el: Element, name: string, real: string]>();
+  /** The addresses of what the user clicked to show, so it also shows full screen and when it loads again. */
+  const shown = new Set<string>();
   const inlineCache = new Map<Element, boolean>();
   const dpr = () => window.devicePixelRatio || 1;
   const snap = (value: number) => Math.round(value * dpr()) / dpr();
@@ -197,14 +227,19 @@ function startMask(mine: RegExp | null): () => void {
     if (root instanceof ShadowRoot || boundary(root)) queue.push(root);
     else collect(root, null, queue);
     for (let block = queue.pop(); block; block = queue.pop()) scanBlock(block, queue);
-    for (const el of [root, ...root.querySelectorAll(`input,textarea,[${ATTRS.join("],[")}]`)]) {
+    for (const el of [root, ...root.querySelectorAll(`input,textarea,${MEDIA},[${ATTRS.join("],[")}]`)]) {
       if (!(el instanceof Element)) continue;
+      checkCover(el);
       for (const name of ATTRS) hideAttr(el, name);
       if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) checkField(el);
     }
   };
 
   // --- Places the mask can't draw on ---
+
+  const checkCover = (el: Element) => {
+    if (el.matches(MEDIA)) el.toggleAttribute(SHOWN, shown.has((el as HTMLImageElement).src));
+  };
 
   /** A tooltip is drawn by the system and a placeholder by its field, so the private parts of one become dots while
    *  the mode is on. */
@@ -459,7 +494,8 @@ function startMask(mine: RegExp | null): () => void {
       if (parent instanceof Element && parent.closest(IGNORE)) continue;
       if (record.type === "attributes") {
         if (!(parent instanceof Element)) continue;
-        if (record.attributeName !== MARK) hideAttr(parent, record.attributeName!);
+        if (record.attributeName === "src") checkCover(parent);
+        else if (record.attributeName !== MARK) hideAttr(parent, record.attributeName!);
         else {
           drop(parent);
           trees.add(parent.parentElement ?? parent);
@@ -498,7 +534,7 @@ function startMask(mine: RegExp | null): () => void {
     if (roots.has(root)) return;
     roots.add(root);
     root.adoptedStyleSheets = [...root.adoptedStyleSheets, sheet];
-    observer.observe(root instanceof Document ? root.body : root, { childList: true, characterData: true, subtree: true, attributeFilter: [...ATTRS, MARK] });
+    observer.observe(root instanceof Document ? root.body : root, { childList: true, characterData: true, subtree: true, attributeFilter: [...ATTRS, "src", MARK] });
     scanTree(root instanceof Document ? root.body : root);
     paintSoon();
   }
@@ -506,6 +542,7 @@ function startMask(mine: RegExp | null): () => void {
   function unwatch(root: Document | ShadowRoot) {
     roots.delete(root);
     root.adoptedStyleSheets = root.adoptedStyleSheets.filter((other) => other !== sheet);
+    for (const el of root.querySelectorAll(`[${SHOWN}]`)) el.removeAttribute(SHOWN);
   }
   function watchShadow(el: Element) {
     const root = shadowRoots.get(el) ?? el.shadowRoot;
@@ -513,7 +550,7 @@ function startMask(mine: RegExp | null): () => void {
   }
   onShadowRoot = (root) => root.isConnected && watch(root);
 
-  // --- Click a hidden value to copy it ---
+  // --- Click a hidden value to copy it, or a cover to see what is under it ---
 
   const hint = document.createElement("div");
   hint.setAttribute("data-streamer-mode-ignore", "");
@@ -530,6 +567,18 @@ function startMask(mine: RegExp | null): () => void {
   const targetOf = (event: MouseEvent): Element | null => {
     const target = event.composedPath()[0];
     return target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
+  };
+
+  /** The cover under the pointer. Over a frame the pointer is on an element around it. */
+  const coverAt = (event: MouseEvent): Element | null => {
+    const el = targetOf(event);
+    if (!el || el.matches(COVERED)) return el;
+    return (
+      [...el.getElementsByTagName("iframe")].find((frame) => {
+        const box = frame.getBoundingClientRect();
+        return frame.matches(COVERED) && event.clientX >= box.left && event.clientX <= box.right && event.clientY >= box.top && event.clientY <= box.bottom;
+      }) ?? null
+    );
   };
 
   /** The hidden value under the pointer, where a click may copy it: not in a field or the editor, where a click places
@@ -549,7 +598,7 @@ function startMask(mine: RegExp | null): () => void {
   };
   const hover = (hit: Hit | null, event?: MouseEvent) => {
     // Only the element under the pointer is marked. Marking the page would have the browser restyle all of it.
-    const el = hit && event ? targetOf(event) : null;
+    const el = event && (hit || coverAt(event)) ? targetOf(event) : null;
     if (el !== pointed) {
       pointed?.removeAttribute(HOVER);
       el?.setAttribute(HOVER, "");
@@ -575,6 +624,15 @@ function startMask(mine: RegExp | null): () => void {
   const onLeave = () => hover(null);
   const onClick = (event: MouseEvent) => {
     inlineCache.clear();
+    const covered = event.button === 0 ? coverAt(event) : null;
+    if (covered) {
+      event.preventDefault();
+      event.stopPropagation();
+      const { src } = covered as HTMLImageElement;
+      if (src) shown.add(src);
+      covered.setAttribute(SHOWN, "");
+      return;
+    }
     const hit = event.button === 0 ? copyableAt(event) : null;
     // A drag that selected text was not a click on the value.
     if (!hit || !window.getSelection()?.isCollapsed) return;

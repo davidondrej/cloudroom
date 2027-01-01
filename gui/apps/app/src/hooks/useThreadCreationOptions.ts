@@ -9,6 +9,7 @@ import {
   cloudHarness,
   useCloudroomAccount,
   useCloudroomConnection,
+  useLockedModels,
 } from "@/hooks/queries/cloudroom-queries";
 import { sdk } from "@/lib/net/sdk";
 import {
@@ -33,7 +34,12 @@ import type {
   ReasoningLevel,
   ServiceTier,
 } from "@cloudroom/domain";
-import { reasoningLevelSchema } from "@cloudroom/domain";
+import {
+  NEVER_STOP_DEFAULT_MODEL,
+  currentModel,
+  followModel,
+  reasoningLevelSchema,
+} from "@cloudroom/domain";
 import type {
   CreateExecutionInputSources,
   ExecutionInputFieldSource,
@@ -74,6 +80,7 @@ import {
 import {
   usePromptBoxEnvironmentPreference,
   usePromptBoxModelPreference,
+  usePromptBoxNewestAtPick,
   usePromptBoxPermissionModePreference,
   usePromptBoxProviderPreference,
   usePromptBoxReasoningLevelPreference,
@@ -136,6 +143,7 @@ type ProviderModelReasoningSelectionSetter = (
 interface UseThreadCreationOptionsResult<TExecutionInputSources> {
   executionOptionsRouting: ExecutionOptionsRouting;
   selectedProviderId: string;
+  selectedProviderInfo: ProviderInfo | undefined;
   setSelectedProviderId: StringSelectionSetter;
   setProviderModelReasoning: ProviderModelReasoningSelectionSetter;
   providers: readonly ProviderInfo[];
@@ -677,6 +685,8 @@ export function useThreadCreationOptions(
   const [coreReasoning, setCoreReasoning] = useState<ReasoningLevel>();
   const { setValue: setStoredSelectedModel, value: storedSelectedModel } =
     usePromptBoxModelPreference(effectiveProviderId);
+  const { setValue: setNewestAtPick, value: newestAtPick } =
+    usePromptBoxNewestAtPick(effectiveProviderId);
   const { setValue: setStoredReasoningLevel, value: storedReasoningLevel } =
     usePromptBoxReasoningLevelPreference(effectiveProviderId);
   const { setValue: setStoredServiceTier, value: storedServiceTier } =
@@ -684,13 +694,34 @@ export function useThreadCreationOptions(
   const effectiveProviderMatchesInitialProvider =
     effectiveProviderId.length > 0 &&
     effectiveProviderId === renderedThreadSelections.selectedProviderId;
-  const rawSelectedModel = usesStoredCreateSelections
+  const lockedModels = useLockedModels();
+  const pickedModel = usesStoredCreateSelections
     ? (corePicked && piCoreOnly && piCoreModel) ||
       storedSelectedModel ||
       (effectiveProviderMatchesInitialProvider
         ? renderedThreadSelections.selectedModel
         : "")
     : renderedThreadSelections.selectedModel;
+  // A new thread starts on the newest version of the last pick, never on one this account can't use. Going back to an
+  // older version sticks until the next one comes out.
+  const newest = followModel(
+    pickedModel,
+    (cloudModels ?? hostModels ?? []).map(({ model }) => model),
+    true,
+  );
+  useEffect(() => {
+    if (usesStoredCreateSelections && modelCatalogIsVerified && newestAtPick === "?")
+      setNewestAtPick(newest);
+  }, [modelCatalogIsVerified, newest, newestAtPick, setNewestAtPick, usesStoredCreateSelections]);
+  const keepsPick =
+    newestAtPick === "?" ||
+    (newestAtPick !== "" && followModel(newestAtPick, [newest], true) === newestAtPick);
+  const startModel = keepsPick ? currentModel(pickedModel) : newest;
+  const rawSelectedModel = !usesStoredCreateSelections
+    ? pickedModel
+    : lockedModels.includes(startModel)
+      ? NEVER_STOP_DEFAULT_MODEL
+      : startModel;
   const rawServiceTier = usesStoredCreateSelections
     ? storedServiceTier ||
       (effectiveProviderMatchesInitialProvider
@@ -880,6 +911,8 @@ export function useThreadCreationOptions(
     effectiveProviderId === readyProviderId
       ? "client-preference"
       : undefined;
+  // The server must run what the composer shows for a model that moved up by itself, not the project's last settings.
+  const hasMoved = rawSelectedModel !== pickedModel;
   const executionInputSources = useMemo(
     () =>
       buildExecutionInputSources({
@@ -894,9 +927,9 @@ export function useThreadCreationOptions(
         scope,
         storedValues: {
           selectedProviderId: storedProviderId,
-          selectedModel: storedSelectedModel,
-          serviceTier: storedServiceTier,
-          reasoningLevel: storedReasoningLevel,
+          selectedModel: hasMoved ? rawSelectedModel : storedSelectedModel,
+          serviceTier: hasMoved ? (serviceTier ?? "") : storedServiceTier,
+          reasoningLevel: hasMoved ? reasoningLevel : storedReasoningLevel,
           permissionMode: storedPermissionMode,
         },
         touchedFields: touchedFieldsPendingReset
@@ -906,7 +939,9 @@ export function useThreadCreationOptions(
     [
       effectiveProviderId,
       effectiveInitialProviderSource,
+      hasMoved,
       permissionMode,
+      rawSelectedModel,
       reasoningLevel,
       scope,
       selectedModel,
@@ -1200,7 +1235,7 @@ export function useThreadCreationOptions(
       const nextReasoningLevel =
         preferredReasoningLevel === undefined
           ? undefined
-          : resolveModelReasoningLevel(nextModel, reasoningLevel);
+          : resolveModelReasoningLevel(nextModel, reasoningLevel, selectedProviderInfo);
       if (usesStoredCreateSelections) {
         setCorePicked(piCoreOnly && value === piCoreModel);
         setCoreReasoning(undefined);
@@ -1239,6 +1274,7 @@ export function useThreadCreationOptions(
       piCoreOnly,
       preferredReasoningLevel,
       reasoningLevel,
+      selectedProviderInfo,
       markTouchedFields,
       rawServiceTier,
       setStoredProviderModelReasoning,
@@ -1352,6 +1388,7 @@ export function useThreadCreationOptions(
   return {
     executionOptionsRouting,
     selectedProviderId: effectiveProviderId,
+    selectedProviderInfo,
     setSelectedProviderId,
     setProviderModelReasoning,
     providers,

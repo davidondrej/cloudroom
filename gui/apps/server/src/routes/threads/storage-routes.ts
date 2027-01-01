@@ -5,6 +5,7 @@ import {
   typedRoutes,
   type PublicApiSchema,
 } from "@cloudroom/server-contract";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import { COMMAND_TIMEOUT_MS } from "../../constants.js";
 import { ApiError } from "../../errors.js";
@@ -14,8 +15,10 @@ import {
   cloudFilesExist,
 } from "../../services/cloudroom/teleport-local.js";
 import {
+  createByteRangeResponse,
   createDaemonFileContentResponse,
   remapDaemonFileRouteError,
+  requestMatchesEntityTag,
   serveDaemonFileContent,
   setUntrustedFileHeaders,
   type DaemonFileReadResult,
@@ -58,12 +61,13 @@ interface RawPreviewHeaders {
 }
 
 function readConditionalHeaders(context: {
-  req: { header(name: string): string | undefined };
+  req: { header(name: string): string | undefined; method: string };
 }): RawPreviewHeaders {
+  const isGet = context.req.method === "GET";
   return {
     ifNoneMatch: context.req.header("if-none-match"),
-    ifRange: context.req.header("if-range"),
-    range: context.req.header("range"),
+    ifRange: isGet ? context.req.header("if-range") : undefined,
+    range: isGet ? context.req.header("range") : undefined,
   };
 }
 
@@ -84,7 +88,7 @@ function isHtmlFilePath(relativePath: string): boolean {
 function buildPreviewResponse(
   result: DaemonFileReadResult,
   relativePath: string,
-  ifNoneMatch: string | undefined,
+  conditional: RawPreviewHeaders,
 ): Response {
   const html = isHtmlFilePath(relativePath);
   if (html && result.sizeBytes > HTML_PREVIEW_BYTE_LIMIT) {
@@ -104,7 +108,13 @@ function buildPreviewResponse(
   }
   return createDaemonFileContentResponse(result, {
     headers,
-    ifNoneMatch: html ? undefined : ifNoneMatch,
+    ...(html
+      ? {}
+      : {
+          ifNoneMatch: conditional.ifNoneMatch,
+          ifRange: conditional.ifRange,
+          range: conditional.range,
+        }),
   });
 }
 
@@ -146,8 +156,7 @@ async function serveScopedRawFile(
       rootPath: args.rootPath,
       ...(!html ? { ifNoneMatch: args.headers.ifNoneMatch } : {}),
     },
-    (result) =>
-      buildPreviewResponse(result, relativePath, args.headers.ifNoneMatch),
+    (result) => buildPreviewResponse(result, relativePath, args.headers),
     html
       ? undefined
       : {
@@ -315,6 +324,8 @@ export function registerThreadStorageAndFileRoutes(
       (result) =>
         createDaemonFileContentResponse(result, {
           ifNoneMatch: conditional.ifNoneMatch,
+          ifRange: conditional.ifRange,
+          range: conditional.range,
         }),
       {
         directLocal: {
@@ -363,15 +374,31 @@ export function registerThreadStorageAndFileRoutes(
 
   router.get(endpoints.hostFileContent, async (context, query) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
+    const conditional = readConditionalHeaders(context);
     if (isCloudThread(thread)) {
-      const rawBytes = await cloudFile(deps, thread.id, query.path);
-      return new Response(new Uint8Array(rawBytes), {
-        headers: setUntrustedFileHeaders(
-          new Headers({
-            "content-type":
-              lookupMimeType(query.path) || "application/octet-stream",
-          }),
-        ),
+      const rawBytes = await cloudFile(
+        deps,
+        thread.id,
+        query.path,
+        conditional.ifRange ? { ifRange: conditional.ifRange } : undefined,
+      );
+      const etag = `"${createHash("sha256").update(rawBytes).digest("hex")}"`;
+      const headers = setUntrustedFileHeaders(
+        new Headers({
+          "cache-control": "private, no-cache",
+          "content-type":
+            lookupMimeType(query.path) || "application/octet-stream",
+          etag,
+        }),
+      );
+      if (requestMatchesEntityTag(conditional.ifNoneMatch, etag)) {
+        return new Response(null, { headers, status: 304 });
+      }
+      return createByteRangeResponse(rawBytes, {
+        etag,
+        headers,
+        ifRange: conditional.ifRange,
+        range: conditional.range,
       });
     }
     if (!thread.environmentId) {
@@ -381,7 +408,6 @@ export function registerThreadStorageAndFileRoutes(
     }
 
     const env = requireEnvironment(deps.db, thread.environmentId);
-    const conditional = readConditionalHeaders(context);
     const serveHostFile = (target: { path: string; rootPath?: string }) =>
       serveDaemonFileContent(
         deps,
@@ -393,6 +419,8 @@ export function registerThreadStorageAndFileRoutes(
         (result) =>
           createDaemonFileContentResponse(result, {
             ifNoneMatch: conditional.ifNoneMatch,
+            ifRange: conditional.ifRange,
+            range: conditional.range,
           }),
         {
           directLocal: {

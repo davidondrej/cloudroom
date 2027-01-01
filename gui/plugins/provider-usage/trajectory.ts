@@ -207,13 +207,16 @@ export function buildTrajectory(
       let slope = 0;
       if (elapsedPct >= EARLY_ELAPSED_PCT) {
         const avgSlope = usedPct / elapsedPct;
-        const minSpanMs = spec.bucket === "5h" ? 15 * 60_000 : spec.bucket === "24h" ? HOUR_MS : 3 * HOUR_MS;
+        const minSpanMs = Math.max(
+          spec.bucket === "5h" ? 15 * 60_000 : spec.bucket === "24h" ? HOUR_MS : 3 * HOUR_MS,
+          0.02 * spec.durationMs,
+        );
         const anchor = [...rawPoints].reverse().find(([ts]) => now - ts >= minSpanMs);
         let recentSlope: number | null = null;
         if (anchor) {
           const dElapsed = ((now - anchor[0]) / spec.durationMs) * 100;
           const dUsed = usedPct - anchor[1];
-          if (dElapsed >= 2 && dUsed >= 0) recentSlope = dUsed / dElapsed;
+          if (dUsed >= 0) recentSlope = dUsed / dElapsed;
         }
         slope = Math.max(0, recentSlope !== null ? avgSlope * 0.5 + recentSlope * 0.5 : avgSlope);
       }

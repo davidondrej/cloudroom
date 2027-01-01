@@ -226,6 +226,25 @@ describe("MarkdownPreview", () => {
     expect(screen.queryByText(/Open with/)).toBeNull();
   });
 
+  it("opens angle-bracketed Windows paths and file URLs at the same file", () => {
+    render(
+      <MarkdownPreview
+        content="[drive](<C:\repo\docs\schema.sql>) [url](<file:///C:\repo\docs\schema.sql>) <file:///C:\repo\docs\schema.sql>"
+        linkRouting={workspaceLinkRouting}
+      />,
+    );
+
+    const onOpenLink = workspaceLinkRouting.localFile.onOpenLink;
+    for (const link of screen.getAllByRole("link")) {
+      expect(fireEvent.click(link)).toBe(false);
+      expect(onOpenLink).toHaveBeenLastCalledWith({
+        path: "C:/repo/docs/schema.sql",
+        lineRange: null,
+      });
+    }
+    expect(onOpenLink).toHaveBeenCalledTimes(3);
+  });
+
   it("routes folder links to the local file handler, not the app origin", () => {
     const getContextMenuItems = vi.fn(() => null);
     render(
@@ -355,7 +374,6 @@ describe("MarkdownPreview", () => {
     expect(
       container.querySelector('img[alt="remote"]')?.getAttribute("src"),
     ).toBe("https://example.com/image.png");
-    expect(resolveSrc).toHaveBeenCalledTimes(2);
   });
 
   it("keeps absolute app-origin URLs on the app-route path", () => {

@@ -9,6 +9,11 @@ import { resetDeprecatedAliasWarningsForTests } from "@/lib/plugins/old-names";
 import type { ResolvedReplacement } from "@/lib/plugins/resolvers";
 import type { PluginThreadListSlot } from "@/lib/plugins/slots";
 import { PluginThreadList } from "./PluginThreadList";
+import {
+  PluginThreadListTopSlot,
+  ProjectListShell,
+  TopSlotAboveContext,
+} from "./project-list/action-buttons";
 
 function pluginReplacement(
   component: (props: PluginThreadListProps) => React.ReactNode,
@@ -91,5 +96,40 @@ describe("PluginThreadList experimental_Original alias", () => {
 
     expect(screen.getByTestId("bb-thread-list")).toBeDefined();
     expect(warn).not.toHaveBeenCalled();
+  });
+});
+
+describe("PluginThreadList plugin-row slot (#4955)", () => {
+  it("keeps exactly one slot above the plugin list, also when it embeds or falls back to the built-in list", () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const lists: Array<(props: PluginThreadListProps) => React.ReactNode> = [
+      () => <div>own list</div>,
+      ({ Original }) => <Original />,
+      () => {
+        throw new Error("crash");
+      },
+    ];
+    for (const list of lists) {
+      const { container, unmount } = render(
+        <MemoryRouter>
+          <SidebarProvider>
+            <PluginThreadListTopSlot hidden={false} />
+            <TopSlotAboveContext.Provider value>
+              <PluginThreadList
+                replacement={pluginReplacement(list)}
+                original={<ProjectListShell>bb thread list</ProjectListShell>}
+                searchQuery=""
+                onNavigate={() => {}}
+              />
+            </TopSlotAboveContext.Provider>
+          </SidebarProvider>
+        </MemoryRouter>,
+      );
+      const slots = container.querySelectorAll("[data-sidebar-top-slot]");
+      expect(slots).toHaveLength(1);
+      expect(slots[0]?.closest("[data-sidebar-sticky-stack]")).toBeNull();
+      unmount();
+      resetAllCrashedPluginSlotsForTest();
+    }
   });
 });

@@ -4,6 +4,7 @@ import { atomWithStorage } from "jotai/utils";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
 import {
+  NEVER_STOP_DEFAULT_MODEL,
   PERSONAL_PROJECT_ID,
   newestModel,
   reasoningLevelSchema,
@@ -207,7 +208,7 @@ async function resolveCandidates(
     if (providerId === CLOUDROOM_AGENT_ID) {
       return [
         {
-          model: "cloudroom/cloudroom-agent",
+          model: NEVER_STOP_DEFAULT_MODEL,
           isDefault: true,
           reasoningLevels: ["low", "medium", "high"],
         },

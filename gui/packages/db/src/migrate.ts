@@ -1577,6 +1577,11 @@ export function migrate(db: DbConnection, options: MigrateOptions = {}): void {
         `UPDATE queued_thread_messages SET waiting_on = '{"kind":"thread-busy"}' WHERE json_extract(waiting_on, '$.kind') = 'turn-starting'`,
       )
       .run();
+    db.$client
+      .prepare(
+        `UPDATE queued_thread_messages SET waiting_on = NULL, failure_reason = COALESCE(failure_reason, 'Held as a repeated message before update') WHERE json_extract(waiting_on, '$.kind') = 'repeated-message'`,
+      )
+      .run();
     seedKeepAwakePluginConfiguration(db);
   } finally {
     sqlite.pragma("foreign_keys = ON");

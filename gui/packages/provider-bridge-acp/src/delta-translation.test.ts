@@ -17,6 +17,7 @@ import {
   type AcpDeltaTranslator,
 } from "./delta-translation.js";
 import { resolveAcpDialect } from "./dialect.js";
+import { buildAcpPermissionInteractionPayload } from "./interactions.js";
 import { ACP_TOOL_PAYLOAD_MAX_CHARS } from "./tool-classification.js";
 import type { AcpToolCallUpdateEvent } from "./wire.js";
 
@@ -2904,5 +2905,56 @@ describe("acp delta translation (bb-injected tools)", () => {
       "toolCall",
     ]);
     expect(settled[1]).toMatchObject({ tool: "ask_user_question" });
+  });
+});
+
+// Here because PRs run only this file of the package's tests.
+describe("Allow for session", () => {
+  const once = {
+    optionId: "once",
+    name: "Allow once",
+    kind: "allow_once" as const,
+  };
+  const deny = { optionId: "no", name: "Reject", kind: "reject_once" as const };
+  const always = (name: string) => ({
+    optionId: name,
+    name,
+    kind: "allow_always" as const,
+  });
+  const cardFor = (...options: ReturnType<typeof always>[]) => {
+    const payload = buildAcpPermissionInteractionPayload({
+      toolCall: { toolCallId: "1", kind: "execute", title: "node build.js" },
+      options: [once, ...options, deny],
+    });
+    if (payload.kind !== "approval") throw new Error("Expected an approval");
+    return payload;
+  };
+
+  // Cursor answers "Allow always" by saving Shell(node) to its own settings: every node command, in every folder, for good.
+  it.each([
+    ["Cursor", "Allow always"],
+    ["omp", "Always allow"],
+    ["Devin", "Yes, implement plan and bypass permissions"],
+  ])(
+    "isn't offered for %s's %s, which outlives the session",
+    (_agent, name) => {
+      expect(cardFor(always(name)).availableDecisions).toEqual([
+        "allow_once",
+        "deny",
+      ]);
+    },
+  );
+
+  it("names the agent's own session option, whatever the order", () => {
+    const card = cardFor(
+      always("Allow always"),
+      always("Approve for this session"),
+    );
+    expect(card.availableDecisions).toEqual([
+      "allow_once",
+      "allow_for_session",
+      "deny",
+    ]);
+    expect(card.sessionGrantLabel).toBe("Approve for this session");
   });
 });

@@ -34,7 +34,8 @@ export function TryCloudHint({ draftLength, github, onUseCloud }: { draftLength:
   if (laptop.hint && !laptopSeen) setLaptopSeen(true);
   const [snoozed, setSnoozed] = useState(() => Date.now() - Number(withLocalStorage((s) => s.getItem(SHOWN_AT_KEY), null) ?? 0) < 3 * DAY);
   const lastCloudAt = connection?.lastCloudAt;
-  const show = !closed && !laptopSeen && !snoozed && draftLength >= MIN_DRAFT_LENGTH && connection?.ready === true && !connection.cloudQueue && !connection.cloudCapacity
+  // The Cloud suggestions switch hides this generic nudge too, not only laptop hints.
+  const show = !closed && !laptopSeen && !snoozed && !laptop.hidden && draftLength >= MIN_DRAFT_LENGTH && connection?.ready === true && !connection.cloudQueue && !connection.cloudCapacity
     && lastCloudAt !== undefined && (lastCloudAt === null || Date.now() - lastCloudAt > 2 * DAY);
   useEffect(() => {
     if (show || laptop.hint) withLocalStorage((s) => s.setItem(SHOWN_AT_KEY, String(Date.now())), undefined);

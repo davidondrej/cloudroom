@@ -24,6 +24,11 @@
       "types": "./src/computer-name.ts",
       "default": "./src/computer-name.ts"
     },
+    "./connect-page": {
+      "source": "./src/connect-page.ts",
+      "types": "./src/connect-page.ts",
+      "default": "./src/connect-page.ts"
+    },
     "./github-remote": {
       "source": "./src/github-remote.ts",
       "types": "./src/github-remote.ts",
@@ -33,6 +38,11 @@
       "source": "./src/install-progress.ts",
       "types": "./src/install-progress.ts",
       "default": "./src/install-progress.ts"
+    },
+    "./latest-models": {
+      "source": "./src/latest-models.ts",
+      "types": "./src/latest-models.ts",
+      "default": "./src/latest-models.ts"
     },
     "./model-levels": {
       "source": "./src/model-levels.ts",
@@ -83,6 +93,11 @@
       "source": "./src/shapes.ts",
       "types": "./src/shapes.ts",
       "default": "./src/shapes.ts"
+    },
+    "./share-name": {
+      "source": "./src/share-name.ts",
+      "types": "./src/share-name.ts",
+      "default": "./src/share-name.ts"
     },
     "./thread-origin-kind": {
       "source": "./src/thread-basics.ts",

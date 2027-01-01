@@ -27,12 +27,6 @@ const RUNNING_SESSION: TerminalSession = {
   status: "running",
 };
 
-const DISCONNECTED_SESSION: TerminalSession = {
-  ...BASE_TERMINAL_SESSION,
-  status: "disconnected",
-  updatedAt: 2,
-};
-
 const STARTING_SESSION: TerminalSession = {
   ...BASE_TERMINAL_SESSION,
   status: "starting",
@@ -47,117 +41,30 @@ const EXITED_SESSION: TerminalSession = {
   updatedAt: 2,
 };
 
-interface MakeControllerArgs {
-  activeSession: TerminalSession | null;
-  canCreateTerminal: boolean;
-  hasTerminalQueryError: boolean;
-  isCreateTerminalPending: boolean;
-  isPanelOpen: boolean;
-  shouldRetainActiveTerminalView?: boolean;
-  terminalBodyMessage: string;
-}
-
 interface TerminalContentStageProps {
   children?: ReactNode;
   controller: ThreadTerminalController;
 }
 
-function noopAction(): void {}
-
-function noopTerminalIdAction(_terminalId: string): void {}
-
-function noopSessionChange(_session: TerminalSession): void {}
-
-function noopTitleChange(_title: string): void {}
-
-function makeController({
-  activeSession,
-  canCreateTerminal,
-  hasTerminalQueryError,
-  isCreateTerminalPending,
-  isPanelOpen,
-  shouldRetainActiveTerminalView = false,
-  terminalBodyMessage,
-}: MakeControllerArgs): ThreadTerminalController {
+function makeController(
+  activeSession: TerminalSession | null,
+  hasTerminalQueryError = false,
+): ThreadTerminalController {
   return {
     activeSession,
-    canCreateTerminal,
-    handleActiveTerminalSessionChange: noopSessionChange,
-    handleActiveTerminalTitleChange: noopTitleChange,
-    handleActiveTerminalUserInput: noopAction,
-    handleCreateTerminal: noopAction,
-    handleSelectTerminal: noopTerminalIdAction,
+    handleActiveTerminalSessionChange() {},
+    handleActiveTerminalTitleChange() {},
+    handleSelectTerminal() {},
     hasTerminalQueryError,
-    isCreateTerminalPending,
-    isPanelOpen,
-    shouldMountTerminalView: isPanelOpen,
-    shouldRetainActiveTerminalView,
-    terminalBodyMessage,
+    isPanelOpen: true,
+    shouldMountTerminalView: true,
   };
 }
 
-function terminalController(
-  activeSession: TerminalSession,
-): ThreadTerminalController {
-  return makeController({
-    activeSession,
-    canCreateTerminal: true,
-    hasTerminalQueryError: false,
-    isCreateTerminalPending: false,
-    isPanelOpen: true,
-    terminalBodyMessage: "No terminals",
-  });
-}
-
-const disconnectedController = terminalController(DISCONNECTED_SESSION);
-
-const disconnectedUnavailableController = makeController({
-  activeSession: DISCONNECTED_SESSION,
-  canCreateTerminal: false,
-  hasTerminalQueryError: false,
-  isCreateTerminalPending: false,
-  isPanelOpen: true,
-  terminalBodyMessage: "No terminals",
-});
-
-const startingController = terminalController(STARTING_SESSION);
-const exitedController = terminalController(EXITED_SESSION);
-
-const emptyController = makeController({
-  activeSession: null,
-  canCreateTerminal: true,
-  hasTerminalQueryError: false,
-  isCreateTerminalPending: false,
-  isPanelOpen: true,
-  terminalBodyMessage: "No terminals",
-});
-
-const startingEmptyController = makeController({
-  activeSession: null,
-  canCreateTerminal: true,
-  hasTerminalQueryError: false,
-  isCreateTerminalPending: true,
-  isPanelOpen: true,
-  terminalBodyMessage: "Starting terminal...",
-});
-
-const loadingController = makeController({
-  activeSession: null,
-  canCreateTerminal: true,
-  hasTerminalQueryError: false,
-  isCreateTerminalPending: false,
-  isPanelOpen: true,
-  terminalBodyMessage: "Starting terminal...",
-});
-
-const queryErrorController = makeController({
-  activeSession: null,
-  canCreateTerminal: true,
-  hasTerminalQueryError: true,
-  isCreateTerminalPending: false,
-  isPanelOpen: true,
-  terminalBodyMessage: "No terminals",
-});
+const startingController = makeController(STARTING_SESSION);
+const exitedController = makeController(EXITED_SESSION);
+const emptyController = makeController(null);
+const queryErrorController = makeController(null, true);
 
 function TerminalContentStage({
   children,
@@ -188,15 +95,6 @@ function RunningTerminalPreview() {
 export function Overview() {
   return (
     <StoryCard labelWidth="190px">
-      <StoryRow label="disconnected" hint="Replacement available.">
-        <TerminalContentStage controller={disconnectedController} />
-      </StoryRow>
-      <StoryRow
-        label="disconnected, unavailable"
-        hint="No replacement available."
-      >
-        <TerminalContentStage controller={disconnectedUnavailableController} />
-      </StoryRow>
       <StoryRow label="starting" hint="Session exists but is not running yet.">
         <TerminalContentStage controller={startingController} />
       </StoryRow>
@@ -209,17 +107,11 @@ export function Overview() {
       <StoryRow label="empty" hint="Right panel tab with no visible sessions.">
         <TerminalContentStage controller={emptyController} />
       </StoryRow>
-      <StoryRow label="starting empty" hint="Create mutation is in flight.">
-        <TerminalContentStage controller={startingEmptyController} />
-      </StoryRow>
-      <StoryRow label="loading" hint="Initial terminal list query is loading.">
-        <TerminalContentStage controller={loadingController} />
-      </StoryRow>
       <StoryRow label="query error" hint="Terminal list query failed.">
         <TerminalContentStage controller={queryErrorController} />
       </StoryRow>
       <StoryRow label="running" hint="Running terminal content.">
-        <TerminalContentStage controller={terminalController(RUNNING_SESSION)}>
+        <TerminalContentStage controller={makeController(RUNNING_SESSION)}>
           <RunningTerminalPreview />
         </TerminalContentStage>
       </StoryRow>

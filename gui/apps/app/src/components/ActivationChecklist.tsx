@@ -50,7 +50,7 @@ const hideFor = (hides: number | null) => HIDES[Math.min(hides ?? 0, HIDES.lengt
 const RETIRED_AT = 50; // threads started: an active user doesn't need the checklist
 const HIDDEN_KEY = "cloudroom.activation.hiddenUntil";
 
-function useActivation() {
+export function useActivation() {
   const account = useCloudroomAccount().data;
   const enabled = Boolean(account?.account) && !account?.selfHosted && !account?.cloudQueue?.regionBlocked;
   const { data } = useQuery({

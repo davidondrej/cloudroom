@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { connect, Socket } from "node:net";
 import { networkInterfaces, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,6 +9,7 @@ import {
   FALLBACK_STARTER_LOCAL_MODELS,
   detectLocalInference,
   downloadLocalModel,
+  ensureManagedLlamaRunning,
   ensurePinnedManagedGguf,
   fetchStarterLocalModels,
   LocalModelLoadError,
@@ -29,6 +31,11 @@ import {
   verifyLocalModelLoadable,
   type LocalInferenceState,
 } from "../src/local-models.js";
+
+vi.mock("node:net", async (importOriginal) => {
+  const net = await importOriginal<typeof import("node:net")>();
+  return { ...net, connect: vi.fn(() => new net.Socket()) };
+});
 
 const tempDirs: string[] = [];
 function makeTmpDir(): string {
@@ -768,6 +775,26 @@ describe("local-models", () => {
     ]);
   });
 
+  it("lists only the first shard of each split GGUF on the managed llama.cpp router", async () => {
+    vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
+    const data = [
+      { id: "chat-00002-of-00002" },
+      { id: "chat-00001-of-00002" },
+      { id: "reason-00001-of-00003.gguf" },
+      { id: "reason-00003-of-00003.gguf" },
+      { id: "single.gguf" },
+    ];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) =>
+      String(input).endsWith(":9931/v1/models")
+        ? Response.json({ data })
+        : new Response(null, { status: 404 }),
+    );
+    const { models } = await detectLocalInference();
+    expect(models.filter((m) => m.engine === "llamacpp").map((m) => m.id)).toEqual([
+      "chat-00001-of-00002", "reason-00001-of-00003.gguf", "single.gguf",
+    ]);
+  });
+
   it("uses localModelMaxTokens in the LM Studio OpenAI-compatible fallback", async () => {
     vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
@@ -917,6 +944,67 @@ describe("local-models", () => {
       expect(model?.runtimeContext).toBe(runtime);
     },
   );
+
+  it("reads the size a newer llama.cpp router gives a model with a pinned --ctx-size (#4372)", async () => {
+    const dir = makeTmpDir();
+    vi.stubEnv("ROOM_LOCAL_MODELS_DIR", dir);
+    let build_info: string | undefined;
+    const router = (id: string, args: string[], context_length: number) => ({
+      id,
+      owned_by: "llamacpp",
+      context_length,
+      status: { value: "unloaded", args: ["llama-server", ...args] },
+    });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const { port, pathname } = new URL(String(input));
+      const props = {
+        role: "router",
+        build_info,
+        default_generation_settings: { n_ctx: 0 },
+      };
+      if (pathname === "/props") return Response.json(props);
+      if (pathname !== "/v1/models") return new Response(null, { status: 404 });
+      const ours = router("ours", ["--ctx-size", `${managedCtx}`], managedCtx);
+      if (port === "9931") return Response.json({ data: [ours] });
+      if (port !== "8080") return new Response(null, { status: 404 });
+      const data = [
+        router("pinned", ["--ctx-size", "131072", "--parallel", "2"], 65536),
+        router("unpinned", [], 1048576), // --fit may shrink it at load
+        router("zero", ["--ctx-size", "0"], 1048576),
+        router("trained", ["--ctx-size", "65536"], 1048576), // mislabeled build
+      ];
+      return Response.json({ data });
+    });
+    const windows = async (build?: string) => {
+      build_info = build;
+      const { models } = await detectLocalInference();
+      return Object.fromEntries(
+        models.map((m) => [m.id, [m.contextWindow, m.runtimeContext]]),
+      );
+    };
+    const guess = [managedCtx, undefined];
+    expect(await windows("b13515-3e3b48794")).toEqual({
+      ours: [managedCtx, true],
+      pinned: [65536, true],
+      unpinned: guess,
+      zero: guess,
+      trained: guess,
+    });
+    // Older builds list the trained size there, and one built without Git can't tell.
+    for (const build of ["b13514-d01252fb5", "b0-unknown", undefined]) {
+      expect(await windows(build)).toEqual({
+        ours: guess,
+        pinned: guess,
+        unpinned: guess,
+        zero: guess,
+        trained: guess,
+      });
+    }
+    // A step-down ours hasn't restarted for yet wins, as every restart uses it.
+    writeFileSync(join(dir, "llama-server.ctx-size"), `${managedCtx / 2}\n`);
+    const { ours } = await windows("b13759-fb64e154a");
+    expect(ours).toEqual([managedCtx / 2, true]);
+  });
 
   it("reads the smaller window our llama.cpp server starts with, for its endpoint only (#4372)", () => {
     const dir = makeTmpDir();
@@ -1225,6 +1313,88 @@ describe("local-models", () => {
     (await detectLocalInference()).models.filter((m) => m.engine === "ollama");
   const ollamaIds = async () => (await ollamaModels()).map((m) => m.id);
 
+  it("only inspects changed Ollama tags again and still reads the live context", async () => {
+    vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
+    vi.stubEnv("OLLAMA_HOST", "127.0.0.1");
+    const models = Array.from({ length: 24 }, (_, i) => ({ name: `chat:${i}`, digest: `v${i}` }));
+    let context = 4096;
+    const shown: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/api/tags") return Response.json({ models });
+      if (path === "/api/ps") return Response.json({ models: [{ name: "chat:0", context_length: context }] });
+      if (path === "/api/show") {
+        shown.push(JSON.parse(String(init?.body)).name);
+        return Response.json({ capabilities: ["completion", "vision"] });
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    await ollamaModels();
+    expect(shown).toHaveLength(24);
+    shown.length = 0;
+    context = 8192;
+    expect((await ollamaModels())[0]).toMatchObject({ contextWindow: 8192, vision: true });
+    expect(shown).toEqual([]);
+    models[1]!.digest = "updated";
+    await ollamaModels();
+    expect(shown).toEqual(["chat:1"]);
+  });
+
+  it.skipIf(process.platform === "win32")("starts a new Windows Ollama install but prefers PATH", async () => {
+    const root = stoppedLocalOllama();
+    const installed = join(root, "Programs", "Ollama");
+    const programs = join(root, "Program Files");
+    const marker = join(root, "started");
+    for (const dir of [installed, join(programs, "Ollama"), root]) {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "ollama.exe"), '#!/bin/sh\necho "$0 $1" > "$OLLAMA_MODELS/started"\n', { mode: 0o755 });
+    }
+    vi.stubEnv("LOCALAPPDATA", root);
+    vi.stubEnv("ProgramFiles", programs);
+    vi.stubEnv("OLLAMA_HOST", "127.0.0.1");
+    vi.stubEnv("PATHEXT", ".exe");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      if (!existsSync(marker)) throw new Error("ECONNREFUSED");
+      return Response.json({ models: [] });
+    });
+    const platform = process.platform;
+    Object.defineProperty(process, "platform", { value: "win32" });
+    try {
+      for (const [path, expected] of [["", installed], [root, root]] as const) {
+        vi.stubEnv("PATH", path);
+        await expect(startLocalEngine("ollama")).resolves.toBe(true);
+        expect(readFileSync(marker, "utf8").trim()).toBe(`${join(expected, "ollama.exe")} serve`);
+        rmSync(marker);
+      }
+      vi.stubEnv("PATH", "");
+      vi.stubEnv("LOCALAPPDATA", undefined);
+      expect(await ollamaIds()).toEqual(["llama3.2:3b"]);
+    } finally {
+      Object.defineProperty(process, "platform", { value: platform });
+    }
+  });
+
+  it.each([
+    ["127.0.0.1", "http://127.0.0.1:11434"],
+    ["http://127.0.0.1/", "http://127.0.0.1"],
+    ["0.0.0.0", "http://127.0.0.1:11434"],
+    ["http://0.0.0.0", "http://0.0.0.0"],
+    ["[::]", "http://[::1]:11434"],
+    ["localhost", "http://localhost:11434"],
+    ["[::1]", "http://[::1]:11434"],
+    ["127.0.0.1:80", "http://127.0.0.1:80"],
+    ["https://localhost", "https://localhost"],
+  ])("uses the Ollama port for probes and Hermes with OLLAMA_HOST=%s", async (host, origin) => {
+    const config = join(stoppedLocalOllama(), "config.yaml");
+    vi.stubEnv("OLLAMA_HOST", host);
+    const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
+
+    await syncHermesLocalProvidersConfig(await detectLocalInference(), config);
+    expect(readFileSync(config, "utf8")).toContain(`${origin}/v1`);
+    expect(fetch).toHaveBeenCalledWith(`${origin}/api/tags`, expect.anything());
+  });
+
   it("waits longer for a remote Ollama, keeps its last list when it misses, and never lists this disk", async () => {
     const root = stoppedLocalOllama();
     vi.stubEnv("OLLAMA_HOST", "10.20.30.40:11434");
@@ -1311,6 +1481,41 @@ describe("local-models", () => {
         new Error("ECONNREFUSED"),
       );
       expect(await ollamaIds()).toEqual(["llama3.2:3b"]);
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "keeps a busy llama-server when its model list times out and starts one when stopped",
+    async () => {
+      const root = makeTmpDir();
+      vi.stubEnv("ROOM_LOCAL_MODELS_DIR", root);
+      mkdirSync(join(root, "bin"));
+      mkdirSync(join(root, "models"));
+      writeFileSync(join(root, "models", "m.gguf"), "");
+      writeFileSync(join(root, "bin", "llama-server"), "#!/bin/sh\nexec sleep 30\n", { mode: 0o755 });
+      const pidFile = join(root, "llama-server.pid");
+      vi.mocked(connect).mockImplementationOnce(() => {
+        const socket = new Socket();
+        setImmediate(() => socket.emit("connect"));
+        return socket;
+      });
+      vi.spyOn(globalThis, "fetch")
+        .mockImplementationOnce((_, init) => new Promise((_, reject) =>
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason)),
+        ))
+        .mockResolvedValueOnce(Response.json({ data: [] }))
+        .mockImplementation(async () => {
+          if (!existsSync(pidFile)) throw new Error("ECONNREFUSED");
+          return Response.json({ data: [] });
+        });
+      try {
+        await expect(ensureManagedLlamaRunning()).resolves.toBe(true);
+        expect(existsSync(pidFile)).toBe(false);
+        await expect(ensureManagedLlamaRunning()).resolves.toBe(true);
+        expect(existsSync(pidFile)).toBe(true);
+      } finally {
+        await stopManagedLlamaServer();
+      }
     },
   );
 

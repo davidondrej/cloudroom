@@ -218,6 +218,24 @@ const agent = z.object({ providerId: text, model: text });
 export const agentSwitchSchema = z.object({ from: agent, to: agent });
 export type AgentSwitch = z.infer<typeof agentSwitchSchema>;
 
+/** Automatic credit refund notice recorded as a quiet `system/operation` row. */
+export const creditRefundKindSchema = z.enum([
+  "gpu_preempt",
+  "sandbox_wake",
+  "sandbox_frozen",
+  "sandbox_crashed",
+  "sandbox_locked",
+]);
+export const creditRefundSchema = z.object({
+  id: nonEmpty,
+  kind: creditRefundKindSchema,
+  reason: nonEmpty,
+  credits: z.number().int().positive(),
+  detail: text,
+  at: nonEmpty,
+});
+export type CreditRefund = z.infer<typeof creditRefundSchema>;
+
 const limit = { resetsAtMs: num.nullable(), limitLabel: text.nullable() };
 
 /** Never Stop metadata on `harness_switch` operations. */
@@ -230,6 +248,13 @@ export const neverStopBridgeSchema = z.object({
   toProvider: nonEmpty,
   toModel: nonEmpty,
   ...limit,
+  /** Set when the first message to `fromProvider` failed, so this one answers it and stays. */
+  firstFailure: z
+    .object({
+      kind: z.enum(["signed_out", "missing", "limit", "failed"]),
+      detail: text.nullable(),
+    })
+    .optional(),
   bridgedAt: num,
 });
 export type NeverStopBridge = z.infer<typeof neverStopBridgeSchema>;

@@ -1,4 +1,5 @@
 import { once } from "node:events";
+import * as fs from "node:fs";
 import {
   existsSync,
   mkdirSync,
@@ -10,7 +11,7 @@ import {
 } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   describeProcessLimitHits,
   findCliExecutable,
@@ -26,6 +27,8 @@ import {
   withoutSecureTransportCurl,
   writeSafeProcessDiagnosticReport,
 } from "../src/index.js";
+
+vi.mock("node:fs", async (original) => ({ ...(await original<typeof fs>()) }));
 
 async function readProcessOutput() {
   const child = spawnPortablePipedProcess({
@@ -380,29 +383,33 @@ describe("process utils", () => {
     expect(env).toEqual(originalEnv);
   });
 
-  it("runs Node-mode children on the macOS app's Helper, which gets no Dock icon (#3765)", () => {
-    const root = mkdtempSync(join(tmpdir(), "node-mode-exec-"));
-    try {
-      const app = join(root, "Cloudroom.app", "Contents");
-      const main = join(app, "MacOS", "Cloudroom");
-      const helper = join(
-        app,
-        "Frameworks",
-        "Cloudroom Helper.app",
-        "Contents",
-        "MacOS",
-        "Cloudroom Helper",
-      );
-      expect(nodeModeExecPath(main, "darwin")).toBe(main);
-      mkdirSync(dirname(helper), { recursive: true });
-      writeFileSync(helper, "");
-      expect(nodeModeExecPath(main, "darwin")).toBe(helper);
-      expect(nodeModeExecPath(helper, "darwin")).toBe(helper);
-      expect(nodeModeExecPath(main, "linux")).toBe(main);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
+  // macOS paths only: on Windows, join() writes backslashes that no Mac path has.
+  it.skipIf(process.platform === "win32")(
+    "runs Node-mode children on the macOS app's Helper, which gets no Dock icon (#3765)",
+    () => {
+      const root = mkdtempSync(join(tmpdir(), "node-mode-exec-"));
+      try {
+        const app = join(root, "Cloudroom.app", "Contents");
+        const main = join(app, "MacOS", "Cloudroom");
+        const helper = join(
+          app,
+          "Frameworks",
+          "Cloudroom Helper.app",
+          "Contents",
+          "MacOS",
+          "Cloudroom Helper",
+        );
+        expect(nodeModeExecPath(main, "darwin")).toBe(main);
+        mkdirSync(dirname(helper), { recursive: true });
+        writeFileSync(helper, "");
+        expect(nodeModeExecPath(main, "darwin")).toBe(helper);
+        expect(nodeModeExecPath(helper, "darwin")).toBe(helper);
+        expect(nodeModeExecPath(main, "linux")).toBe(main);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("prefers OpenAI's official Codex over a codex on PATH", () => {
     const home = mkdtempSync(join(tmpdir(), "codex-pick-"));
@@ -443,6 +450,29 @@ describe("process utils", () => {
       Object.defineProperty(process, "platform", platform);
     }
   });
+
+  it.runIf(process.platform === "linux")(
+    "uses OpenCode Desktop's bundled CLI without overriding a standalone CLI (#5139)",
+    ({ onTestFinished }) => {
+      const bundled = "/usr/share/opencode/opencode-cli";
+      const standalone = "/usr/local/bin/opencode";
+      const files = new Set(["/usr/bin/opencode", bundled, standalone]);
+      onTestFinished(() => {
+        vi.restoreAllMocks();
+      });
+      vi.spyOn(fs, "accessSync").mockImplementation((path) => {
+        if (!files.has(String(path))) throw new Error("not executable");
+      });
+      vi.spyOn(fs, "statSync").mockReturnValue(fs.statSync(process.execPath));
+
+      const env = { PATH: "/usr/bin" };
+      expect(findCliExecutable("opencode", env)).toBe(bundled);
+      const custom = { PATH: "/usr/local/bin:/usr/bin" };
+      expect(findCliExecutable("opencode", custom)).toBe(standalone);
+      files.delete(bundled);
+      expect(findCliExecutable("opencode", env)).toBe("/usr/bin/opencode");
+    },
+  );
 
   it("skips npm's unfinished Claude placeholder for the next claude (#1148)", () => {
     const home = mkdtempSync(join(tmpdir(), "claude-pick-"));

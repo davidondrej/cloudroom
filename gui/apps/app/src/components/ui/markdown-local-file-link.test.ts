@@ -345,6 +345,19 @@ describe("buildLocalFileAnchorHref", () => {
     ).toBe("file:///work%20space/app.ts#L3-L5");
   });
 
+  it("encodes lone surrogates in parsed paths without throwing", () => {
+    for (const [href, expected] of [
+      ["/workspace/\uD800.ts", "file:///workspace/%EF%BF%BD.ts"],
+      ["C:/src/repo/\uD800.ts", "file:///C:/src/repo/%EF%BF%BD.ts"],
+    ] as const) {
+      const link = parseLocalFileHref({
+        absoluteLinks: TRUSTED_HOST_ABSOLUTE_LINKS,
+        href,
+      });
+      expect(buildLocalFileAnchorHref(link, href)).toBe(expected);
+    }
+  });
+
   it("rewrites parsed extensionless file URLs consistently with click handling", () => {
     expect(
       buildLocalFileAnchorHref(

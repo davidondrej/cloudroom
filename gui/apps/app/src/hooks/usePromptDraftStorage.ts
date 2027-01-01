@@ -192,6 +192,7 @@ function ensurePromptDraftStorageObserver(): void {
   promptDraftStorageObserverInitialized = true;
   window.addEventListener("storage", (event) => {
     if (!event.key) return;
+    if (event.key.startsWith(PENDING_MESSAGES_PREFIX)) return;
     if (event.key.startsWith(FAILED_MESSAGES_PREFIX)) {
       const storageKey = event.key.slice(FAILED_MESSAGES_PREFIX.length, event.key.lastIndexOf(":"));
       failedMessagesCache.delete(storageKey);
@@ -301,20 +302,27 @@ export interface FailedPromptMessage {
   request?: { key: string; value: string };
 }
 const FAILED_MESSAGES_PREFIX = "room.failed-messages:";
+const PENDING_MESSAGES_PREFIX = "room.pending-messages:";
 const NO_FAILED_MESSAGES: FailedPromptMessage[] = [];
 const failedMessagesCache = new Map<string, FailedPromptMessage[]>();
 const deniedFailedMessageScans = new Set<string>(); // Scanned while storage was denied: rescan once it works.
 const unsavedFailedMessages = new Map<string, FailedPromptMessage>(); // Storage full: kept for this session.
+// Pending sends persisted so a reload recovers them as failed messages, hidden in this tab while still in flight.
+const inFlightPendingKeys = new Set<string>();
 const failedMessageKey = (storageKey: string, id: string) => `${FAILED_MESSAGES_PREFIX}${storageKey}:${id}`;
+const pendingMessageKey = (storageKey: string, id: string) => `${PENDING_MESSAGES_PREFIX}${storageKey}:${id}`;
 
 function readFailedMessages(storageKey: string | null): FailedPromptMessage[] {
   if (!storageKey || typeof window === "undefined") return NO_FAILED_MESSAGES;
   const cached = failedMessagesCache.get(storageKey);
   if (cached && !deniedFailedMessageScans.has(storageKey)) return cached;
   const prefix = failedMessageKey(storageKey, "");
+  adoptLegacyFailedMessages(pendingMessageKey(storageKey, ""), prefix);
   const legacyKey = legacyThreadDraftKeys.get(storageKey);
-  if (legacyKey)
+  if (legacyKey) {
     adoptLegacyFailedMessages(failedMessageKey(legacyKey, ""), prefix);
+    adoptLegacyFailedMessages(pendingMessageKey(legacyKey, ""), prefix);
+  }
   const byKey = new Map([...unsavedFailedMessages].filter(([key]) => key.startsWith(prefix)));
   try {
     for (let index = 0; index < window.localStorage.length; index += 1) {
@@ -346,7 +354,7 @@ function adoptLegacyFailedMessages(legacyPrefix: string, prefix: string): void {
   try {
     for (let index = 0; index < window.localStorage.length; index += 1) {
       const key = window.localStorage.key(index);
-      if (key?.startsWith(legacyPrefix)) keys.push(key);
+      if (key?.startsWith(legacyPrefix) && !inFlightPendingKeys.has(key)) keys.push(key);
     }
   } catch {
     return;
@@ -374,6 +382,37 @@ function changeFailedMessage(storageKey: string, id: string, message?: FailedPro
   failedMessagesCache.delete(storageKey);
   emitPromptDraftChange(storageKey);
   return saved;
+}
+
+/** Persists a submitted message while it is in flight (hidden in this tab, shown as a failed message after a reload).
+ *  Call the returned release function once the send settles, before any `restoreFailedSend`. */
+export function holdPendingPromptMessage(
+  storageKey: string | null,
+  draft: PromptDraftState,
+  request?: FailedPromptMessage["request"],
+): () => void {
+  if (!storageKey || typeof window === "undefined" || isPromptDraftEmpty(draft)) {
+    return () => undefined;
+  }
+  const id = `${Date.now().toString(36).padStart(9, "0")}-${Math.random().toString(36).slice(2, 8)}`;
+  const key = pendingMessageKey(storageKey, id);
+  inFlightPendingKeys.add(key);
+  try {
+    const serialized = JSON.parse(serializePromptDraftStorage(draft) ?? "{}") as object;
+    window.localStorage.setItem(
+      key,
+      JSON.stringify({ ...serialized, uncertain: true, ...(request ? { request } : {}) }),
+    );
+  } catch {
+    inFlightPendingKeys.delete(key);
+    return () => undefined;
+  }
+  return () => {
+    if (!inFlightPendingKeys.delete(key)) return;
+    try {
+      window.localStorage.removeItem(key);
+    } catch {}
+  };
 }
 
 /** A send of this exact draft is starting: its waiting copy goes; a new failure adds it back. */

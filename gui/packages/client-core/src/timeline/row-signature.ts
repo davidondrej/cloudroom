@@ -141,6 +141,8 @@ function kindFields(row: ThreadTimelineViewRow): unknown[] {
             row.operationKind,
             row.neverStopReturn?.toProvider,
             row.neverStopReturn?.toModel,
+            row.creditRefund?.id,
+            row.creditRefund?.credits,
           ];
     }
     case "work":

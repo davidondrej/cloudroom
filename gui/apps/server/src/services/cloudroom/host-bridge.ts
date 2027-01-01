@@ -26,11 +26,13 @@ import { threadScope, THREAD_CONTEXT_CLEAR_OPERATION, THREAD_HARNESS_SWITCH_OPER
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
 import { failureIssue } from "./thread-access.js";
+import type { CreditRefundNotice } from "./sandboxes.js";
 import type { AppDeps, LoggedPendingInteractionWorkSessionDeps, LoggedWorkSessionDeps } from "../../types.js";
 import { createKeyedLock } from "../lib/async-deduper.js";
-import { cloudTurnsElsewhere, emitPluginMessageCancelled, emitPluginThreadCreated } from "../plugins/plugin-thread-events.js";
+import { announceCloudTurnFailed, cloudTurnsElsewhere, emitPluginMessageCancelled, emitPluginThreadCreated } from "../plugins/plugin-thread-events.js";
 import { pruneThreadEventHistory } from "../system/event-pruning.js";
 import { firstAgentThreadId } from "../system/first-agent.js";
+import { reserveRepeatedMessageSend } from "../threads/repeated-message-guard.js";
 import type { createThreadFromRequest } from "../threads/thread-create.js";
 import {
   cloudPluginInstructions,
@@ -40,6 +42,7 @@ import {
   ORGANIZATION_PLUGIN_INSTRUCTIONS_HEADER,
   prepareCloudInstructionInput,
   resolveCustomInstructions,
+  SLASH_COMMAND,
 } from "../threads/custom-instructions.js";
 import { getLeadingAgentOnlyInput, resolveDeferredFirstTurnContext } from "../threads/deferred-first-turn-context.js";
 import { buildSuggestedBranchName } from "../threads/thread-create-helpers.js";
@@ -66,10 +69,11 @@ export type CloudHostDeps = Pick<AppDeps, "db" | "hub" | "config" | "providerReg
 
 export interface HostHooks {
   teleportRecovery?: () => void;
-  /** Main's archive of a thread and its idle children; `websiteHasIt`: the website already has this thread archived. */
-  archiveRequest?: (threadId: string, liveThreadIds?: string[], websiteHasIt?: boolean) => void;
-  /** `failureReason`: Core's error on a failed turn's receipt (#2513). */
-  childTurnEnded?: (child: Thread & { parentThreadId: string }, status: ThreadEventTurnStatus, failureReason?: string, turnId?: string) => void;
+  /** An agent archived this thread, so every thread under it stops and goes too (ADR 20261230-085909). `websiteHasIt`:
+   *  the website already has this thread archived. */
+  archiveRequest?: (threadId: string, websiteHasIt?: boolean) => void;
+  /** `failureReason`: Core's error on a failed turn's receipt (#2513). `edits`: how a Local parent takes the child's edits. */
+  childTurnEnded?: (child: Thread & { parentThreadId: string }, status: ThreadEventTurnStatus, failureReason?: string, turnId?: string, edits?: string) => void;
   moveRequest?: (threadId: string, project: string) => void;
   teleportLocalRequest?: (threadId: string, options?: { expired?: boolean }) => void;
   /** A Cloud child that hasn't started after 10 minutes, and why, for its parent on this computer (ADR 20261128-121637).
@@ -82,7 +86,7 @@ export interface HostHooks {
 export { createKeyedLock };
 export { TELEMETRY_ID_FILE_NAME } from "../system/telemetry.js";
 export { forgetSentMessage } from "../system/first-response-telemetry.js";
-export { defuseInstructions } from "../threads/custom-instructions.js";
+export { defuseInstructions, SLASH_COMMAND } from "../threads/custom-instructions.js";
 
 /** Threads made by importing old chats. They are not agents the user started (ADR 20261102-073449). */
 export const importedThreadIds = async (deps: Pick<AppDeps, "config">): Promise<string[]> => [
@@ -104,6 +108,7 @@ export class CloudHostBridge {
   readonly hooks: HostHooks = {};
   /** Threads whose change being applied came from Core or the website, so it isn't sent back. */
   private readonly quiet = new Set<string>();
+  private readonly recordedRefunds = new Set<string>();
   private recent: { at: number; local: number; cloud: number } | null = null;
 
   constructor(readonly deps: CloudHostDeps) {}
@@ -126,6 +131,61 @@ export class CloudHostBridge {
       type: "system/operation", scope: threadScope(), threadId, environmentId: thread.environmentId,
       data: { operation: "deepapi_choice", operationId, status: "completed", message },
     });
+  }
+
+  /** Appends each unseen automatic credit refund once as a quiet `system/operation` row in its thread timeline. */
+  recordCreditRefunds(refunds: readonly CreditRefundNotice[]) {
+    for (const refund of refunds) {
+      if (this.recordedRefunds.has(refund.id)) continue;
+      try {
+        const thread = this.getThread(refund.thread_id);
+        if (!thread || thread.deletedAt !== null) continue;
+        const operationId = `credit-refund:${refund.id}`;
+        const exists = Boolean(
+          this.deps.db
+            .select({ id: events.id })
+            .from(events)
+            .where(
+              and(
+                eq(events.threadId, refund.thread_id),
+                eq(events.type, "system/operation"),
+                sql`json_extract(${events.data}, '$.operationId') = ${operationId}`,
+              ),
+            )
+            .limit(1)
+            .get(),
+        );
+        if (!exists) {
+          const unit = refund.credits === 1 ? "credit" : "credits";
+          appendThreadEvent(this.deps, {
+            type: "system/operation",
+            scope: threadScope(),
+            threadId: refund.thread_id,
+            environmentId: thread.environmentId,
+            data: {
+              operation: "credit_refund",
+              operationId,
+              status: "completed",
+              message: `${refund.reason} · ${refund.credits.toLocaleString("en-US")} ${unit} refunded`,
+              metadata: {
+                creditRefund: {
+                  id: refund.id,
+                  kind: refund.kind,
+                  reason: refund.reason,
+                  credits: refund.credits,
+                  detail: refund.detail,
+                  at: refund.at,
+                },
+              },
+            },
+          });
+        }
+        if (this.recordedRefunds.size >= 500) this.recordedRefunds.clear();
+        this.recordedRefunds.add(refund.id);
+      } catch (error) {
+        this.warn("Failed to record credit refund notice", error, { refundId: refund.id, threadId: refund.thread_id });
+      }
+    }
   }
 
   getThread(threadId: string, db: DbQueryConnection = this.deps.db) { return getThread(db, threadId); }
@@ -245,15 +305,14 @@ export class CloudHostBridge {
 
   /** A Cloud agent's message to a Local thread, labeled with its sender like any agent message (ADR 0286). A queued
    *  one says what it waits for, or that a person must release it (#3184). */
-  async tellLocal(target: Thread, text: string, senderThreadId: string): Promise<{ state: string; status?: string; queuedMessageId?: string }> {
+  async tellLocal(target: Thread, text: string, senderThreadId: string, mode: "queue" | "steer" | "auto"): Promise<{ state: string; status?: string; queuedMessageId?: string }> {
     const [{ acceptThreadSendRequest }, { describeCoreWait }] = await Promise.all([import("../threads/thread-send-request.js"), import("../threads/queued-messages.js")]);
     const sent = await acceptThreadSendRequest(this.deps as LoggedPendingInteractionWorkSessionDeps, {
-      thread: target, payload: { input: [{ type: "text", text, mentions: [] }], mode: "queue-if-active", senderThreadId },
+      thread: target, payload: { input: [{ type: "text", text, mentions: [] }], mode: mode === "steer" ? "steer-if-active" : mode === "auto" ? "auto" : "queue-if-active", senderThreadId },
     });
     if (sent.delivery !== "queued") return { state: sent.delivery };
     const held = sent.queuedMessage;
     if (held.pausedByStop) return { state: "queued", queuedMessageId: held.id, status: "Held: that thread's queue is paused (Stop or lost-turn recovery), so it waits until resumed or sent explicitly. Don't send it again." };
-    if (held.waitingOn?.kind === "repeated-message") return { state: "queued", queuedMessageId: held.id, status: "Held: this exact message already ran several times in a row; someone must send or cancel it. Don't send it again." };
     const current = this.getThread(target.id) ?? target;
     if (held.waitingOn?.kind === "thread-busy" && failureHold(this.deps.db, current) === "sign-in") {
       return { state: "queued", queuedMessageId: held.id, status: "Held: its agent isn't signed in, or its login expired, so it waits until the user signs in. Don't send it again." };
@@ -261,6 +320,24 @@ export class CloudHostBridge {
     // describeCoreWait speaks to the user; here the reader is the sending agent.
     const why = held.waitingOn?.kind === "interaction" ? "the thread is waiting for the user to answer a pending question" : describeCoreWait(held.waitingOn);
     return { state: "queued", queuedMessageId: held.id, status: `Queued on the user's computer, not delivered yet: ${why}. It goes once that clears.` };
+  }
+
+  /** Rate-limit Cloud-to-Cloud tells relayed through this computer. */
+  reserveRepeatedTell(threadId: string, senderThreadId: string, text: string): () => void {
+    return reserveRepeatedMessageSend(this.deps.db, {
+      input: [{ type: "text", text, mentions: [] }],
+      senderThreadId,
+      threadId,
+    });
+  }
+
+  /** Cloudroom's own note to a Local agent, unless it `heard` the same from its own command. */
+  async noteLocal(threadId: string, text: string, heard: () => Promise<boolean>): Promise<void> {
+    if (this.getThread(threadId)?.executionTarget !== "local" || await heard()) return;
+    const { queueParentSystemMessage } = await import("../threads/parent-system-messages.js");
+    await queueParentSystemMessage(this.deps as LoggedPendingInteractionWorkSessionDeps, {
+      parentThreadId: threadId, input: [{ type: "text", text, mentions: [] }], systemMessageKind: "unlabeled", systemMessageSubject: null,
+    });
   }
 
   queuedMessageCount(threadId: string): number {
@@ -470,6 +547,8 @@ export class CloudHostBridge {
 
   emitThreadCreated(thread: Thread): void { emitPluginThreadCreated(thread); }
 
+  announceTurnFailed(threadId: string): void { announceCloudTurnFailed(threadId); }
+
   markTurnElsewhere(threadId: string, elsewhere: boolean): void {
     if (elsewhere) cloudTurnsElsewhere.add(threadId);
     else cloudTurnsElsewhere.delete(threadId);
@@ -499,7 +578,7 @@ export class CloudHostBridge {
     return Boolean(systemPrompt?.includes(ORGANIZATION_PLUGIN_INSTRUCTIONS_HEADER));
   }
 
-  resolvePluginMentions(input: PromptInput[]): Promise<PromptInput[]> { return withPluginContext(input); }
+  resolvePluginMentions(input: PromptInput[], threadId?: string): Promise<PromptInput[]> { return withPluginContext(input, threadId); }
 
   prepareInstructionInput(prompt: { text: string; content?: unknown }, customInstructions: string, limit: number) {
     return prepareCloudInstructionInput(prompt, customInstructions, limit);
@@ -514,7 +593,12 @@ export class CloudHostBridge {
     // Checked with the instructions even when this message won't carry them. The core's real limit is checked again on send.
     prepareCloudInstructionInput(prompt, resolveCustomInstructions(context), cloudPromptLimit(null));
     // An edit replaces a queued message and a rewind drops later ones, either of which may have carried them.
-    return { ...input, customInstructions: dueCustomInstructions(db, context, action === "edit" || action === "rewind") };
+    const fresh = action === "edit" || action === "rewind";
+    if (SLASH_COMMAND.test(prompt.text)) {
+      if (fresh) markCustomInstructionsLost(db, thread.id);
+      return { ...input, customInstructions: "" };
+    }
+    return { ...input, customInstructions: dueCustomInstructions(db, context, fresh) };
   }
 
   markInstructionsLost(db: DbQueryConnection, threadId: string): void { markCustomInstructionsLost(db, threadId); }

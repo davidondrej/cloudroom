@@ -139,6 +139,7 @@ import {
   emitPluginMessageQueued,
   emitPluginThreadDeleted,
 } from "../plugins/plugin-thread-events.js";
+import { endTerminals } from "../terminals/terminals.js";
 import { requeueRefusedTurnRequest } from "./queue-waits.js";
 import { failRefusedCompactFollowUp } from "./compact-follow-up.js";
 import { scheduleThreadProvisioningAdvance } from "./thread-provisioning.js";
@@ -286,6 +287,7 @@ interface FinalizeStoppedThreadArgs {
 }
 
 interface InterruptActiveTurnForThreadArgs {
+  activeTurnId: string;
   environmentId: string | null;
   providerCheckpointId?: string;
   reason: SystemThreadInterruptedReason;
@@ -1242,17 +1244,18 @@ export function settleThreadStopCommandResult(
       return emptyCommandResultSideEffects();
     }
 
-    finalizeStoppedThreadInTransaction(args.deps, {
+    const notice = finalizeStoppedThreadInTransaction(args.deps, {
       threadId: args.command.threadId,
     });
     return {
       postCommitActions: [
+        ...(notice ? [notice] : []),
         drainQueuedMessagesAfterStopAction(args.command.threadId),
       ],
     };
   }
 
-  finalizeStoppedThreadInTransaction(args.deps, {
+  const notice = finalizeStoppedThreadInTransaction(args.deps, {
     ...(args.report.result.providerCheckpointId !== null
       ? { providerCheckpointId: args.report.result.providerCheckpointId }
       : {}),
@@ -1261,6 +1264,7 @@ export function settleThreadStopCommandResult(
 
   return {
     postCommitActions: [
+      ...(notice ? [notice] : []),
       {
         run: (deps) => {
           dispatchSettledArchivedThreadProviderArchiveCommand(deps, {
@@ -1347,7 +1351,7 @@ export function deleteThreadOnMac(deps: AppDeps, thread: Thread): void {
   }
   void stopSharingDeleted(deps);
   cancelAbandonedProviderCreations(deps, thread.id);
-  deps.terminalSessions.closeDeletedThreadTerminals({ threadId: thread.id });
+  endTerminals(deps, { threadId: thread.id }, "thread-deleted");
   requestThreadStorageDeletion(
     deps,
     thread,
@@ -1389,10 +1393,10 @@ export function settleThreadPlanCancelCommandResult(
   if (activeTurnId !== null && activeTurnId !== args.command.expectedTurnId) {
     return emptyCommandResultSideEffects();
   }
-  finalizeStoppedThreadInTransaction(args.deps, {
+  const notice = finalizeStoppedThreadInTransaction(args.deps, {
     threadId: args.command.threadId,
   });
-  return emptyCommandResultSideEffects();
+  return { postCommitActions: notice ? [notice] : [] };
 }
 
 function dispatchThreadStartFromRequest(
@@ -2154,16 +2158,11 @@ function interruptActiveTurnForThreadInTransaction(
   deps: ThreadLifecycleTransactionDeps,
   args: InterruptActiveTurnForThreadArgs,
 ): boolean {
-  const activeTurnId = getActiveTurnId(deps, args.threadId);
-  if (!activeTurnId) {
-    return false;
-  }
-
   const providerThreadId = getLastProviderThreadId(deps, args.threadId);
 
   const appendedThreadInterruptedEvent =
     applyActiveTurnInterruptionInTransaction(deps, {
-      activeTurnId,
+      activeTurnId: args.activeTurnId,
       environmentId: args.environmentId,
       ...(args.providerCheckpointId !== undefined
         ? { providerCheckpointId: args.providerCheckpointId }
@@ -2459,7 +2458,7 @@ export function finalizeStoppedThread(
   args: FinalizeStoppedThreadArgs,
 ): void {
   const notificationBuffer = new NotificationBuffer();
-  deps.db.transaction(
+  const notice = deps.db.transaction(
     (tx) =>
       finalizeStoppedThreadInTransaction(
         {
@@ -2472,6 +2471,7 @@ export function finalizeStoppedThread(
     { behavior: "immediate" },
   );
   notificationBuffer.flushInto(deps.hub);
+  void notice?.run(deps);
   requestQueuedMessageDispatch(deps, {
     kind: "thread-ready",
     threadId: args.threadId,
@@ -2484,7 +2484,7 @@ export function finalizeStoppedThread(
 export function finalizeStoppedThreadInTransaction(
   deps: FinalizeStoppedThreadTransactionDeps,
   args: FinalizeStoppedThreadArgs,
-): void {
+): CommandResultPostCommitAction | undefined {
   const currentThread = getThread(deps.db, args.threadId);
   if (!currentThread) {
     return;
@@ -2499,10 +2499,14 @@ export function finalizeStoppedThreadInTransaction(
   let appendedThreadInterruptedEvent = false;
   const isActiveOrStopping =
     currentThread.status === "active" || currentThread.status === "stopping";
-  if (isActiveOrStopping) {
+  const activeTurnId = isActiveOrStopping
+    ? getActiveTurnId(deps, currentThread.id)
+    : null;
+  if (activeTurnId) {
     appendedThreadInterruptedEvent = interruptActiveTurnForThreadInTransaction(
       deps,
       {
+        activeTurnId,
         environmentId: currentThread.environmentId,
         ...(args.providerCheckpointId !== undefined
           ? { providerCheckpointId: args.providerCheckpointId }
@@ -2546,6 +2550,23 @@ export function finalizeStoppedThreadInTransaction(
         reason: interruptionReason,
         threadId: finalizedThread.id,
       });
+    }
+    // The guard can kill the provider before the daemon reports this turn's end.
+    if (
+      interruptionReason === "memory-limit" &&
+      activeTurnId &&
+      finalizedThread.status === "idle" &&
+      isParentNotifiableChildThread(finalizedThread) &&
+      !turnStartedBeforeBoot(finalizedThread, loadFailedTurn(deps.db, finalizedThread.id))
+    ) {
+      return {
+        run: (deps) => queueChildThreadTurnNotificationBestEffort(deps, {
+          childThread: finalizedThread,
+          parentThreadId: finalizedThread.parentThreadId,
+          turnId: activeTurnId,
+          turnStatus: "interrupted",
+        }),
+      };
     }
     return;
   }

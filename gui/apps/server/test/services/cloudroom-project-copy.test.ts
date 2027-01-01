@@ -1,12 +1,12 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { expect, it, vi } from "vitest";
 import type { CloudroomClient } from "../../src/services/cloudroom/client.js";
 import { cloudroomCommands, cloudroomThreads, createThread, getProject, replaceProjectGitRemoteUrl, setProjectGithubRepo } from "@cloudroom/db";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
-import { copyProject, envRefusal, githubRepository, gitSaid, ignoredHookScripts, localFiles, localProjectNote, movedRepos, pack, planProjectCopyOrThrow, packSkills, projectRemote, refreshProjectRemote, repoPlace, skillFiles } from "../../src/services/cloudroom/project-copy.js";
+import { copyProject, envRefusal, githubRepository, gitSaid, ignoredHookScripts, localFiles, localProjectNote, movedRepos, pack, planNewProjectCopy, planProjectCopyOrThrow, packSkills, projectRemote, refreshProjectRemote, repoPlace, skillFiles } from "../../src/services/cloudroom/project-copy.js";
 import { parseGhHostsLogin } from "../../src/services/cloudroom/sandboxes.js";
 import { redactSecrets } from "../../src/services/cloudroom/shares.js";
 import { projectCopyProgress, saveProjectCopyProgress } from "../../src/services/cloudroom/store.js";
@@ -101,6 +101,41 @@ it.skipIf(process.platform !== "linux")("names the Git-ignored scripts the proje
   }
 });
 
+it.skipIf(process.platform !== "linux")("an experiment's code comes as files: no clone, history, remote or .env files (docs/scopes/experiments.md)", async () => {
+  const harness = await createTestAppHarness();
+  const root = mkdtempSync(join(tmpdir(), "cloudroom-experiment-")), commands: string[] = [];
+  try {
+    // GitHub's archive holds one folder. The sandbox is bash here.
+    for (const [path, text] of [["app-1a2b/a.txt", "from GitHub"], ["mac/a.txt", "from here"], ["mac/.env", "KEY=secret"]] as const) {
+      mkdirSync(dirname(join(root, path)), { recursive: true });
+      writeFileSync(join(root, path), text);
+    }
+    execFileSync("tar", ["-czf", join(root, "code.tgz"), "-C", root, "app-1a2b"]);
+    const client = {
+      workspace: async (folder: string) => ({ path: join(root, folder) }),
+      alive: async () => {},
+      runOnVm: async ({ command, stdin }: { command: string; stdin?: string }, _signal?: AbortSignal, bytes?: Uint8Array) => {
+        commands.push(command);
+        const result = spawnSync("bash", ["-c", command], { cwd: root, input: bytes ?? Buffer.from(stdin ?? "", "hex") });
+        return { code: result.status ?? 1, stdout: result.stdout.toString("hex"), stderr: result.stderr.toString("hex") };
+      },
+    } as unknown as CloudroomClient;
+    const copied = async (workspace: string, repository: string | null) => {
+      const error = await new Promise((resolve) => copyProject(harness.deps, client, { threadId: "thr_exp", workspace, key: workspace, localPath: join(root, "mac"), repository, clone: repository !== null, copyAll: repository === null, teleport: false, noEnv: true, experiment: true, codeLink: async () => `file://${root}/code.tgz` }, resolve));
+      const git = (...args: string[]) => execFileSync("git", ["-C", join(root, workspace), ...args]).toString().trim();
+      return [error, git("branch", "--show-current"), git("remote"), git("log", "--format=%s"), git("ls-files"), readFileSync(join(root, workspace, "a.txt"), "utf8")];
+    };
+    expect(await copied("github", "https://github.com/acme/app")).toEqual([undefined, "main", "", "start", "a.txt", "from GitHub"]);
+    // The link opens the code, so it never lands in a command, which Core's diagnostics keep.
+    expect(commands.join("\n")).not.toMatch(/git clone|code\.tgz/);
+    // A small project that is not on GitHub is uploaded instead.
+    expect(await copied("files", null)).toEqual([undefined, "main", "", "start", "a.txt", "from here"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    await harness.cleanup();
+  }
+});
+
 it("Cloud threads started together share one scan of their project folder, and a later one scans again (#267)", async () => {
   const root = mkdtempSync(join(tmpdir(), "cloudroom-project-copy-"));
   try {
@@ -123,15 +158,15 @@ it("Cloud threads started together share one scan of their project folder, and a
   }
 });
 
-it("Windows packs non-ASCII and long file names so the sandbox's tar unpacks them unchanged (#2224)", async () => {
-  const root = mkdtempSync(join(tmpdir(), "cloudroom-project-copy-"));
+it("packs non-ASCII and long file names so the sandbox's tar unpacks them unchanged, as Windows' tar.exe couldn't (#2224)", async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "cloudroom-project-copy-")));
   const files = ["docs/Financiën.md", `src/${"lang-".repeat(30)}.ts`, "😀 notes.txt"];
   try {
     for (const path of files) {
       mkdirSync(dirname(join(root, path)), { recursive: true });
       writeFileSync(join(root, path), path);
     }
-    await pack(root, files, join(root, "out.tgz"), "win32");
+    await pack(root, files, join(root, "out.tgz"));
     mkdirSync(join(root, "cloud"));
     execFileSync("tar", ["-xzf", join(root, "out.tgz"), "-C", join(root, "cloud")]);
     expect(files.map((path) => readFileSync(join(root, "cloud", path), "utf8"))).toEqual(files);
@@ -244,7 +279,7 @@ it("a large project Cloud can't clone sends its skills with its .env files, so i
       runOnVm: async (_input: unknown, _signal?: AbortSignal, bytes?: Uint8Array) => { if (bytes?.length) pieces.push(Buffer.from(bytes)); return { code: 0, stdout: "", stderr: "" }; },
     } as unknown as CloudroomClient;
     // Skills alone are worth a copy, without any .env file.
-    const job = await planProjectCopyOrThrow(deps, client, thread.id, "w", { key: "skills" });
+    const job = await planProjectCopyOrThrow(deps, client, thread.id, "w", { key: "skills", keyList: async () => null });
     expect(job).toMatchObject({ repository: null, clone: false, copyAll: false });
     writeFileSync(join(root, ".env"), "S=1\n");
     await new Promise<void>((resolve) => copyProject(deps, client, job!, () => resolve()));
@@ -255,17 +290,18 @@ it("a large project Cloud can't clone sends its skills with its .env files, so i
     expect(await skillFiles(root)).toEqual([]);
     // A folder without Git lists them too, but never through a link out of the project.
     rmSync(join(root, ".git"), { recursive: true });
-    const paths = async () => (await skillFiles(root)).map((file) => file.path).sort();
+    const paths = async () => (await skillFiles(root)).sort();
     expect(await paths()).toEqual(skills);
     // A checkout nested in a skill folder is skipped whole, since its ignores aren't read.
     mkdirSync(join(root, ".claude/skills/vendored/.git"), { recursive: true });
     writeFileSync(join(root, ".claude/skills/vendored/SKILL.md"), "x");
     expect(await paths()).toEqual(skills);
-    // A file that grew since it was listed is left out, so the cap holds.
+    // A file that grew past the 10 MB cap since it was listed is left out, so the cap holds, and the others still go.
     const archive = join(outside, "skills.tgz"), listed = await skillFiles(root);
-    writeFileSync(join(root, ".agents/skills/review/SKILL.md"), "xx");
+    truncateSync(join(root, ".agents/skills/review/SKILL.md"), 11 * 1024 * 1024);
     expect(await packSkills(root, archive, listed)).toBe(true);
     expect(execFileSync("tar", ["-tzf", archive]).toString().trim()).toBe(".claude/skills/deploy/SKILL.md");
+    writeFileSync(join(root, ".agents/skills/review/SKILL.md"), "x");
     rmSync(archive);
     // So is a `.agents` that is its own checkout.
     mkdirSync(join(root, ".agents/.git"));
@@ -364,6 +400,34 @@ it("a clone whose checkout fails names the cause Git gave, not the footer after 
   expect(gitSaid(footer.join("\n"))).toBe(footer.join("\n"));
 });
 
+it("warming a project syncs an origin added later, only for this computer's folder (#5420)", async () => {
+  const harness = await createTestAppHarness();
+  const root = mkdtempSync(join(tmpdir(), "cloudroom-project-copy-"));
+  try {
+    const { deps } = harness;
+    const { host } = seedHostSession(deps, { id: "host_mine" });
+    const { host: other } = seedHostSession(deps, { id: "host_other" });
+    seedPrimaryHost(deps, host.id);
+    const { project } = seedProjectWithSource(deps, { hostId: host.id, path: root });
+    const { project: elsewhere } = seedProjectWithSource(deps, { hostId: other.id, path: root, name: "Other" });
+    const { sandboxes } = cloudroom(deps);
+    vi.spyOn(sandboxes, "account").mockResolvedValue({ website: "http://localhost", userId: "test", token: "fixture" });
+    const sync = vi.spyOn(sandboxes, "projects").mockResolvedValue({});
+    execFileSync("git", ["-C", root, "init", "-q"]);
+    execFileSync("git", ["-C", root, "remote", "add", "origin", "git@github.com:example/app.git"]);
+
+    await refreshProjectRemote(deps, elsewhere.id);
+    expect(getProject(deps.db, elsewhere.id)?.gitRemoteUrl).toBeNull();
+    await refreshProjectRemote(deps, project.id);
+    expect(sync).toHaveBeenCalledWith({ action: "upsert", project: expect.objectContaining({ project_id: project.id, repository: "https://github.com/example/app" }) });
+    expect(sync).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.restoreAllMocks();
+    rmSync(root, { recursive: true, force: true });
+    await harness.cleanup();
+  }
+});
+
 it("a project folder on this computer decides its repo: its own checkout's origin is saved, not the repo it was added inside (#1850) or an old one (#2548)", async () => {
   const harness = await createTestAppHarness();
   const root = mkdtempSync(join(tmpdir(), "cloudroom-project-copy-"));
@@ -439,7 +503,7 @@ it("a project whose GitHub origin has a token saves it clean and copies as a Git
     const saved = getProject(deps.db, project.id)?.gitRemoteUrl ?? null;
     expect(saved).toBe("https://github.com/example/app.git");
     // The template (sandboxProject) clones githubRepository(saved); the copy must agree, empty folder or pre-cloned.
-    const plan = (filled: boolean) => planProjectCopyOrThrow(deps, { workspace: async () => ({ path: "/w" }), runOnVm: async () => ({ code: filled ? 1 : 0 }) } as unknown as CloudroomClient, thread.id, "w");
+    const plan = (filled: boolean) => planProjectCopyOrThrow(deps, { workspace: async () => ({ path: "/w" }), runOnVm: async () => ({ code: filled ? 1 : 0 }) } as unknown as CloudroomClient, thread.id, "w", { keyList: async () => null });
     expect(await plan(false)).toMatchObject({ repository: githubRepository(saved), clone: true, copyAll: false });
     expect(await plan(true)).toMatchObject({ repository: githubRepository(saved), clone: false, copyAll: false });
     // A project with neither a local folder on this machine nor a GitHub remote skips /v1/workspaces altogether.
@@ -450,6 +514,74 @@ it("a project whose GitHub origin has a token saves it clean and copies as a Git
     expect(workspaceChecked).toBe(false);
   } finally {
     rmSync(app, { recursive: true, force: true });
+    await harness.cleanup();
+  }
+});
+
+it("a lost session's copy plan asks for its key list only with a folder here to send, and never waits past 10 seconds (ADR 0160)", async () => {
+  const harness = await createTestAppHarness();
+  const folder = mkdtempSync(join(tmpdir(), "cloudroom-project-copy-"));
+  try {
+    const { deps } = harness;
+    const { host } = seedHostSession(deps, { id: "host_slow" });
+    seedPrimaryHost(deps, host.id);
+    // The website never answers.
+    let asked = () => {};
+    const asking = new Promise<void>((resolve) => { asked = resolve; });
+    const keyList = vi.fn(() => { asked(); return new Promise<null>(() => {}); });
+    const plan = (path: string, githubRepoId: number) => {
+      const { project } = seedProjectWithSource(deps, { hostId: host.id, path });
+      setProjectGithubRepo(deps.db, deps.hub, project.id, { githubRepoId, gitRemoteUrl: "https://github.com/example/app" });
+      const thread = createThread(deps.db, deps.hub, { executionTarget: "cloud", projectId: project.id, providerId: "codex", status: "idle" });
+      return planNewProjectCopy(deps, { workspace: async () => null } as unknown as CloudroomClient, thread.id, "w", { key: thread.id, keyList });
+    };
+    expect(await plan(join(folder, "missing"), 1)).toMatchObject({ clone: true, localPath: null });
+    expect(keyList).not.toHaveBeenCalled();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    const slow = plan(folder, 2);
+    await asking;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(await slow).toMatchObject({ clone: true, localPath: folder, noEnv: true });
+  } finally {
+    vi.useRealTimers();
+    rmSync(folder, { recursive: true, force: true });
+    await harness.cleanup();
+  }
+});
+
+it.skipIf(process.platform === "win32")("slow Git on this computer never uses up the sandbox's time, and holds a new thread's note for 2 seconds at most (ADR 0160)", async () => {
+  const harness = await createTestAppHarness();
+  const folder = mkdtempSync(join(tmpdir(), "cloudroom-slow-git-"));
+  try {
+    const { deps } = harness;
+    const { host } = seedHostSession(deps, { id: "host_slow_git" });
+    seedPrimaryHost(deps, host.id);
+    const seed = (name: string, remote: string | null) => {
+      mkdirSync(join(folder, name));
+      const { project } = seedProjectWithSource(deps, { hostId: host.id, path: join(folder, name) });
+      if (remote) setProjectGithubRepo(deps.db, deps.hub, project.id, { githubRepoId: 1, gitRemoteUrl: remote });
+      return project;
+    };
+    const github = seed("github", "https://github.com/example/app"), plain = seed("plain", null);
+    const thread = createThread(deps.db, deps.hub, { executionTarget: "cloud", projectId: github.id, providerId: "codex", status: "idle" });
+    mkdirSync(join(folder, "bin"));
+    writeFileSync(join(folder, "bin", "git"), `#!/bin/sh\ncase "$*" in *"remote get-url origin") sleep "$SLOW_GIT";; esac\nPATH='${process.env.PATH}' exec git "$@"\n`, { mode: 0o755 });
+    vi.stubEnv("PATH", `${join(folder, "bin")}:${process.env.PATH}`);
+    // The sandbox's 6 seconds are 300 ms here, and Git takes longer than that.
+    vi.stubEnv("SLOW_GIT", "0.6");
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) => timeout(Math.ceil(ms / 20)));
+    const workspace = vi.fn(async (_: string, signal?: AbortSignal) => { signal?.throwIfAborted(); return null; });
+    expect(await planNewProjectCopy(deps, { workspace } as unknown as CloudroomClient, thread.id, "w", { key: thread.id, keyList: async () => null })).toMatchObject({ clone: true });
+    expect(workspace).toHaveBeenCalledOnce();
+    vi.stubEnv("SLOW_GIT", "4");
+    const began = Date.now();
+    expect(await Promise.all([localProjectNote(deps, github.id), localProjectNote(deps, plain.id)])).toEqual([undefined, expect.stringMatching(/^This project has no supported Git remote saved, and its folder was too slow to check.*room-cli mac pull/)]);
+    expect(Date.now() - began).toBeLessThan(3_500);
+  } finally {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    rmSync(folder, { recursive: true, force: true });
     await harness.cleanup();
   }
 });

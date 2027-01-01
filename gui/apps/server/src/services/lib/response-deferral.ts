@@ -4,6 +4,7 @@ import { runtimeErrorLogFields } from "./error-log-fields.js";
 interface DeferredWorkArgs {
   config: Pick<ServerRuntimeConfig, "isDevelopment">;
   context?: Record<string, boolean | number | string | null | undefined>;
+  delayMs?: number;
   logger: Pick<ServerLogger, "warn">;
   name: string;
   work: () => Promise<void>;
@@ -24,7 +25,7 @@ async function runDeferredWork(args: DeferredWorkArgs): Promise<void> {
 }
 
 export function deferAfterResponse(args: DeferredWorkArgs): void {
-  setImmediate(() => {
-    void runDeferredWork(args);
-  });
+  const run = () => void runDeferredWork(args);
+  if (args.delayMs === undefined) setImmediate(run);
+  else setTimeout(run, args.delayMs).unref();
 }

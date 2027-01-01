@@ -4,6 +4,7 @@ import { Input } from "@cloudroom/shared-ui/input";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   Popover,
+  PopoverAnchor,
   PopoverContent,
   PopoverTrigger,
 } from "@cloudroom/shared-ui/popover";
@@ -70,6 +71,8 @@ function searchEmojis(emojis: Emoji[], query: string): Emoji[] {
 }
 
 interface EmojiPickerProps {
+  /** The picker opens under this, not under its own small button, so it covers nothing in the popup. */
+  anchorRef: RefObject<HTMLElement | null>;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   autoFocusSearch: boolean;
@@ -82,6 +85,7 @@ interface EmojiPickerProps {
 }
 
 export function EmojiPicker({
+  anchorRef,
   open,
   onOpenChange,
   autoFocusSearch,
@@ -137,6 +141,7 @@ export function EmojiPicker({
 
   return (
     <Popover open={open} onOpenChange={handleOpenChange}>
+      <PopoverAnchor virtualRef={anchorRef as RefObject<HTMLElement>} />
       <TooltipProvider delayDuration={300}>
         <Tooltip>
           <TooltipTrigger asChild>
@@ -151,7 +156,7 @@ export function EmojiPicker({
                 aria-keyshortcuts={shortcut.ariaKeyshortcuts}
                 disabled={disabled}
                 className={cn(
-                  "relative isolate flex h-7 w-[18px] shrink-0 cursor-pointer items-center justify-center text-[17px] leading-none text-subtle-foreground outline-none transition-colors before:absolute before:-inset-x-[3px] before:inset-y-0.5 before:-z-10 before:rounded-[7px] before:transition-colors hover:text-foreground hover:before:bg-state-hover focus-visible:before:ring-1 focus-visible:before:ring-ring disabled:pointer-events-none disabled:opacity-50 data-[state=open]:text-foreground data-[state=open]:before:bg-state-hover",
+                  "relative isolate flex h-7 w-[18px] shrink-0 cursor-pointer items-center justify-center text-[17px] leading-none text-subtle-foreground outline-none transition-colors before:absolute before:-inset-x-[3px] before:inset-y-0.5 before:-z-10 before:rounded-[7px] before:transition-colors hover:text-foreground hover:before:bg-state-hover focus-visible:before:ring-1 focus-visible:before:ring-ring disabled:pointer-events-none data-[state=open]:text-foreground data-[state=open]:before:bg-state-hover",
                   // Lines the bare plus up with the title above it.
                   !value && "-translate-x-[3px]",
                 )}
@@ -174,7 +179,8 @@ export function EmojiPicker({
       <PopoverContent
         align="start"
         side="bottom"
-        sideOffset={8}
+        // Past the popup's own padding, so it starts below the card.
+        sideOffset={32}
         collisionPadding={16}
         mobileTitle={label}
         onOpenAutoFocus={(event) => {
@@ -186,7 +192,7 @@ export function EmojiPicker({
             searchRef.current?.focus();
           }
         }}
-        className="flex w-[284px] flex-col overflow-hidden rounded-xl p-0 sm:max-h-[max(12rem,50dvh-6rem)]"
+        className="flex w-[284px] flex-col overflow-hidden rounded-xl p-0 sm:max-h-[max(9rem,50dvh-7.5rem)]"
         onCloseAutoFocus={(event) => event.preventDefault()}
       >
         <div className="relative shrink-0 p-2 pb-1">

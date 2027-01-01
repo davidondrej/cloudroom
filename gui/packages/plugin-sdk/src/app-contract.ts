@@ -387,6 +387,27 @@ export interface PluginFileOpenerSource {
   experimental_hostId?: string;
 }
 
+/** One of a file viewer's own items in the file's menu. Experimental: see docs/api_to_audit.md. */
+export interface ExperimentalPluginFileMenuItem {
+  id: string;
+  label: string;
+  /** A Cloudroom icon name. */
+  icon?: string;
+  /** Set for a setting that is on or off. Shows a check mark when on. */
+  checked?: boolean;
+  disabled?: boolean;
+  onSelect: () => void;
+}
+
+/** What a file viewer adds to the panel's top bar. Experimental: see docs/api_to_audit.md. */
+export interface ExperimentalPluginFileMenuProps {
+  items?: readonly ExperimentalPluginFileMenuItem[];
+  /** A state the user should see, like "Unsaved changes". Shows as a dot. */
+  status?: string | null;
+  /** Replaces Cloudroom's download of this file, for example with the copy already loaded. */
+  onDownload?: () => void;
+}
+
 /** Props passed to a `fileOpener` component (rendered as a panel file tab). */
 export interface PluginFileOpenerProps {
   path: string;
@@ -412,6 +433,14 @@ export interface PluginFileOpenerProps {
   Original: ComponentType;
   /** @deprecated Renamed to `Original` in SDK 0.4.16; removed in bb 0.42. */
   experimental_Original?: ComponentType;
+  /**
+   * Puts this file's buttons in the panel's top bar, next to its tab: download, and a menu with "Open in editor", "Copy
+   * path" and the like, after your own `items`. Render it once, anywhere, instead of a bar of your own. Don't render it
+   * with `Original`, which brings its own. Older hosts omit this prop.
+   *
+   * @experimental Audit before relying on this as a stable contract.
+   */
+  experimental_FileMenu?: ComponentType<ExperimentalPluginFileMenuProps>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1559,6 +1588,11 @@ export interface PluginThreadHeaderActionRegistration {
    * accessible name.
    */
   title: string;
+  /**
+   * `share` puts it in the header's Share menu instead, as a row about who
+   * sees the thread. It mounts while the menu is open, with no height limit.
+   */
+  placement?: "share";
   component: ComponentType<PluginThreadHeaderActionProps>;
 }
 

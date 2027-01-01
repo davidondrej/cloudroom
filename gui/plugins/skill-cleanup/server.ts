@@ -1,9 +1,10 @@
+import { realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { defineRpcContract, type RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { draftRewriteProposals, type AiCompleteFn } from "./src/rewriter.js";
-import { applyRewriteProposal, archiveProposal, restoreHistoryEntry, scanGlobalSkills } from "./src/scanner.js";
+import { applyRewriteProposal, archiveProposal, discoverSkills, restoreHistoryEntry, scanGlobalSkills } from "./src/scanner.js";
 import {
   cleanupStateSchema,
   configSchema,
@@ -167,7 +168,12 @@ export function createSkillCleanupPlugin(options: SkillCleanupPluginOptions = {}
     async function applyById(id: string): Promise<CleanupState> {
       const target = state.proposals.find((p) => p.id === id);
       if (!target) throw new Error(`Proposal not found: ${id}`);
-      const entry = await applyOne(target, now());
+      const ts = now();
+      const targetPath = await realpath(target.path).catch(() => target.path);
+      if (target.kind !== "rewrite-bloated" && (await discoverSkills(homeDir, state.config, ts)).hasLinkedFile(targetPath)) {
+        throw new Error("Another skill links into this folder. Run a fresh scan.");
+      }
+      const entry = await applyOne(target, ts);
       return persist({ ...state, proposals: state.proposals.filter((p) => p.id !== id), history: [entry, ...state.history] });
     }
 
@@ -175,7 +181,10 @@ export function createSkillCleanupPlugin(options: SkillCleanupPluginOptions = {}
       const ts = now();
       const applied: HistoryEntry[] = [];
       const failed: Proposal[] = [];
-      for (const p of state.proposals) {
+      const proposals = state.proposals;
+      const { hasLinkedFile } = await discoverSkills(homeDir, state.config, ts);
+      for (const p of proposals) {
+        if (p.kind !== "rewrite-bloated" && hasLinkedFile(await realpath(p.path).catch(() => p.path))) continue;
         try {
           applied.push(await applyOne(p, ts));
         } catch (error) {

@@ -86,10 +86,12 @@ export function readFirefoxCookieDatabase(
 
 export async function readFirefoxCookies(
   cookieDatabasePath: string,
+  dataDir: string,
 ): Promise<ImportedCookie[]> {
   try {
     return await withCookieDatabaseSnapshot(
       cookieDatabasePath,
+      dataDir,
       readFirefoxCookieDatabase,
     );
   } catch (error) {

@@ -13,6 +13,8 @@ import type {
   PluginMachineProviderResource,
 } from "@cloudroom/plugin-sdk/machine-provider";
 import { handleHostRemoved } from "../../internal/session-owner-side-effects.js";
+import { toHostResponse } from "../lib/entity-lookup.js";
+import { weakMapGetOrCreate } from "../lib/per-db-registry.js";
 import {
   getMachineProvider,
   invokeMachineProvider,
@@ -295,12 +297,11 @@ export function isStaleLifecycleOpError(caught: unknown): boolean {
 const coordinators = new WeakMap<object, HostOperationCoordinator>();
 
 export function machineOpsForDb(db: object): HostOperationCoordinator {
-  let coord = coordinators.get(db);
-  if (coord === undefined) {
-    coord = new HostOperationCoordinator();
-    coordinators.set(db, coord);
-  }
-  return coord;
+  return weakMapGetOrCreate(
+    coordinators,
+    db,
+    () => new HostOperationCoordinator(),
+  );
 }
 
 // A daemon session marks its host seen, so no lastSeenAt means it never connected.
@@ -464,31 +465,10 @@ export function formatMachineHostResponse(
   row: MachineHostRow,
   deps: Pick<MachineOrchestrationDeps, "hub">,
 ): Host {
-  const teardown =
-    row.teardownStatus === null
-      ? null
-      : { attempt: row.teardownAttempt, status: row.teardownStatus };
-
-  return {
-    createdAt: row.createdAt,
-    id: row.id,
-    lastRejectedProtocolVersion: row.lastRejectedProtocolVersion,
-    lastSeenAt: row.lastSeenAt,
-    lifecycle: {
-      message: row.statusMessage,
-      pendingLog: row.pendingLog,
-      phase: row.phase,
-      suspendedAt: row.suspendedAt,
-      teardown,
-    },
-    machineProviderId: row.machineProviderId,
-    maxPermissionMode: row.maxPermissionMode,
-    name: row.name,
-    platform: row.platform,
-    status: deps.hub.hasDaemonForHost(row.id) ? "connected" : "disconnected",
-    type: row.type,
-    updatedAt: row.updatedAt,
-  };
+  return toHostResponse(
+    row,
+    deps.hub.hasDaemonForHost(row.id) ? "connected" : "disconnected",
+  );
 }
 
 export function expireActiveMachineSessions(

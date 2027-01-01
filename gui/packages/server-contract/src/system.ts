@@ -275,6 +275,8 @@ export const systemConfigResponseSchema = z.object({
   primaryHostId: text.nullable(),
   primaryHostPlatform: hostPlatformSchema.nullable(),
   telemetryAllowed: flag.optional(),
+  /** The user's time zone now: `generalSettings.timeZone`, or this computer's. */
+  timeZone: nonEmpty,
   voiceTranscriptionEnabled: flag,
   aiServices: z.object({
     inference: nonEmpty,

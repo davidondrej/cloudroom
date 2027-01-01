@@ -1,8 +1,10 @@
 import { useContext, type KeyboardEvent, type MouseEvent } from "react";
 import { NodeViewWrapper, type NodeViewProps } from "@tiptap/react";
 import {
+  isExperimentLabel,
   isHarnessCommand,
   isSkillMention,
+  PROMPT_EXPERIMENT_CLASS,
   PROMPT_HARNESS_COMMAND_CLASS,
   PROMPT_MENTION_PILL_CLASS,
   PROMPT_SKILL_MENTION_CLASS,
@@ -13,7 +15,7 @@ import { promptMentionClipboardDataAttributes } from "@/components/promptbox/men
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { PromptMentionLinkContext } from "./prompt-mention-link";
 import { parsePromptEditorMentionAttrs } from "./prompt-editor-serialization";
-import { useThreadTitleDisplayText } from "@/components/thread/ThreadTitleMentions";
+import { useLiveThreadName } from "@/components/thread/ThreadTitleMentions";
 
 // Pills paint their own selected tint (see `.prompt-mention-selected`), so
 // they hide the native highlight. Skills and harness commands are plain text
@@ -24,8 +26,10 @@ const EDITOR_PILL_CLASS =
 export function PromptMentionPillNodeView({ node }: NodeViewProps) {
   const resolveLink = useContext(PromptMentionLinkContext);
   const attrs = parsePromptEditorMentionAttrs(node.attrs);
-  const threadDisplayLabel = useThreadTitleDisplayText(
-    attrs?.resource.kind === "thread" ? attrs.resource.label : "",
+  const thread = attrs?.resource.kind === "thread" ? attrs.resource : null;
+  const threadDisplayLabel = useLiveThreadName(
+    thread?.threadId ?? null,
+    thread?.label ?? "",
   );
   const fallbackSerializedText =
     typeof node.attrs.serializedText === "string"
@@ -92,7 +96,11 @@ export function PromptMentionPillNodeView({ node }: NodeViewProps) {
           ? PROMPT_HARNESS_COMMAND_CLASS
           : isSkill
             ? PROMPT_SKILL_MENTION_CLASS
-            : cn(PROMPT_MENTION_PILL_CLASS, EDITOR_PILL_CLASS),
+            : cn(
+                PROMPT_MENTION_PILL_CLASS,
+                EDITOR_PILL_CLASS,
+                isExperimentLabel(resource) && PROMPT_EXPERIMENT_CLASS,
+              ),
         activate && "cursor-pointer",
         activate && isSkill && "hover:underline",
       )}

@@ -7,7 +7,7 @@ import { callPluginRpc } from "@/lib/plugins/sdk-hooks";
 import { wsManager } from "@/lib/net/socket";
 
 const PLUGIN = "accounts";
-const PROVIDERS = new Set(["claude-code", "codex", "acp-cursor", "acp-antigravity"]);
+const PROVIDERS = new Set(["claude-code", "codex", "acp-cursor", "acp-grok", "acp-antigravity"]);
 const QUERY_KEY = "plan-limit-accounts";
 
 const accountsSchema = z.array(

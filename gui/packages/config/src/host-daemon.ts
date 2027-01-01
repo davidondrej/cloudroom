@@ -20,6 +20,23 @@ import { validateOptionalUrl } from "./public-url.js";
 import { validatePortNumber } from "./runtime.js";
 import { loadServerUrlValue } from "./server-url.js";
 
+/**
+ * "1" only from room-runtime, for the daemon it starts next to its own server:
+ * that server shares the daemon's data folder, so it must prove it is this
+ * user's Cloudroom before it gets the host key (#4456). A loopback URL alone
+ * never means this: SSH tunnels use them too.
+ */
+export const SERVER_SHARES_DATA_DIR_ENV = "ROOM_SERVER_SHARES_DATA_DIR";
+
+/** Reads SERVER_SHARES_DATA_DIR_ENV, then deletes it in every letter case (Windows reads env names case-blind), so no child inherits it. */
+export function takeServerSharesDataDir(env: NodeJS.ProcessEnv): boolean {
+  const shares = env[SERVER_SHARES_DATA_DIR_ENV] === "1";
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === SERVER_SHARES_DATA_DIR_ENV) delete env[key];
+  }
+  return shares;
+}
+
 interface HostDaemonConnectionConfig {
   ROOM_APP_URL: string;
   ROOM_DEV_APP_PORT?: number;

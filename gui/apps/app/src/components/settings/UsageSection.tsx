@@ -7,9 +7,9 @@ import { SettingsSection } from "@/components/ui/settings-section.js";
 /** One color per model or thread, picked so color-blind readers can tell them apart. Lime is the app's own; gray is the rest. */
 export const COLORS = ["var(--primary)", "#3987e5", "#d95926", "#2bb5a0"], REST = "color-mix(in oklab, var(--foreground) 38%, var(--background))";
 
-export function Stat({ label, value, sub }: { label: string; value: string; sub?: string }) {
+export function Stat({ label, value, sub, title }: { label: string; value: string; sub?: string; title?: string }) {
   return (
-    <div className="min-w-0 flex-1 border border-border px-3.5 py-3">
+    <div title={title} className="min-w-0 flex-1 border border-border px-3.5 py-3">
       <div className="text-[11px] tracking-[0.08em] text-muted-foreground uppercase">{label}</div>
       <div className="mt-1 truncate font-mono text-xl text-foreground tabular-nums">
         {value}
@@ -58,6 +58,16 @@ export function UsageSection<TRange extends UsageRange, TData>({ title, descript
 
 export const sum = (values: readonly number[]) => values.reduce((total, value) => total + value, 0);
 export const n = (value: number) => Math.round(value).toLocaleString("en-US");
+/** "62%", or "4.3%" for small ones. */
+export const percent = (part: number, all: number) => {
+  const value = all > 0 ? (part / all) * 100 : 0;
+  return `${value >= 10 ? Math.round(value) : value.toFixed(1)}%`;
+};
+/** Up or down against the range before: "↑ 4.5×", "↓ 11%". */
+export function change(now: number, before: number) {
+  const ratio = now / before;
+  return `${ratio >= 1 ? "↑" : "↓"} ${ratio >= 2 ? `${ratio.toFixed(1)}×` : `${Math.abs(Math.round((ratio - 1) * 100))}%`}`;
+}
 /** 1,234,567 → "1.23M". */
 export function short(value: number): string {
   for (const [unit, size] of [["B", 1e9], ["M", 1e6], ["K", 1e3]] as const) {
@@ -76,4 +86,31 @@ export function dayTicks(startDate: string, days: number): { i: number; text: st
   const step = days <= 7 ? 1 : days <= 30 ? 7 : 14, last = days - 1;
   return Array.from({ length: days }, (_, i) => i).filter((i) => (last - i) % step === 0)
     .map((i) => ({ i, text: i === last ? "today" : dayText(startDate, i, days <= 7 ? { weekday: "short" } : undefined).toLowerCase() }));
+}
+
+export function smooth(values: number[], sigma: number) {
+  const reach = Math.ceil(sigma * 3);
+  return values.map((_, i) => {
+    let sum = 0, weight = 0;
+    for (let o = -reach; o <= reach; o++) {
+      const v = values[i + o];
+      if (v === undefined) continue;
+      const k = Math.exp(-(o * o) / (2 * sigma * sigma));
+      sum += v * k; weight += k;
+    }
+    return sum / weight;
+  });
+}
+/** Monotone cubic through the points, so the wave never dips below zero. */
+export function curve(points: [number, number][]) {
+  const k = points.length, dx: number[] = [], m: number[] = [], t: number[] = [];
+  for (let i = 0; i < k - 1; i++) { dx[i] = points[i + 1]![0] - points[i]![0]; m[i] = (points[i + 1]![1] - points[i]![1]) / dx[i]!; }
+  t[0] = m[0]!; t[k - 1] = m[k - 2]!;
+  for (let i = 1; i < k - 1; i++) t[i] = m[i - 1]! * m[i]! <= 0 ? 0 : (m[i - 1]! + m[i]!) / 2;
+  let d = `M${points[0]![0]},${points[0]![1]}`;
+  for (let i = 0; i < k - 1; i++) {
+    const [x0, y0] = points[i]!, [x1, y1] = points[i + 1]!, h = dx[i]! / 3;
+    d += ` C${x0 + h},${y0 + t[i]! * h} ${x1 - h},${y1 - t[i + 1]! * h} ${x1},${y1}`;
+  }
+  return d;
 }

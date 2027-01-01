@@ -48,9 +48,12 @@ export type {
 } from "@cloudroom/plugin-sdk";
 
 export class PluginContextStaleError extends Error {
-  constructor(readonly pluginId: string) {
+  constructor(
+    readonly pluginId: string,
+    reason = "it was reloaded or disabled",
+  ) {
     super(
-      `plugin "${pluginId}" used a stale API handle — it was reloaded or disabled; re-entry happens via a fresh factory call`,
+      `plugin "${pluginId}" used a stale API handle — ${reason}; re-entry happens via a fresh factory call`,
     );
     this.name = "PluginContextStaleError";
   }
@@ -292,7 +295,7 @@ const DEFAULT_INFERENCE_TIMEOUT_MS = 30_000;
 const MAX_INFERENCE_TIMEOUT_MS = 120_000;
 
 interface ApiLifecycleControl {
-  assertLive(): void;
+  assertLive(reason?: string): void;
   isActivated(): boolean;
   emitLog(level: "debug" | "info" | "warn" | "error", message: string): void;
 }
@@ -560,6 +563,77 @@ function createDeferredRegistry<
   };
 }
 
+// A detached callback can retain a database, statement or transaction across reload.
+function openPluginDatabase(
+  path: string,
+  ctrl: ApiLifecycleControl,
+): Database.Database {
+  const db = new Database(path);
+  const { prepare: nativePrepare, transaction: nativeTransaction } = db;
+  const check = () => ctrl.assertLive("the database connection is not open");
+  const guard = (run: Database.Transaction["default"]) =>
+    function (this: unknown, ...args: unknown[]) {
+      check();
+      return Reflect.apply(run, this, args);
+    };
+
+  function prepare(this: Database.Database, sql: string) {
+    check();
+    const statement = nativePrepare.call(this, sql);
+    return new Proxy(statement, {
+      get(target, key, receiver) {
+        const method = Reflect.get(target, key);
+        if (typeof method !== "function" || key === "constructor")
+          return method;
+        // Native methods need the original statement. Chained calls like pluck() must stay guarded.
+        return function (this: unknown, ...args: unknown[]) {
+          check();
+          const result = Reflect.apply(
+            method,
+            this === receiver ? target : this,
+            args,
+          );
+          return result === target ? receiver : result;
+        };
+      },
+    });
+  }
+
+  function transaction(
+    this: Database.Database,
+    fn: Database.Transaction["default"],
+  ) {
+    check();
+    const tx = nativeTransaction.call(this, fn);
+    // Each mode exposes the same read-only set of modes, including itself.
+    const modes = {
+      default: guard(tx.default),
+      deferred: guard(tx.deferred),
+      immediate: guard(tx.immediate),
+      exclusive: guard(tx.exclusive),
+    };
+    for (const run of Object.values(modes)) {
+      Object.defineProperty(run, "database", { value: this, enumerable: true });
+      for (const [name, mode] of Object.entries(modes)) {
+        Object.defineProperty(run, name, { value: mode });
+      }
+    }
+    return modes.default;
+  }
+
+  return new Proxy(db, {
+    get(target, key, receiver) {
+      const value = Reflect.get(target, key, receiver);
+      if (Object.hasOwn(target, key)) return value;
+      if (key === "prepare") return prepare;
+      if (key === "transaction") return transaction;
+      if (key === "exec" || key === "pragma" || key === "explain")
+        return guard(value);
+      return value;
+    },
+  });
+}
+
 function buildStorageSurface(
   options: CreatePluginApiOptions,
   ctrl: ApiLifecycleControl,
@@ -606,7 +680,7 @@ function buildStorageSurface(
       }
       const dir = join(dataDir, "plugins", pluginId);
       mkdirSync(dir, { recursive: true });
-      const handle = new Database(join(dir, "data.db"));
+      const handle = openPluginDatabase(join(dir, "data.db"), ctrl);
       handle.pragma("journal_mode = WAL");
       handle.pragma("busy_timeout = 5000");
       openDb = handle;
@@ -1385,8 +1459,8 @@ export function createPluginApi(options: CreatePluginApiOptions) {
     instructionProvider: null,
   };
   const ctrl: ApiLifecycleControl = {
-    assertLive() {
-      if (invalidated) throw new PluginContextStaleError(pluginId);
+    assertLive(reason) {
+      if (invalidated) throw new PluginContextStaleError(pluginId, reason);
     },
     isActivated: () => activated,
     emitLog(level, message) {

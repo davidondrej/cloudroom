@@ -2315,6 +2315,35 @@ describe("codex error and warning translation", () => {
     expect(readyEvents).toEqual([]);
   });
 
+  it("suggests checking a missing Windows MCP path and keeps login advice for auth failures", () => {
+    const platform = process.platform;
+    const harness = createHarness();
+    const warning = (error: string) =>
+      harness.translate({
+        jsonrpc: "2.0",
+        method: "mcpServer/startupStatus/updated",
+        params: { name: "docs", status: "failed", error },
+      })[0];
+    Object.defineProperty(process, "platform", { value: "win32" });
+    try {
+      const missing = warning(
+        "The system cannot find the path specified. (os error 3)",
+      );
+      expect(missing).toMatchObject({
+        summary: "MCP server docs did not start. Its command was not found.",
+        details: expect.stringContaining("codex mcp get docs"),
+      });
+      expect(missing).not.toMatchObject({
+        details: expect.stringContaining("mcp login"),
+      });
+      expect(warning("401 Unauthorized")).toMatchObject({
+        details: expect.stringContaining("codex mcp login docs"),
+      });
+    } finally {
+      Object.defineProperty(process, "platform", { value: platform });
+    }
+  });
+
   it("names OpenAI plugins with plain ids in one shared MCP warning", () => {
     expect(
       codexPluginMcpWarning([

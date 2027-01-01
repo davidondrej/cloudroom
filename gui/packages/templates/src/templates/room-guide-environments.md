@@ -200,16 +200,18 @@ Remote access (cloudroom connect):
   room-cli connect phone                        Show how to set up Cloudroom on your phone
   room-cli connect sign-out-phones              Sign out every phone and browser
   room-cli connect expose <port> [--host <name-or-id>]    Share a host's HTTP port
+      [--name <words-with-dashes>]                        Pick the link's name yourself
   room-cli connect unexpose <port> [--host <name-or-id>]  Stop sharing on that host
   room-cli connect shares [--host <name-or-id>]           List that host's shares
 
   Port sharing works from threads on any enrolled host. In a thread,
   `room-cli connect expose <port>` resolves the thread environment's host; outside a
   thread it defaults to the server host. `--host <name-or-id>` overrides that
-  choice for expose, unexpose, and shares. Server-host URLs use
-  `https://<id>--<port>.cloudroom.run`; remote-host URLs use
-  `https://<machine-id>--<port>.cloudroom.run` and proxy directly through that
-  machine's daemon. Only phones and browsers signed in to this computer can open them;
+  choice for expose, unexpose, and shares. Start the server first: the link gets a
+  readable name from the page's title and folder, like
+  `https://todo-list-app.cloudroom.run`, and the app keeps it. The port's own address,
+  `https://<id>--<port>.cloudroom.run`, works too (`<machine-id>` for a remote host,
+  proxied directly through that machine's daemon). Only phones and browsers signed in to this computer can open them;
   they are not public internet links. Agents should run expose from the thread that
   started the server, share the returned URL, and unexpose from the same thread when
   it stops. `room-cli connect status` shows all shares with host + URL. `shares --json`

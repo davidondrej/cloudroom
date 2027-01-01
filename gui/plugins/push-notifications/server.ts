@@ -167,7 +167,7 @@ export function createPushNotificationsPlugin(options: PluginOptions = {}) {
       const interactions = await room.sdk.threads.interactions.list({ threadId }).catch(() => null);
       if (interactions === null || interactions.some((interaction) => interaction.status === "pending")) return;
       const notification = resolveNotification(thread, { bodies: { loop: loop.text }, eventAt }, null);
-      if (notification?.kind === "loop") await publishLoop(loop, { title: notification.title, body: notification.body, threadId, channels });
+      if (notification?.kind === "loop") await publishLoop(loop, { ...notification, threadId, channels });
     }
 
     async function flush(threadId: string, events: PendingEvents) {
@@ -185,15 +185,15 @@ export function createPushNotificationsPlugin(options: PluginOptions = {}) {
             ) ?? null);
       const notification = resolveNotification(thread, loop ? { ...events, bodies: { ...events.bodies, loop: loop.text } } : events, openInteraction);
       if (notification === null || !running) return;
-      const { kind, ...message } = notification;
+      const { kind } = notification;
       // This computer's alerts only with a channel on; a Local thread's phones get theirs either way.
       if (channels.length > 0) {
-        if (kind === "loop" && loop) return publishLoop(loop, { ...message, threadId, channels });
-        publish({ ...message, threadId, channels });
+        if (kind === "loop" && loop) return publishLoop(loop, { ...notification, threadId, channels });
+        publish({ ...notification, threadId, channels });
       }
       // Loop alerts are Cloud runs; their phone push comes from Core.
       if (thread.executionTarget !== "cloud" && kind !== "loop") {
-        await toPhones(thread, { kind, ...message }).catch((error: unknown) => {
+        await toPhones(thread, { ...notification, kind }).catch((error: unknown) => {
           room.log.warn(`Phone notification not sent: ${errorMessage(error)}`);
         });
       }

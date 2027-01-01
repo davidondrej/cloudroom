@@ -2,6 +2,7 @@ import { personalProjectAllowsEnvironment } from "@cloudroom/domain";
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import {
+  AUTOMATION_MAX_CONSECUTIVE_FAILURES,
   closeAutomationRun,
   countWaitingWakes,
   createAutomation,
@@ -26,6 +27,7 @@ import {
   markRunReport,
   parseCachedScriptAgents,
   recoverFailedRun,
+  retargetAutomations,
   setAutomationEnabled,
   setReviewed,
   settleSkippedRun,
@@ -38,6 +40,8 @@ import {
 } from "./data.js";
 import { createAutomationId } from "./ids.js";
 import { clearHolds } from "./fallback.js";
+import { MY_TIME } from "./limits.js";
+import { moveMyTime, myTimeZone, onMyTime, setMyTime } from "./my-time.js";
 import {
   providerRoutingForEnvironment,
   requireOfferedModel,
@@ -63,6 +67,7 @@ import {
   type AutomationRunListResponse,
   type AutomationRunRpcResponse,
   type AutomationsOverviewResponse,
+  type AutomationTrigger,
   type ResolvedAutomationRunsInput,
   type ResolvedCreateAutomationInput,
   type ReviewResponse,
@@ -117,6 +122,10 @@ export interface AutomationService {
     models?: OfferedModelsRead | null,
   ): Promise<AutomationResponse>;
   update(input: UpdateAutomationInput): Promise<AutomationResponse>;
+  /** Moves the loops on My time to the user's zone now. */
+  moveMyTime(): Promise<void>;
+  /** Points thread `from`'s loops and wake events at the fresh thread `to`. */
+  handOver(from: string, to: string): void;
   /** `wake`: only if it is a wake event (`room-cli wake cancel`). */
   delete(input: {
     projectId: string;
@@ -124,10 +133,11 @@ export interface AutomationService {
     wake?: boolean;
   }): Promise<{ ok: true }>;
   pause(input: { projectId: string; automationId: string }): AutomationResponse;
+  /** A loop its failures or a sign-in paused runs at once. Rejects with why when it failed again within 10 seconds. */
   resume(input: {
     projectId: string;
     automationId: string;
-  }): AutomationResponse;
+  }): Promise<AutomationResponse>;
   run(input: RunAutomationInput): Promise<AutomationRunRpcResponse>;
   /** Runs a batch of webhook events. True once a run has taken them; false while it must wait or try again. */
   runWebhook(input: {
@@ -163,6 +173,7 @@ const MIN_LOCAL_NEXT_MS = 60_000;
 const MAX_LOCAL_PACING_MS = 30 * 24 * 60 * 60_000;
 const MIN_LOCAL_BACKOFF_MAX_MS = 15 * 60_000;
 const LOCAL_BACKOFF_AFTER = 3;
+const RESUME_WAIT_MS = 10_000;
 
 function validateLoopControls(
   trigger: ResolvedCreateAutomationInput["trigger"],
@@ -332,6 +343,43 @@ function requireCanonicalAutomationForWrite(
   return decoded.automation;
 }
 
+function withMyTimeMark(
+  db: Db,
+  automation: AutomationResponse,
+): AutomationResponse {
+  const { id, trigger } = automation;
+  return trigger.triggerType === "schedule" &&
+    onMyTime(db, id, trigger.timezone)
+    ? { ...automation, myTime: true }
+    : automation;
+}
+
+/** `timezone: "mine"` as the user's zone now. */
+async function resolveTrigger(
+  room: Pick<ServiceApi, "sdk">,
+  trigger: AutomationTrigger,
+): Promise<AutomationTrigger> {
+  return trigger.triggerType === "schedule" && trigger.timezone === MY_TIME
+    ? { ...trigger, timezone: await myTimeZone(room) }
+    : trigger;
+}
+
+/** Remembers whether a loop saved with this schedule follows the user's zone. */
+function followTrigger(
+  db: Db,
+  id: string,
+  asked: AutomationTrigger,
+  saved: AutomationTrigger,
+): void {
+  const follows =
+    asked.triggerType === "schedule" && asked.timezone === MY_TIME;
+  setMyTime(
+    db,
+    id,
+    follows && saved.triggerType === "schedule" ? saved.timezone : null,
+  );
+}
+
 function toStoredAutomationReadResult(
   room: Pick<ServiceApi, "log">,
   db: Db,
@@ -340,9 +388,10 @@ function toStoredAutomationReadResult(
   const decoded = decodeAutomationRow(row);
   if (!("error" in decoded)) {
     const waitingReason = loopWaitingReason(db, row);
-    return waitingReason === undefined
-      ? decoded.automation
-      : { ...decoded.automation, waitingReason };
+    return {
+      ...withMyTimeMark(db, decoded.automation),
+      ...(waitingReason === undefined ? {} : { waitingReason }),
+    };
   }
   if (decoded.automation.problem === "invalid-stored-data") {
     room.log.warn(
@@ -755,7 +804,11 @@ export function createAutomationService(args: {
       );
     },
 
-    async create(payload, models) {
+    async create(asked, models) {
+      const payload = {
+        ...asked,
+        trigger: await resolveTrigger(bb, asked.trigger),
+      };
       const project = await requireProjectAvailable(bb, payload.projectId);
       assertLoopWorkspace(project, payload.execution);
       const now = Date.now();
@@ -815,6 +868,7 @@ export function createAutomationService(args: {
       const waiting = findWaitingWake(db, input);
       if (waiting) return toAutomationResponse(waiting);
       const created = createAutomation(db, input);
+      followTrigger(db, created.id, asked.trigger, payload.trigger);
       // Its URL is shown only now. A loop that can't get one isn't kept.
       let url: string | undefined;
       if (webhook) {
@@ -831,12 +885,15 @@ export function createAutomationService(args: {
       if (enabled) onScheduleChange?.();
       publishAutomationChange(bb, payload.projectId, "automations-changed");
       return {
-        ...toAutomationResponse(created),
+        ...withMyTimeMark(db, toAutomationResponse(created)),
         ...(url ? { webhookUrl: url } : {}),
       };
     },
 
-    async update(input) {
+    async update(asked) {
+      const input = asked.trigger
+        ? { ...asked, trigger: await resolveTrigger(bb, asked.trigger) }
+        : asked;
       const project = await requireProjectAvailable(bb, input.projectId);
       const current = requireProjectAutomation(db, input);
       const currentAutomation = decodeAutomationRow(current).automation;
@@ -1081,6 +1138,8 @@ export function createAutomationService(args: {
           }),
       });
       if (!updated) throw new Error("Loop not found");
+      if (asked.trigger && input.trigger)
+        followTrigger(db, updated.id, asked.trigger, input.trigger);
       if (
         current.pauseReason === "archived" &&
         updated.targetThreadId !== current.targetThreadId
@@ -1109,7 +1168,20 @@ export function createAutomationService(args: {
       if (updated.enabled && (patch.trigger !== undefined || !current.enabled))
         onScheduleChange?.();
       publishAutomationChange(bb, input.projectId, "automations-changed");
-      return toAutomationResponse(updated);
+      return withMyTimeMark(db, toAutomationResponse(updated));
+    },
+
+    handOver(from, to) {
+      for (const projectId of new Set(retargetAutomations(db, from, to)))
+        publishAutomationChange(bb, projectId, "automations-changed");
+    },
+
+    async moveMyTime() {
+      try {
+        await moveMyTime(bb, db);
+      } finally {
+        onScheduleChange?.();
+      }
     },
 
     async delete(input) {
@@ -1156,12 +1228,16 @@ export function createAutomationService(args: {
       });
       if (!updated) throw new Error("Loop not found");
       publishAutomationChange(bb, input.projectId, "automations-changed");
-      return toAutomationResponse(updated);
+      return withMyTimeMark(db, toAutomationResponse(updated));
     },
 
-    resume(input) {
+    async resume(input) {
       const current = requireProjectAutomation(db, input);
       const canonical = requireCanonicalAutomationForWrite(current, "resume");
+      // One try per agent, now: a failure pauses it again at once, not after three more.
+      const failing = current.pauseReason === "failures" || current.pauseReason === "sign_in";
+      const agents = (canonical.execution.mode === "agent" && canonical.execution.agents?.length) || 1;
+      const runsNow = failing && canonical.trigger.triggerType !== "webhook";
       const { trigger } = canonical;
       const now = Date.now();
       validateTrigger(trigger, now);
@@ -1181,17 +1257,25 @@ export function createAutomationService(args: {
         projectId: input.projectId,
         automationId: current.id,
         enabled: true,
-        nextRunAt: computeNextRunAt(trigger, now),
+        nextRunAt: runsNow ? now : computeNextRunAt(trigger, now),
         pauseReason: null,
         pauseMeta: null,
         retryAt: null,
         lastError: null,
-        resetConsecutiveFailures: true,
+        consecutiveFailures: failing ? Math.max(0, AUTOMATION_MAX_CONSECUTIVE_FAILURES - agents) : 0,
       });
       if (!updated) throw new Error("Loop not found");
       onScheduleChange?.();
       publishAutomationChange(bb, input.projectId, "automations-changed");
-      return toAutomationResponse(updated);
+      for (const end = Date.now() + RESUME_WAIT_MS; runsNow && Date.now() < end; ) {
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        const row = db.open ? getAutomation(db, current.id) : null;
+        if (row?.pauseReason === "failures" || row?.pauseReason === "sign_in")
+          throw new Error(`“${row.name}” failed again and stays paused: ${row.lastError}`);
+        // Its run ended well, or the loop changed meanwhile.
+        if (!row?.enabled || row.consecutiveFailures === 0) break;
+      }
+      return withMyTimeMark(db, toAutomationResponse(updated));
     },
 
     async run(input) {

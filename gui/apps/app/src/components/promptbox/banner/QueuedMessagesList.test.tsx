@@ -1688,6 +1688,39 @@ describe("queued row affordances", () => {
     ).not.toBeNull();
   });
 
+  it("hides agent-only prompts while busy but keeps manual queue controls", () => {
+    const hidden = makeThreadQueuedMessage({
+      content: [
+        { type: "text", text: "Internal", mentions: [], visibility: "agent-only" },
+      ],
+    });
+    const mixed = makeQueuedMessage("q_mixed", "Visible");
+    mixed.content.unshift(...hidden.content);
+    const view = renderQueuedMessages([
+      hidden,
+      mixed,
+      { ...hidden, id: "paused", pausedByStop: true },
+      { ...hidden, id: "timed", waitingOn: { kind: "time" }, sendAt: 123 },
+      { ...hidden, id: "failed", failureReason: "Failed" },
+    ]);
+
+    expect(view.queryByText("(empty message)")).toBeNull();
+    expect(view.getByTitle("Visible")).toBeDefined();
+    expect(view.getAllByLabelText(/Edit queued message/)).toHaveLength(1);
+    expect(view.getAllByText("Queued message")).toHaveLength(3);
+    fireEvent.click(view.getByLabelText("Expand queued messages"));
+    fireEvent.click(view.getByLabelText("Collapse queued messages"));
+    expect(view.getByText("4")).toBeDefined();
+
+    view.unmount();
+    const cloud = renderQueuedMessages([hidden, mixed], true, true);
+    expect(cloud.getByText("Queued message")).toBeDefined();
+    const first = cloud.getByLabelText("Send queued message 1 now");
+    const second = cloud.getByLabelText("Send queued message 2 now");
+    expect(first.getAttribute("aria-disabled")).toBeNull();
+    expect(second.getAttribute("aria-disabled")).toBe("true");
+  });
+
   it("gives a retry row a title of its own when it has no message to show", () => {
     const { getByText } = renderQueuedMessages([
       {

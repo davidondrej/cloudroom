@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import {
+import fs, {
   mkdtemp,
   mkdir,
   readFile,
@@ -8,14 +8,16 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { HostDaemonOnlineRpcCommand } from "@cloudroom/host-daemon-contract";
 import type { WatchPathRootArgs } from "@cloudroom/host-watcher";
 import { sanitizeInheritedChildProcessEnv } from "@cloudroom/process-utils";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ensureCachedPluginHostArtifact } from "./plugin-host-artifact-cache.js";
 import { PluginHostManager } from "./plugin-host-manager.js";
+import * as safeFs from "./safe-fs-remove.js";
 import { ServerResponseError } from "./server-client.js";
 
 type PluginCall = Extract<
@@ -858,10 +860,18 @@ describe("PluginHostManager", () => {
 
   it("forwards typed signals and owns persistent and generation-temp paths", async () => {
     const onSignal = vi.fn();
-    const manager = await createManager({ onSignal });
+    const { manager, dataDir } = await createManagerFixture({ onSignal });
     const command = callCommand({ method: "pathsAndSignal" });
     const result = await manager.call(command);
-    const paths = result.output as { dataDir: string; tempDir: string };
+    const paths = result.output as {
+      dataDir: string;
+      tempDir: string;
+      privateTempDir: string;
+    };
+    // In the daemon's own `.cloudroom-tmp`, which sandboxes can't see (#6145).
+    expect(dirname(paths.privateTempDir)).toBe(
+      join(await fs.realpath(dataDir), ".cloudroom-tmp"),
+    );
 
     await vi.waitFor(() => expect(onSignal).toHaveBeenCalledOnce());
     expect(onSignal).toHaveBeenCalledWith({
@@ -879,6 +889,75 @@ describe("PluginHostManager", () => {
       readFile(join(paths.dataDir, "disposed"), "utf8"),
     ).resolves.toBe("yes");
     await expect(stat(paths.tempDir)).rejects.toThrow();
+    await expect(stat(paths.privateTempDir)).rejects.toThrow();
+  });
+
+  it("starts a Windows plugin through a junction on realpath EISDIR but still rejects EACCES", async () => {
+    const { manager, dataDir } = await createManagerFixture();
+    const target = join(dataDir, "redirected");
+    const host = join(dataDir, "plugins", "computer-use", "host-data");
+    await mkdir(target);
+    await mkdir(dirname(host), { recursive: true });
+    await fs.symlink(target, host, "junction");
+    const expected = join(await fs.realpath(target), ".cloudroom-tmp");
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    const realpath = fs.realpath;
+    let code = "EACCES";
+    const spy = vi.spyOn(fs, "realpath").mockImplementation(async (path) => {
+      if (path === host || String(path).startsWith(target))
+        throw Object.assign(new Error("realpath"), { code, syscall: "realpath" });
+      return realpath(path);
+    });
+    syncBuiltinESMExports();
+    Object.defineProperty(process, "platform", { value: "win32" });
+    try {
+      const call = () => manager.call(callCommand({ pluginId: "computer-use", method: "pathsAndSignal" }));
+      await expect(call()).rejects.toMatchObject({ code: "EACCES" });
+      code = "EISDIR";
+      const { output } = await call();
+      expect(dirname((output as { tempDir: string }).tempDir)).toBe(expected);
+      await manager.shutdown();
+      expect(await readdir(expected)).toEqual([]);
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+      spy.mockRestore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  it("finishes worker cleanup without racing a second removal on Windows", async () => {
+    const manager = await createManager();
+    const command = callCommand({ method: "pathsAndSignal" });
+    const { output } = await manager.call(command);
+    const { tempDir, dataDir } = output as { tempDir: string; dataDir: string };
+    const remove = safeFs.safeRemoveInsideRoot;
+    let removing = false;
+    const spy = vi
+      .spyOn(safeFs, "safeRemoveInsideRoot")
+      .mockImplementation(async (options) => {
+        if (options.targetPath !== tempDir) return remove(options);
+        if (removing)
+          throw Object.assign(new Error("delete pending"), { code: "EPERM" });
+        removing = true;
+        try {
+          await remove(options);
+        } finally {
+          removing = false;
+        }
+      });
+    try {
+      await manager.dispose({
+        type: "plugin.host.dispose",
+        pluginId: command.pluginId,
+        generation: command.generation,
+      });
+      await expect(stat(tempDir)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(readFile(join(dataDir, "disposed"), "utf8")).resolves.toBe(
+        "yes",
+      );
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("backpressures native watch delivery and disposes watches with the worker", async () => {

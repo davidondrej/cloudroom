@@ -139,6 +139,20 @@ linux("a fork stops before staging files if Git cannot list submodules", async (
   expect(existsSync(join(home, "staged"))).toBe(false);
 });
 
+linux("copies a checkout with a tracked nested repo under an ignored directory (#5973)", async () => {
+  const parent = clone({ "a.txt": "old" }, "parent");
+  const sub = clone({ "lib.txt": "lib" }, "parent/vendor/lib");
+  git(parent, "add", "--no-warn-embedded-repo", "vendor/lib");
+  folder("parent", { ".gitignore": "vendor/\n", "vendor/cache": "ignored", "node_modules/cache": "skipped", "a.txt": "edited", "new.txt": "new" });
+  const child = folder("child", {});
+  expect(await copy(parent, child, "child_ignored")).toBeNull();
+  expect(git(child, "rev-parse", "refs/cloudroom/start:vendor/lib")).toBe(git(sub, "rev-parse", "HEAD"));
+  expect(existsSync(join(child, "vendor/cache"))).toBe(false);
+  expect(existsSync(join(child, "node_modules/cache"))).toBe(false);
+  expect(readFileSync(join(child, "a.txt"), "utf8")).toBe("edited");
+  expect(readFileSync(join(child, "new.txt"), "utf8")).toBe("new");
+});
+
 linux("packing a tracked file replaced by a nested repo never starts Git inside it", async () => {
   const parent = clone({ lib: "old" }, "parent");
   rmSync(join(parent, "lib"));

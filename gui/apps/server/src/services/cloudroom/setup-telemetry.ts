@@ -123,15 +123,19 @@ const PATH = /(?:~|(?<!\w)[A-Za-z]:|(?<![\w.:/\\~-]))[\\/](?:Program Files(?: \(
 const WORKTREE = /[\\/]worktrees(?:[\\/]|$)/i;
 /** Tool and system folders: they say which install ran and name nothing of the user's. Any other path may name a project. */
 const TOOL_PATH = /^(?:~[\\/](?:\.|AppData|Library)|[A-Za-z]:[\\/](?:Program Files|ProgramData|Windows)|\/(?:usr|opt|bin|sbin|etc|nix|snap|Applications|System|Library)(?:\/|$))/i;
-const PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g;
-const KNOWN_TOKEN = /\b(?:(?:gh[pousr]|github_pat|whsec|polar_oat|sbp)_[A-Za-z0-9_-]{8,}|(?:glpat|xox[baprs])-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b/g;
+// The website's scrubFeedback (web/lib/desktop.ts) has the same secret rules: change both. A key cut off before its end
+// goes to the end of the text.
+const PRIVATE_KEY = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g;
+/** `DB_PASSWORD=x`, `PGPASSWORD=x`, `"api_key": "x"`, also escaped inside JSON. A quoted value goes whole. */
+const NAMED_SECRET = /((?:(?<![A-Za-z0-9])(?:(?:api[_-]?)?key|(?:access[_-]?|refresh[_-]?)?token|(?:client[_-]?)?secret|authorization)|password|passwd)(?:\\{0,8}["'])?\s*[:=]\s*)(?:(\\{0,8}["'])[^\n]*?\2|["']?[^\s"',;&]+)/gi;
+const KNOWN_TOKEN = /\b(?:(?:gh[pousr]|github_pat|whsec|polar_oat|sbp|cr[km])_[A-Za-z0-9_-]{8,}|(?:glpat|xox[baprs])-[A-Za-z0-9_-]{8,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})\b/g;
 
 function scrubSecrets(text: string): string {
   return stripTextGitUrlCredentials(text)
     .replace(/([a-z][a-z0-9+.-]*:\/\/)[^\s/?#]+@/gi, "$1***@")
     .replace(PRIVATE_KEY, "<private-key>")
-    .replace(/\bBearer\s+[^\s"',;]+|\bBasic\s+[A-Za-z0-9+/=]{8,}/g, match => `${match.split(/\s/)[0]} ***`)
-    .replace(/\b((?:api[_-]?)?key|(?:access[_-]?|refresh[_-]?)?token|(?:client[_-]?)?secret|password|passwd|authorization)(["']?\s*[:=]\s*["']?)[^\s"',;&]+/gi, "$1$2***")
+    .replace(/\b[Bb]earer\s+[^\s"',;]+|\bBasic\s+[A-Za-z0-9+/=]{8,}/g, match => `${match.split(/\s/)[0]} ***`)
+    .replace(NAMED_SECRET, "$1$2***$2")
     .replace(/sk-[A-Za-z0-9_-]{8,}/g, "sk-***")
     .replace(KNOWN_TOKEN, "***")
     .replace(/\b(?:ey[A-Za-z0-9_-]{10,}\.){2}[A-Za-z0-9_-]+/g, "jwt-***")
@@ -167,6 +171,12 @@ export function scrub(text: string | null | undefined): string | null {
     .replace(/\s+/g, " ")
     .trim()
     .slice(-300) || null;
+}
+
+/** A crash log, scrubbed line by line. A private key runs over many lines, so it goes first. Keeps the newest 8,000
+ *  characters: the events endpoint drops an event whose properties pass 16 KB as JSON. */
+export function scrubCrashLog(text: string): string | null {
+  return text.replace(PRIVATE_KEY, "<private-key>").split("\n").filter(line => !line.includes("Host plugin stderr")).map(line => scrub(line)).filter(Boolean).join("\n").slice(-8_000) || null;
 }
 
 /** Scrubs secrets, emails, URL queries, and private paths from longer agent feedback without dropping newlines or normal identifiers. */
@@ -258,8 +268,7 @@ async function reportCrashes(dataDir: string): Promise<void> {
       renderer_mb: crash.renderer_mb ?? null, gpu_mb: crash.gpu_mb ?? null, renderer_count: crash.renderer_count ?? null,
       free_mem_mb: crash.free_mem_mb ?? null, total_mem_mb: crash.total_mem_mb ?? null, uptime_s: crash.uptime_s ?? null,
       minutes_ago: Math.round((Date.now() - crash.at) / 60_000),
-      // The newest 8,000 characters: the events endpoint drops an event whose properties pass 16 KB as JSON.
-      logs: crash.logs?.split("\n").filter(line => !line.includes("Host plugin stderr")).map(line => scrub(line)).filter(Boolean).join("\n").slice(-8_000) || null,
+      logs: crash.logs ? scrubCrashLog(crash.logs) : null,
     }));
   }
 }

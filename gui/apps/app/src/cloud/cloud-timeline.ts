@@ -155,17 +155,27 @@ export class CloudThreadEvents {
   speed = "";
   workspacePath: string | null = null;
   private workspaceExact = false;
+  /** `waitUntil`: a child's report waits for the thread's other agents until then (docs/scopes/queue.md). */
   readonly waiting = new Map<
     string,
-    { text: string; content: PromptInput[]; at: number }
+    { text: string; content: PromptInput[]; at: number; waitUntil: number }
   >();
   waitingVersion = 0;
+  /** A Stop holds the queue until a resume. */
+  queuePaused = false;
+  /** A command waits for the user's computer to take it (`command_waiting`, core/src/mac/away.rs). */
+  commandWaiting = false;
   private remember(
     requestId: string,
-    item: { text: string; content: PromptInput[]; at: number },
+    item: { text: string; content: PromptInput[]; at: number; waitUntil: number },
   ) {
     this.waiting.set(requestId, item);
     this.waitingVersion++;
+  }
+
+  private pauseQueue(paused: boolean) {
+    if (this.queuePaused !== paused) this.waitingVersion++;
+    this.queuePaused = paused;
   }
 
   private forget(requestId: string) {
@@ -241,6 +251,7 @@ export class CloudThreadEvents {
       return [];
     }
     if (record.kind === "context_cleared") {
+      this.pauseQueue(false);
       const out = this.closePiReply();
       this.state = "idle";
       this.turnId = null;
@@ -262,6 +273,10 @@ export class CloudThreadEvents {
         operationId: `cloud-computer:${record.sequence}`, status: "completed", message: text(object(record.data).text) }];
     }
     const data = object(record.data);
+    if (record.kind === "command_waiting") {
+      this.commandWaiting = data.waiting === true;
+      return [];
+    }
     const piText = record.kind === "text_delta" && !data.item_id;
     const out: unknown[] =
       piText || record.kind === "receipt" ? [] : this.closePiReply();
@@ -273,6 +288,8 @@ export class CloudThreadEvents {
     if (record.kind === "receipt") {
       const command = text(data.command);
       const requestId = text(data.request_id);
+      if (data.state === "accepted" && command === "stop") this.pauseQueue(true);
+      if (data.state === "accepted" && command === "resume" && object(data.input).keep_paused !== true) this.pauseQueue(false);
       // Core records Pi's provider separately. The picker and thread list use provider/model.
       const model = text(data.model);
       const provider = object(data.input).harness === "pi" && text(data.provider);
@@ -334,6 +351,7 @@ export class CloudThreadEvents {
             text: promptText(prompt),
             content: parsePromptInput(prompt),
             at: record.timestamp_ms ?? Date.now(),
+            waitUntil: Number(prompt.wait_until) || 0,
           });
         else this.forget(requestId);
       }
@@ -369,6 +387,7 @@ export class CloudThreadEvents {
     }
     if (record.kind === "state") {
       this.state = text(data.state) || this.state;
+      this.commandWaiting = false; // Also when Core restarted under a waiting command.
       // The agent's process is gone, and its commands with it: Claude never reports how they ended.
       if (CLOUD_AGENT_GONE_STATES.includes(this.state)) {
         for (const [id, command] of this.commands) out.push(cloudBackgroundCommandEnd(this.commandBase(), id, command, "stopped", record.timestamp_ms));

@@ -365,7 +365,6 @@ describe("pending interaction lifecycle", () => {
         pluginHostArtifacts: harness.deps.pluginHostArtifacts,
         skillTreeRegistry: harness.deps.skillTreeRegistry,
         telemetry: harness.deps.telemetry,
-        terminalSessions: harness.deps.terminalSessions,
       });
       const { host } = seedHostSession(harness.deps, {
         id: "host-pending-interaction-corrupt-list",
@@ -3615,7 +3614,6 @@ describe("pending interaction lifecycle", () => {
         pluginHostArtifacts: harness.deps.pluginHostArtifacts,
         skillTreeRegistry: harness.deps.skillTreeRegistry,
         telemetry: harness.deps.telemetry,
-        terminalSessions: harness.deps.terminalSessions,
       });
       const { host } = seedHostSession(harness.deps, {
         id: "host-pending-interaction-no-expiry",

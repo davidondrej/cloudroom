@@ -9,13 +9,13 @@ import { antigravitySignInRequired, CloudroomClient, CloudroomError } from "./cl
 import type { CloudChildren } from "./children.js";
 import { appRequestId } from "./cloud-threads.js";
 import { CLOUD_HARNESSES, HARNESS_NAMES, isCloudProvider, projectFollowUp, projectInitialPrompt, startStepRunning, type StartStep } from "./events.js";
-import { CHILD_HINT, cloudForkOf, codeFromOf, FORK_HINT, holdForkSource, isPermanentForkError, startCloudFork, threadCode } from "./fork.js";
+import { CHILD_HINT, cloudForkOf, codeFromOf, FORK_HINT, holdForkSource, isPermanentForkError, LOCAL_CHILD_HINT, startCloudFork, threadCode } from "./fork.js";
 import { macHarnessVersions } from "./harness-versions.js";
 import { hedge } from "./hedge.js";
 import type { CloudLifecycle } from "./lifecycle.js";
 import type { CloudMessaging } from "./messaging.js";
 import { helperDevice } from "./previews.js";
-import { copyKey, localFilesNote, localProjectPath, planNewProjectCopy, reportProjectCopy, workspaceId, workspaceName, writeFilesState } from "./project-copy.js";
+import { copyKey, inTime, planNewProjectCopy, workspaceId, workspaceName, writeFilesState } from "./project-copy.js";
 import { syncLoopEnv } from "./project-loops.js";
 import { syncAllProjectsToCloud, syncProjectWithEnvToCloud } from "./project-sync.js";
 import {
@@ -26,7 +26,7 @@ import {
   modelPickSchema,
   publicError, refusal, refused,
   requireClaudeSkillSupport, roomIds, ROOT_WORKSPACE,
-  sandboxTransition, sessionNotFound, slowSandbox,
+  sandboxTransition, sessionNotFound,
   STALE_REWAKES,
   staleSandboxAddress,
   startFailure, startReasoning,
@@ -40,7 +40,7 @@ import type { CloudRuntime } from "./runtime.js";
 import { BUDGET_LIMIT, CLOUD_REGION, SANDBOX_PREFIX, SandboxAsleep, SIGNED_OUT, VPS_MISSING, sandboxThread, startRefused, wakeNotice } from "./sandboxes.js";
 import { forgetSentMessage } from "./host-bridge.js";
 import type { CloudStatusPreviews } from "./status-previews.js";
-import { baseBranch, binding, bindings, command, commands, isRetryOfFirst, openBinding, projectCopyProgress, saveBinding, saveCommandState, saveSlowStartTold, slowStartTold, TIMED_OUT, unsentDeletes, type Binding, type Command } from "./store.js";
+import { baseBranch, binding, command, commands, isRetryOfFirst, openBinding, projectCopyProgress, saveBinding, saveCommandState, saveSlowStartTold, slowStartTold, unfinishedBindings, unsentDeletes, type Binding, type Command } from "./store.js";
 import { needsDelivery, pickDeliveries } from "./delivery-pick.js";
 import { autoCompactOption, promptContext, sessionSystemPrompt } from "./delivery-notes.js";
 import { startCapabilities } from "./start-models.js";
@@ -95,7 +95,7 @@ export class CloudDelivery {
     void this.rt.me().catch(() => {});
     this.rt.sync.start();
     void this.children.reports.deliver();
-    for (const saved of bindings(this.rt.host.db)) {
+    for (const saved of unfinishedBindings(this.rt.host.db)) {
       this.messaging.holdRejectedStart(saved.threadId);
       this.transfers.pauseCutCopy(saved.threadId);
       if (this.rt.host.db.transaction((tx) => projectInitialPrompt(tx, saved.threadId))) this.rt.notify(saved.threadId, ["client/turn/requested"]);
@@ -285,7 +285,7 @@ export class CloudDelivery {
     // Recovering a thread whose previous session vanished on a fresh sandbox: never re-run old fork/side-chat/code_from,
     // and fall back to the thread's current project & settings when there is no local first command (e.g. adopted loops).
     const recovering = recovery || !initial || (initial.command === "prompt" && initial.state !== "sending");
-    const label = `Starting ${HARNESS_NAMES[harness]}`, issue = this.rt.state(threadId).startIssue;
+    const label = `Starting ${HARNESS_NAMES[harness]}`, issue = this.rt.state(threadId).startIssue, requestedBase = recovering ? undefined : baseBranch(initial?.input);
     let slowTimer: ReturnType<typeof setTimeout> | undefined;
     let slowNoted = false;
     const markSlow = (note: string) => {
@@ -298,7 +298,7 @@ export class CloudDelivery {
       slowTimer = setTimeout(() => { try { if (!slowNoted) markSlow("taking longer than usual"); } catch { /* ignore */ } }, 8_000);
       slowTimer.unref?.();
     }
-    let planned: Awaited<ReturnType<typeof planNewProjectCopy>> | Error | null;
+    let planning: Promise<Awaited<ReturnType<typeof planNewProjectCopy>> | Error>;
     let started: { sessionId: string; transfer: string; code: ReturnType<typeof threadCode> | null };
     let target: string | null;
     try {
@@ -341,7 +341,7 @@ export class CloudDelivery {
       const parentThread = relayed ? { parent_thread: parent } : {};
       target = options.workspace && options.workspace !== ROOT_WORKSPACE ? options.workspace : null;
       if (fork && !capabilities.fork) throw new ApiError(503, "cloudroom_update", "Update the cloud core to fork Cloud threads. Your message is saved.");
-      const plan = { key: copyKey(sandbox, target ?? ""), branch: recovering ? undefined : baseBranch(initial?.input) };
+      const plan = { key: copyKey(sandbox, target ?? ""), branch: requestedBase, keyList: () => this.rt.keyList(threadId) };
       // The project's loops and cloud catalog get its current .env files (ADR 20261101-004659).
       if (target) {
         syncLoopEnv(this.rt.host.deps, this.rt.sandboxes, thread?.projectId);
@@ -351,9 +351,8 @@ export class CloudDelivery {
       const forkSource = fork && !fork.local ? fork.source_thread_id : thread?.originKind === "fork" ? codeFrom : undefined;
       if (forkSource) ctx.releaseFork = holdForkSource(this.rt, forkSource);
       // A copy that can't be planned fails where the user and `room-cli files wait` see it, never as nothing to copy (#337).
-      [planned, started] = await Promise.all([
-        target ? planNewProjectCopy(this.rt.host.deps, client, threadId, target, plan).catch(failure) : null,
-        sideChat
+      planning = target ? planNewProjectCopy(this.rt.host.deps, client, threadId, target, plan).catch(failure) : Promise.resolve(null);
+      started = await (sideChat
           ? this.lifecycle.startSideChat(client, threadId, saved, capabilities, harness, sideChat)
           : fork
             ? startCloudFork(this.rt.host.deps, client, threadId, fork, {
@@ -373,8 +372,7 @@ export class CloudDelivery {
               }).then((accepted) => {
                 const transfer = `child_${threadId}`;
                 return { sessionId: accepted.session_id, transfer, code: codeFrom ? threadCode(this.rt.host.deps, codeFrom, transfer) : null };
-              }),
-      ]);
+              }));
       // The thread switched agent or model while this start ran (lifecycle.ts `switchUnstarted`): drop the old session;
       // the next tick starts the new one.
       const now = binding(this.rt.host.db, threadId), switched = this.rt.host.getThread(threadId)?.providerId !== harness || now?.startRequestId !== saved.startRequestId;
@@ -399,16 +397,8 @@ export class CloudDelivery {
     } finally {
       clearTimeout(slowTimer);
     }
-    const copy = planned instanceof Error ? null : planned;
-    // Like any failed copy, the card shows only for a project with no folder on the Mac; otherwise only the agent
-    // is told, and pulls what it needs (docs/scopes/sandboxes.md, David, 2026-10-13).
-    const macPath = planned instanceof Error ? localProjectPath(this.rt.host.deps, thread?.projectId ?? "") : undefined;
-    const unplanned = planned instanceof Error ? `The copy could not start: ${planned.message}`.slice(0, 500) + (macPath ? ` ${localFilesNote(macPath)}` : "") : undefined;
-    // A sandbox too slow to answer in time gets one more try when the thread's stream connects, like a copy the app
-    // cut off (#1040). The error is kept, so that try fails as this one would have. A fork's code can't wait for it.
-    const replan = planned instanceof Error && !started.code && slowSandbox(planned, TIMED_OUT);
-    if (unplanned) this.rt.host.warn("Cloud project copy could not be planned", planned, { threadId });
-    if (unplanned && !replan && !macPath) reportProjectCopy(this.rt.host.deps, threadId, { phase: "error", completed: 0, total: 0, error: unplanned });
+    // The agent is ready, so its first message goes out now (ADR 0160): a plan still running lands its copy later.
+    const planned = await inTime(planning), copy = planned === "late" || planned instanceof Error ? null : planned;
     const copying = copy?.clone && copy.repository ? `Cloning ${copy.repository.replace(/^https:\/\/(?:github\.com\/)?/, "")}` : copy?.copyAll ? `Copying project from your ${COMPUTER}` : null;
     const files: StartStep[] = copying ? [{ key: "files", text: copying, status: "started" }] : [];
     const forkCode: StartStep[] = started.code ? [{ key: "fork", text: "Copying the source thread's code", status: "started" }] : [];
@@ -429,9 +419,9 @@ export class CloudDelivery {
         if (error instanceof CloudroomError && error.status === 404) return null;
         throw error;
       });
-      const folder = target && (files.length || started.code || unplanned || sandbox === threadId && (await lookup())?.head) ? target
+      const folder = target && (files.length || started.code || planned === "late" || planned instanceof Error || sandbox === threadId && (requestedBase || (await lookup())?.head)) ? target
         : started.code ? (await lookup())?.path ?? null : null;
-      if (folder) await writeFilesState(client, folder, "copying", false, files.length > 0 && !started.code);
+      if (folder) await writeFilesState(client, folder, "copying", false, (files.length > 0 || planned === "late") && !started.code);
       entry.prepTries = 0;
       return folder;
     })().catch((error: unknown) => {
@@ -450,9 +440,7 @@ export class CloudDelivery {
     entry.startIssue = undefined; this.rt.resetStartClocks(threadId);
     const updated = binding(this.rt.host.db, threadId)!;
     const landed = this.transfers.landing(threadId, client, started, files.length > 0, workspace, workspace ? Promise.resolve() : null);
-    if (copy) this.transfers.copy(client, started.code ? { ...copy, forkCode: true } : copy, landed, firstSent);
-    else if (replan && workspace) reportProjectCopy(this.rt.host.deps, threadId, { phase: "waiting", completed: 0, total: 0, error: unplanned });
-    else if (workspace || started.code) void landed(unplanned);
+    if (planned || workspace || started.code) this.transfers.landPlan(threadId, client, planned === "late" ? planning : planned, landed, firstSent, Boolean(started.code), target);
     // A project folder left unmarked had no checkout above (or isn't this sandbox's): one made later is the agent's (#1370).
     else if (sandbox && !target) void this.transfers.ensureBranch(threadId, true);
     return updated;
@@ -549,11 +537,11 @@ export class CloudDelivery {
       const enriched = this.rt.host.prepareInstructionInput({ text: parsed.text, content: cloudTextContent(parsed.content) }, parsed.customInstructions, cloudPromptLimit(capabilities));
       // A fork's first message is a native fork of the copied conversation (fork.ts).
       const fork = pending.id === `first_${threadId}` ? cloudForkOf(pending.input) : null;
-      const isInitial = pending.id === `first_${threadId}` || isRetryOfFirst(pending.input), child = isInitial && Boolean(JSON.parse(pending.input).code_from);
+      const isInitial = pending.id === `first_${threadId}` || isRetryOfFirst(pending.input), child = isInitial ? codeFromOf(pending.input) : undefined;
       let context = parsed.workspaceContext;
       if (context === undefined || (recovered && !context)) {
         const copying = (isInitial || recovered) && ["cloning", "uploading", "waiting"].includes(projectCopyProgress(this.rt.host.db, threadId)?.phase ?? "");
-        const hint = fork || (child && this.rt.host.getThread(threadId)?.originKind === "fork") ? FORK_HINT : child ? CHILD_HINT : copying ? `[Cloud workspace context]\nThis project is new on the VM. Cloudroom is copying its files into this folder right now: a GitHub clone or an upload from the user's ${COMPUTER}, plus uncommitted edits and .env files. Run \`room-cli files wait\` before you rely on them; it returns once they land, or says why they won't. Never recreate missing files or instructions such as AGENTS.md.` : null;
+        const hint = fork || (child && this.rt.host.getThread(threadId)?.originKind === "fork") ? FORK_HINT : child ? binding(this.rt.host.db, child) ? CHILD_HINT : LOCAL_CHILD_HINT : copying ? `[Cloud workspace context]\nThis project is new on the VM. Cloudroom is copying its files into this folder right now: a GitHub clone or an upload from the user's ${COMPUTER}, plus uncommitted edits and .env files. Run \`room-cli files wait\` before you rely on them; it returns once they land, or says why they won't. Never recreate missing files or instructions such as AGENTS.md.` : null;
         context = promptContext(this.rt, threadId, saved.coreUrl, capabilities, parsed.text, enriched.text, hint);
         this.rt.host.db.update(cloudroomCommands).set({ input: JSON.stringify({ ...JSON.parse(pending.input), workspaceContext: context }) }).where(eq(cloudroomCommands.id, pending.id)).run();
       }
@@ -642,8 +630,8 @@ export class CloudDelivery {
   }
 
   private async handleCommandRefusal(threadId: string, saved: Binding, pending: Command, error: unknown, ctx: { rejectedCommand: boolean; step: string }): Promise<"return" | "continue" | "throw"> {
-    // A stale sandbox address: the catch below wakes it again, so keep the command unsent.
-    const stale = sandboxThread(saved.coreUrl) && staleSandboxAddress(error) && (this.rt.peek(threadId)?.rewoken ?? 0) < STALE_REWAKES;
+    // A dead sandbox address: nobody there refused the command, so it stays unsent until the sandbox answers.
+    const stale = sandboxThread(saved.coreUrl) && staleSandboxAddress(error) && (!sessionNotFound(error) || (this.rt.peek(threadId)?.rewoken ?? 0) < STALE_REWAKES);
     const targeted = ["steer", "edit", "cancel", "reorder"].includes(pending.command) || (pending.command === "model" && Boolean(JSON.parse(pending.input).idleSessionId));
     if (stale || !refused(error, targeted, error instanceof SandboxAsleep)) return "throw";
     if (pending.command === "steer") {
@@ -672,14 +660,15 @@ export class CloudDelivery {
 
   private handleDeliveryError(threadId: string, saved: Binding, error: unknown, ctx: { deliveringCommand: boolean; rejectedCommand: boolean; step: string; client?: CloudroomClient }): void {
     if (error instanceof CloudroomError && error.code === SIGNED_OUT) return; // Not a failure: it waits for the next sign-in.
-    // A stale sandbox address: forget it and wake it again, a few times, before failing the thread's start
-    // (feedback #596, #1076). The 1.5 s delivery timer makes the next try.
-    const sandbox = sandboxThread(saved.coreUrl), stale = Boolean(sandbox) && staleSandboxAddress(error);
+    // A stale sandbox address: forget it and wake it again, a few times, before the thread shows an error
+    // (feedback #596, #1076). The 1.5 s delivery timer makes the next try, then one a minute. A wake its server holds
+    // back (restarting) is no try. The website's own answer to a wake is no address: it is shown as it is.
+    const sandbox = sandboxThread(saved.coreUrl), stale = Boolean(sandbox) && ctx.step !== "wake" && staleSandboxAddress(error);
     const entry = this.rt.state(threadId);
-    if (sandbox && stale && entry.rewoken < STALE_REWAKES) {
-      entry.rewoken += 1;
+    if (sandbox && stale) {
       this.rt.sandboxes.forget(sandbox);
-      return;
+      if (this.rt.sandboxes.held(sandbox) || ++entry.rewoken <= STALE_REWAKES) return;
+      this.rt.sandboxes.rest(sandbox);
     }
     if (error instanceof SandboxAsleep) { this.stream.asleep(threadId); return; }
     // A Cloud start paused by a plan limit, credits, queue, or region block is not a silent failure.
@@ -687,7 +676,7 @@ export class CloudDelivery {
     if (ctx.client && error instanceof CloudroomError && error.code === "storage_blocked") void this.stream.measureDisk(threadId, ctx.client);
     // Core's own 404 (a codeless "session not found") keeps its words; only a stale address gets the plain ones.
     const message = stale && !(error as Error).message.endsWith("session not found") ? unreachableSandbox : publicError(error);
-    const permanent = error instanceof CloudroomError ? !error.retryable : error instanceof ApiError && (error.status === 400 || isPermanentForkError(error));
+    const permanent = stale && !sessionNotFound(error) ? false : error instanceof CloudroomError ? !error.retryable : error instanceof ApiError && (error.status === 400 || isPermanentForkError(error));
     // A start Core refuses "for now" (a failing login or model check) retries forever. After 2 minutes of that, its
     // Cloud parent hears why, once, so it doesn't wait blind or spawn a twin (#865).
     const unstarted = !binding(this.rt.host.db, threadId)?.sessionId, live = this.rt.host.getThread(threadId);

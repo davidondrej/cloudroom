@@ -8,7 +8,10 @@ import os from "node:os";
 import path from "node:path";
 import { spawn as spawnPty } from "node-pty";
 import type { TerminalSessionCloseReason } from "@cloudroom/domain";
-import type { HostDaemonDaemonWsMessage } from "@cloudroom/host-daemon-contract";
+import type {
+  HostDaemonDaemonWsMessage,
+  HostDaemonOnlineRpcResult,
+} from "@cloudroom/host-daemon-contract";
 import {
   killProcessGroup,
   normalizeWindowsEnv,
@@ -21,8 +24,12 @@ import type { HostDaemonServerTerminalMessage } from "../server-connection-suppo
 import type { HostDaemonLogger } from "../logger.js";
 import { RuntimeManager } from "../runtime-manager.js";
 import { runtimeErrorLogFields } from "../error-utils.js";
+import { runInSerialLane } from "../serial-lane.js";
 import { requireResolvedWorkspaceForCommand } from "../workspace-resolution.js";
-import { ExpectedCommandDispatchError } from "../command-dispatch-support.js";
+import {
+  type CommandOf,
+  ExpectedCommandDispatchError,
+} from "../command-dispatch-support.js";
 import { openCloudPty } from "./cloud-pty.js";
 import { corePtyAdapter } from "./core-pty.js";
 import { accountHomeDirectory, fillAccountHome } from "../host-platform.js";
@@ -89,14 +96,8 @@ export interface TerminalPtyAdapter {
 }
 
 export type ResolveTerminalShell = () => Promise<string>;
-type TerminalOpenMessage = Extract<
-  HostDaemonServerTerminalMessage,
-  { type: "terminal.open" }
->;
-type TerminalAttachMessage = Extract<
-  HostDaemonServerTerminalMessage,
-  { type: "terminal.attach" }
->;
+type TerminalOpenCommand = CommandOf<"terminal.open">;
+type TerminalReadCommand = CommandOf<"terminal.read">;
 
 export interface TerminalManagerOptions {
   closeGracePeriodMs?: number;
@@ -147,13 +148,6 @@ interface PrimaryDeviceAttributesQueryResult {
   queryCount: number;
 }
 
-interface SendTerminalErrorArgs {
-  code: string;
-  message: string;
-  requestId: string;
-  terminalId: string;
-}
-
 interface CloseTerminalArgs {
   reason: TerminalSessionCloseReason;
   terminalId: string;
@@ -188,23 +182,6 @@ interface FinishTerminalSessionArgs {
   closeReason: TerminalSessionCloseReason;
   exitCode: number | null;
   session: TerminalSession;
-}
-
-type TerminalOperation = () => Promise<void> | void;
-
-interface RunTerminalOperationArgs {
-  operation: TerminalOperation;
-  terminalId: string;
-}
-
-interface RunTerminalOperationAfterPreviousArgs {
-  operation: TerminalOperation;
-  previousOperation: Promise<void> | undefined;
-}
-
-interface TerminalOperationCompletion {
-  promise: Promise<void>;
-  resolve: () => void;
 }
 
 function disposeNodePty(pty: ReturnType<typeof spawnPty>): void {
@@ -435,7 +412,7 @@ function windowsArgvLaunch(args: {
   return { file: launch.command, args: launch.args };
 }
 
-function posixShellArgs(start: TerminalOpenMessage["start"]): string[] {
+function posixShellArgs(start: TerminalOpenCommand["start"]): string[] {
   return start.mode === "shell" ? [] : ["-lc", terminalStartCommandText(start)];
 }
 
@@ -448,7 +425,7 @@ function terminalTitleFromCommand(command: string): string {
 }
 
 function terminalTitleForStart(
-  message: TerminalOpenMessage,
+  message: TerminalOpenCommand,
   shell: string,
 ): string {
   switch (message.start.mode) {
@@ -507,16 +484,6 @@ async function withinTerminalOpenDeadline<T>(args: {
   }
 }
 
-function createTerminalOperationCompletion(): TerminalOperationCompletion {
-  let resolveCompletion: () => void = () => {
-    throw new Error("Terminal operation completion resolver was not set");
-  };
-  const promise = new Promise<void>((resolve) => {
-    resolveCompletion = resolve;
-  });
-  return { promise, resolve: resolveCompletion };
-}
-
 function consumePrimaryDeviceAttributesQueries(
   pendingQuery: PendingPrimaryDeviceAttributesQuery,
   data: string,
@@ -551,12 +518,12 @@ export class TerminalManager {
   private readonly closeGracePeriodMs: number;
   private readonly ptyAdapter: TerminalPtyAdapter;
   private readonly resolveShell: ResolveTerminalShell;
-  private readonly terminalOperations = new Map<string, Promise<void>>();
-  private readonly openingTerminalIds = new Set<string>();
+  /** What a terminal is asked runs one after the other. */
+  private readonly lanes = new Map<string, Promise<void>>();
   private readonly sessions = new Map<string, TerminalSession>();
   private readonly exitedOutputs = new Map<
     string,
-    Pick<TerminalSession, "nextSeq" | "scrollback">
+    Pick<TerminalSession, "nextSeq" | "scrollback"> & TerminalPtyExit
   >();
 
   constructor(private readonly options: TerminalManagerOptions) {
@@ -566,157 +533,124 @@ export class TerminalManager {
     this.resolveShell = options.resolveShell ?? resolveDefaultTerminalShell;
   }
 
-  async handleMessage(message: HostDaemonServerTerminalMessage): Promise<void> {
-    await this.runTerminalOperation({
-      operation: () => this.handleSerializedMessage(message),
-      terminalId: message.terminalId,
+  handleMessage(message: HostDaemonServerTerminalMessage): Promise<void> {
+    return this.inOrder(message.terminalId, () => {
+      switch (message.type) {
+        case "terminal.input":
+          this.writeTerminalInput(message.terminalId, message.dataBase64);
+          return;
+        case "terminal.resize":
+          this.resizeTerminal(message);
+          return;
+        case "terminal.close":
+          this.closeTerminal(message);
+          return;
+      }
     });
   }
 
-  private async handleSerializedMessage(
-    message: HostDaemonServerTerminalMessage,
-  ): Promise<void> {
-    switch (message.type) {
-      case "terminal.open":
-        await this.openTerminal(message);
-        return;
-      case "terminal.attach":
-        this.attachTerminal(message);
-        return;
-      case "terminal.input":
-        this.writeTerminalInput(message.terminalId, message.dataBase64);
-        return;
-      case "terminal.resize":
-        this.resizeTerminal({
-          cols: message.cols,
-          rows: message.rows,
-          terminalId: message.terminalId,
-        });
-        return;
-      case "terminal.close":
-        this.closeTerminal({
-          reason: message.reason,
-          terminalId: message.terminalId,
-        });
-        return;
-    }
+  open(command: TerminalOpenCommand) {
+    return this.inOrder(command.terminalId, () => this.openTerminal(command));
+  }
+
+  read(command: TerminalReadCommand) {
+    return this.inOrder(command.terminalId, () => this.readTerminal(command));
+  }
+
+  list(): HostDaemonOnlineRpcResult<"terminal.list"> {
+    const running = [...this.sessions.keys()].map((terminalId) => ({
+      terminalId,
+    }));
+    const ended = [...this.exitedOutputs].map(([terminalId, { exitCode }]) => ({
+      terminalId,
+      exitCode,
+    }));
+    return { terminals: [...running, ...ended] };
   }
 
   async shutdownAll(
     reason: TerminalSessionCloseReason = "daemon-disconnect",
   ): Promise<void> {
+    // A terminal that is still opening has a lane but no session yet.
     const terminalIds = new Set([
       ...this.sessions.keys(),
-      ...this.openingTerminalIds,
+      ...this.lanes.keys(),
     ]);
     await Promise.all(
       [...terminalIds].map((terminalId) =>
-        this.runTerminalOperation({
-          operation: () => this.shutdownTerminal({ reason, terminalId }),
-          terminalId,
-        }),
+        this.inOrder(terminalId, () =>
+          this.shutdownTerminal({ reason, terminalId }),
+        ),
       ),
     );
   }
 
-  private async openTerminal(message: TerminalOpenMessage): Promise<void> {
-    if (this.sessions.has(message.terminalId)) {
-      this.sendTerminalError({
-        code: "terminal_exists",
-        message: "Terminal session is already open",
-        requestId: message.requestId,
-        terminalId: message.terminalId,
-      });
-      return;
-    }
-
-    this.openingTerminalIds.add(message.terminalId);
-    try {
-      const { pty, shell, target } = await this.startTerminalProcess(message);
-      const session: TerminalSession = {
-        closeReason: null,
-        closeTimeout: null,
-        cols: message.cols,
-        disposables: [],
-        environmentId: target.environmentId,
-        nextSeq: 0,
-        outputBuffers: [],
-        outputBytes: 0,
-        outputFlushTimeout: null,
-        pendingPrimaryDeviceAttributesQuery: "",
-        pty,
-        rows: message.rows,
-        scrollback: [],
-        scrollbackBytes: 0,
-        terminalId: message.terminalId,
-      };
-      this.sessions.set(message.terminalId, session);
-      if (target.environmentId !== null) {
-        this.options.runtimeManager.markTerminalActive(
-          target.environmentId,
-          message.terminalId,
-        );
-      }
-      session.disposables.push(
-        pty.onData((data) => this.handleTerminalOutput(session, data)),
-        pty.onExit((event) => {
-          void this.runTerminalOperation({
-            operation: () =>
-              this.finishTerminalSession({
-                closeReason: session.closeReason ?? "process-exit",
-                exitCode: event.exitCode,
-                session,
-              }),
-            terminalId: session.terminalId,
-          }).catch((error) => {
-            this.options.logger.warn(
-              {
-                terminalId: session.terminalId,
-                ...runtimeErrorLogFields(error),
-              },
-              "Terminal exit handler failed",
-            );
-          });
-        }),
-      );
-      this.options.sendMessage({
-        type: "terminal.opened",
-        requestId: message.requestId,
-        terminalId: message.terminalId,
-        shell,
-        title: terminalTitleForStart(message, shell),
-        initialCwd: target.cwd,
-        cols: message.cols,
-        rows: message.rows,
-      });
-    } catch (error) {
-      const code =
-        error instanceof ExpectedCommandDispatchError &&
-        (error.code === "workspace_type_mismatch" ||
-          error.code === "terminal_open_step_timeout")
-          ? error.code
-          : "terminal_open_failed";
-      this.options.logger.warn(
-        {
-          code,
-          requestId: message.requestId,
-          terminalId: message.terminalId,
-          ...runtimeErrorLogFields(error),
-        },
-        "Terminal open failed",
-      );
-      this.sendTerminalError({
-        code,
-        message: error instanceof Error ? error.message : String(error),
-        requestId: message.requestId,
-        terminalId: message.terminalId,
-      });
-    } finally {
-      this.openingTerminalIds.delete(message.terminalId);
-    }
+  private inOrder<T>(
+    terminalId: string,
+    task: () => T | Promise<T>,
+  ): Promise<T> {
+    return runInSerialLane(this.lanes, terminalId, task);
   }
 
-  private async startTerminalProcess(message: TerminalOpenMessage): Promise<{
+  private async openTerminal(
+    command: TerminalOpenCommand,
+  ): Promise<HostDaemonOnlineRpcResult<"terminal.open">> {
+    const { cols, rows, terminalId } = command;
+    if (this.sessions.has(terminalId)) {
+      throw new ExpectedCommandDispatchError(
+        "terminal_exists",
+        "Terminal session is already open",
+      );
+    }
+    const { pty, shell, target } = await this.startTerminalProcess(command);
+    const session: TerminalSession = {
+      closeReason: null,
+      closeTimeout: null,
+      cols,
+      disposables: [],
+      environmentId: target.environmentId,
+      nextSeq: 0,
+      outputBuffers: [],
+      outputBytes: 0,
+      outputFlushTimeout: null,
+      pendingPrimaryDeviceAttributesQuery: "",
+      pty,
+      rows,
+      scrollback: [],
+      scrollbackBytes: 0,
+      terminalId,
+    };
+    this.sessions.set(terminalId, session);
+    if (target.environmentId !== null) {
+      this.options.runtimeManager.markTerminalActive(
+        target.environmentId,
+        terminalId,
+      );
+    }
+    session.disposables.push(
+      pty.onData((data) => this.handleTerminalOutput(session, data)),
+      pty.onExit(({ exitCode }) => {
+        void this.inOrder(terminalId, () =>
+          this.finishTerminalSession({
+            closeReason: session.closeReason ?? "process-exit",
+            exitCode,
+            session,
+          }),
+        ).catch((error: unknown) => {
+          this.options.logger.warn(
+            { terminalId, ...runtimeErrorLogFields(error) },
+            "Terminal exit handler failed",
+          );
+        });
+      }),
+    );
+    return {
+      title: terminalTitleForStart(command, shell),
+      initialCwd: target.cwd,
+    };
+  }
+
+  private async startTerminalProcess(message: TerminalOpenCommand): Promise<{
     pty: TerminalPtyProcess;
     shell: string;
     target: ResolvedTerminalOpenTarget;
@@ -810,7 +744,7 @@ export class TerminalManager {
   }
 
   private async resolveTerminalOpenTarget(
-    message: TerminalOpenMessage,
+    message: TerminalOpenCommand,
   ): Promise<ResolvedTerminalOpenTarget> {
     switch (message.target.kind) {
       case "workspace": {
@@ -834,44 +768,33 @@ export class TerminalManager {
     }
   }
 
-  private attachTerminal(message: TerminalAttachMessage): void {
-    const session = this.sessions.get(message.terminalId);
-    if (session) {
-      this.flushTerminalOutput(session);
-    }
-    const output = session ?? this.exitedOutputs.get(message.terminalId);
+  private readTerminal({
+    sinceSeq,
+    tailBytes,
+    terminalId,
+  }: TerminalReadCommand): HostDaemonOnlineRpcResult<"terminal.read"> {
+    const session = this.sessions.get(terminalId);
+    if (session) this.flushTerminalOutput(session);
+    const output = session ?? this.exitedOutputs.get(terminalId);
     if (!output) {
-      this.sendTerminalError({
-        code: "terminal_not_found",
-        message: "Terminal session is not open",
-        requestId: message.requestId,
-        terminalId: message.terminalId,
-      });
-      return;
+      throw new ExpectedCommandDispatchError(
+        "terminal_not_found",
+        "Terminal session is not open",
+      );
     }
-
-    const replayEntries = output.scrollback.filter(
-      (entry) => entry.chunk.seq >= message.sinceSeq,
-    );
-    let replayBytes = replayEntries.reduce(
-      (total, entry) => total + entry.byteLength,
-      0,
-    );
-    while (replayEntries.length > 1 && replayBytes > message.tailBytes) {
-      const removed = replayEntries.shift();
-      if (removed) {
-        replayBytes -= removed.byteLength;
-      }
+    const { nextSeq, scrollback } = output;
+    let start = scrollback.length;
+    let bytes = 0;
+    while (start > 0 && scrollback[start - 1]!.chunk.seq >= sinceSeq) {
+      bytes += scrollback[start - 1]!.byteLength;
+      // The newest chunk always goes, also when it alone is over the limit.
+      if (bytes > tailBytes && start < scrollback.length) break;
+      start -= 1;
     }
-    const chunks = replayEntries.map((entry) => entry.chunk);
-    this.options.sendMessage({
-      type: "terminal.replay",
-      requestId: message.requestId,
-      terminalId: message.terminalId,
-      chunks,
-      replayStartSeq: chunks[0]?.seq ?? output.nextSeq,
-      nextSeq: output.nextSeq,
-    });
+    return {
+      chunks: scrollback.slice(start).map(({ chunk }) => chunk),
+      nextSeq,
+    };
   }
 
   private writeTerminalInput(terminalId: string, dataBase64: string): void {
@@ -897,25 +820,15 @@ export class TerminalManager {
 
   private closeTerminal(args: CloseTerminalArgs): void {
     const session = this.sessions.get(args.terminalId);
-    if (!session) {
-      this.options.sendMessage({
-        type: "terminal.exited",
-        terminalId: args.terminalId,
-        exitCode: null,
-        closeReason: args.reason,
-      });
-      return;
-    }
-    if (session.closeReason !== null) {
+    if (!session || session.closeReason !== null) {
       return;
     }
     session.closeReason = args.reason;
     session.closeTimeout = setTimeout(() => {
       session.closeTimeout = null;
-      void this.runTerminalOperation({
-        operation: () => this.forceCloseTerminal(session),
-        terminalId: session.terminalId,
-      });
+      void this.inOrder(session.terminalId, () =>
+        this.forceCloseTerminal(session),
+      );
     }, this.closeGracePeriodMs);
     try {
       session.pty.kill();
@@ -1084,9 +997,11 @@ export class TerminalManager {
     }
   }
 
-  private retainExitedOutput(session: TerminalSession): void {
-    const { nextSeq, scrollback, terminalId } = session;
-    this.exitedOutputs.set(terminalId, { nextSeq, scrollback });
+  private retainExitedOutput(
+    { nextSeq, scrollback, terminalId }: TerminalSession,
+    exitCode: number | null,
+  ): void {
+    this.exitedOutputs.set(terminalId, { exitCode, nextSeq, scrollback });
     setTimeout(
       () => this.exitedOutputs.delete(terminalId),
       EXITED_TERMINAL_OUTPUT_TTL_MS,
@@ -1117,7 +1032,7 @@ export class TerminalManager {
     }
     this.sessions.delete(args.session.terminalId);
     if (args.closeReason === "process-exit") {
-      this.retainExitedOutput(args.session);
+      this.retainExitedOutput(args.session, args.exitCode);
     }
     if (args.session.environmentId !== null) {
       this.options.runtimeManager.markTerminalInactive(
@@ -1145,50 +1060,5 @@ export class TerminalManager {
       exitCode: args.exitCode,
       closeReason: args.closeReason,
     });
-  }
-
-  private sendTerminalError(args: SendTerminalErrorArgs): void {
-    this.options.sendMessage({
-      type: "terminal.error",
-      requestId: args.requestId,
-      terminalId: args.terminalId,
-      code: args.code,
-      message: args.message,
-    });
-  }
-
-  private runTerminalOperation(args: RunTerminalOperationArgs): Promise<void> {
-    const previousOperation = this.terminalOperations.get(args.terminalId);
-    const completion = createTerminalOperationCompletion();
-    this.terminalOperations.set(args.terminalId, completion.promise);
-    const operation = this.runTerminalOperationAfterPrevious({
-      operation: args.operation,
-      previousOperation,
-    });
-
-    void operation.then(
-      () => {
-        completion.resolve();
-      },
-      () => {
-        completion.resolve();
-      },
-    );
-    void completion.promise.then(() => {
-      if (this.terminalOperations.get(args.terminalId) === completion.promise) {
-        this.terminalOperations.delete(args.terminalId);
-      }
-    });
-
-    return operation;
-  }
-
-  private async runTerminalOperationAfterPrevious(
-    args: RunTerminalOperationAfterPreviousArgs,
-  ): Promise<void> {
-    if (args.previousOperation) {
-      await args.previousOperation;
-    }
-    await args.operation();
   }
 }

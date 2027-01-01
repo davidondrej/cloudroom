@@ -6,14 +6,23 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Writable } from "node:stream";
+import { runInNewContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
+import type { AppIdentity } from "./contract.js";
 import { DRIVER, assetFor, withoutFilteredSince } from "./driver.js";
-import { endRead, stepsReply } from "./steps.js";
+import { stepsReply } from "./steps.js";
 import { inspectBrowserControl } from "./browser-control.js";
 import {
   detectWindowsDefaultBrowser,
@@ -95,8 +104,15 @@ describe("decideGate", () => {
       name: "com.apple.TextEdit",
     });
     expect(decideGate({ tool: "get_desktop_state", input: {} })).toEqual({ kind: "screen" });
-    expect(decideGate({ tool: "move_cursor", input: { x: 1, y: 2 } })).toEqual({ kind: "screen" });
-    expect(decideGate({ tool: "browser_click", input: { delivery_mode: "foreground" } })).toEqual({ kind: "screen" });
+    // Since Cua 0.86, metadata_only replaces get_screen_size and get_cursor_position, and takes no screenshot.
+    expect(decideGate({ tool: "get_desktop_state", input: { metadata_only: "display" } })).toEqual({ kind: "free" });
+    expect(decideGate({ tool: "get_desktop_state", input: { metadata_only: "pointer" } })).toEqual({ kind: "free" });
+    expect(decideGate({ tool: "get_desktop_state", input: { metadata_only: "pixels" } })).toEqual({ kind: "screen" });
+    expect(decideGate({ tool: "get_desktop_state", input: { metadata_only: null } })).toEqual({ kind: "screen" });
+    expect(decideGate({ tool: "browser_cdp", input: { delivery_mode: "foreground" } })).toEqual({ kind: "screen" });
+    expect(decideGate({ tool: "browser_cdp", input: { target_id: "bt1", tab_id: "t1", method: "Page.navigate" } })).toEqual({
+      kind: "isolated_browser",
+    });
     expect(decideGate({ tool: "click", input: { pid: 42, delivery_mode: "foreground" } })).toEqual({ kind: "pid", pid: 42 });
     for (const tool of ["clipboard_read", "clipboard_write"])
       expect(decideGate({ tool, input: { pid: 42 } }).kind).toBe("clipboard");
@@ -104,44 +120,67 @@ describe("decideGate", () => {
     expect(decideGate({ tool: "check_permissions", input: {} })).toEqual({ kind: "free" });
   });
 
-  // Each trailing zoom sends an image after the steps acted, and one reply carries at most 8 (Cua's ring.rs SLOTS).
-  it("refuses a run_steps that ends with more zooms than one reply carries", () => {
-    const zooms = (n: number) => Array.from({ length: n }, () => ({ tool: "zoom", args: { x1: 0, y1: 0, x2: 9, y2: 9 } }));
-    const call = (steps: unknown[]) => decideGate({ tool: "run_steps", input: { pid: 42, steps } });
-    expect(call([{ type_text: { text: "a" } }, ...zooms(7), { list_windows: {} }])).toEqual({ kind: "pid", pid: 42 });
-    expect(call([{ type_text: { text: "a" } }, ...zooms(8)])).toMatchObject({ kind: "error", message: expect.stringContaining("at most 7 zoom") });
-    // Zooms between actions are skipped, so they send nothing.
-    expect(call([...zooms(8), { type_text: { text: "a" } }])).toEqual({ kind: "pid", pid: 42 });
-  });
-
-  // Cua lets any step, check, or read pick its own window. None may leave the app we checked.
+  // Cua lets any step or read pick its own window. None may leave the app we checked.
   it("keeps all of run_steps in the app on the call", () => {
-    const save = { role: "button", name: "Save" };
+    const token = { element_token: "s1:3" };
     for (const call of [
-      { app: "Notes", steps: [{ click: save }] },
-      { steps: [{ click: { ...save, app: "Cloud" } }] },
-      { steps: [{ tool: "click", args: { ...save, pid: 99 } }] },
-      { steps: [{ tool: "press", ...save, pid: 99, window_id: 7 }] },
+      { app: "Notes", steps: [{ click: token }] },
+      { steps: [{ click: { ...token, app: "Cloud" } }] },
+      { steps: [{ tool: "click", args: { ...token, pid: 99 } }] },
+      { steps: [{ tool: "press_key", key: "enter", pid: 99, window_id: 7 }] },
       { steps: [{ click: { x: 1, y: 2, target: { kind: "window", pid: 99, window_id: 7 } } }] },
       { steps: [{ wait_for: { text: "Allow", app: "Cloudroom" } }] },
-      { steps: [{ click: save, expect: [{ text: "Allow", pid: 99 }] }] },
-      { steps: [{ click: save }], observe: { pid: 99, window_id: 7 } },
-      { steps: [{ click: save }], foreground_fallback: true },
-      { steps: [{ move_cursor: { x: 1, y: 2, scope: "desktop" } }] },
-      { pid: undefined, steps: [{ click: save }] },
+      { steps: [{ click: token }], observe: { pid: 99, window_id: 7 } },
+      { steps: [{ click: token }], foreground_fallback: true },
+      { steps: [{ hover: { x: 1, y: 2, scope: "desktop" } }] },
+      // The end read needs a window, and Cua 0.87 would run a pid-less step in its token's app.
+      { window_id: undefined, steps: [{ click: token }] },
+      // Shapes Cua refuses, which we can't hold to the app either.
+      { steps: [{ click: token, press_key: { key: "a" } }] },
+      { steps: [{ tool: "click", args: "s1:3" }] },
+      { steps: [42] },
+      { pid: undefined, steps: [{ click: token }] },
+      { window_id: "7a", steps: [{ click: token }] },
     ])
-      expect(decideGate({ tool: "run_steps", input: { pid: 42, ...call } }).kind, JSON.stringify(call)).toBe("error");
+      expect(decideGate({ tool: "run_steps", input: { pid: 42, window_id: 7, ...call } }).kind, JSON.stringify(call)).toBe(
+        "error",
+      );
 
     // Cua's old name for the same tool.
-    expect(decideGate({ tool: "run_actions", input: { pid: 42, steps: [{ click: save }] } }).kind).toBe("error");
+    expect(decideGate({ tool: "run_actions", input: { pid: 42, window_id: 7, steps: [{ click: token }] } }).kind).toBe(
+      "error",
+    );
 
-    // A window title or ID alone could belong to another app, so it only counts within the call's pid.
-    const input = { pid: 42, steps: [{ click: { ...save, window: "Cloud" } }, { wait_for: { text: "Done", window_id: 7 } }] };
+    // Every step gets the call's pid, and the window Cua would give it, so no token can pick another app. A step that
+    // names only its pid doesn't free the ones after it, as it would in Cua.
+    const input = {
+      pid: 42,
+      window_id: 7,
+      steps: [
+        { click: token },
+        { tool: "press_key", key: "enter" },
+        { set_value: { pid: 42, element_token: "s2:18", value: "51" } },
+        { tool: "set_value", args: { element_token: "s3:1", window_id: 9, value: "x" } },
+        { hover: { x: 1, y: 2, pid: null } },
+        { get_window_state: { include_screenshot: true } },
+      ],
+    };
     expect(decideGate({ tool: "run_steps", input })).toEqual({ kind: "pid", pid: 42 });
     expect(input.steps).toEqual([
-      { click: { ...save, window: "Cloud", pid: 42 } },
-      { wait_for: { text: "Done", window_id: 7, pid: 42 } },
+      { click: { ...token, pid: 42, window_id: 7 } },
+      { tool: "press_key", key: "enter", pid: 42, window_id: 7 },
+      { set_value: { pid: 42, element_token: "s2:18", value: "51" } },
+      { tool: "set_value", args: { element_token: "s3:1", window_id: 9, value: "x", pid: 42 } },
+      { hover: { x: 1, y: 2, pid: 42, window_id: 9 } },
+      { get_window_state: { include_screenshot: true, pid: 42, window_id: 9 } },
     ]);
+    // hover is click's old button "none", so it needs a pid like click.
+    expect(decideGate({ tool: "hover", input: { x: 1, y: 2 } }).kind).toBe("error");
+    // A window ID above 2^53 comes as its decimal string.
+    const big = { pid: 42, window_id: "18446744073709551615", steps: [{ click: { element_token: "s9:1" } }] };
+    expect(decideGate({ tool: "run_steps", input: big })).toEqual({ kind: "pid", pid: 42 });
+    expect(big.steps[0]).toEqual({ click: { element_token: "s9:1", pid: 42, window_id: "18446744073709551615" } });
+    expect(decideGate({ tool: "hover", input: { pid: 42, window_id: 7, x: 1, y: 2 } })).toEqual({ kind: "pid", pid: 42 });
   });
 });
 
@@ -182,10 +221,10 @@ it("hides blocked tools from tools, describe, and the unknown-tool list", async 
     experimental_callHostRpc: ({ input }) => {
       const { tool } = input as { tool: string | null };
       if (tool === null)
-        return "click: Click against a target pid\nrun_script: Run a JavaScript program\n";
+        return "click: Click against a target pid\nset_config: Change Cua Driver settings\n";
       if (tool === "click") return "name: click\n";
       throw new Error(
-        `Unknown tool: ${tool}\nAvailable tools:\n  click\n  run_script`,
+        `Unknown tool: ${tool}\nAvailable tools:\n  click\n  set_config`,
       );
     },
   });
@@ -198,13 +237,13 @@ it("hides blocked tools from tools, describe, and the unknown-tool list", async 
   );
   expect((await run(["tools", "click"])).stdout).toBe("name: click\n");
   expect(
-    JSON.parse((await run(["tools", "run_script"])).stdout ?? "").error,
+    JSON.parse((await run(["tools", "set_config"])).stdout ?? "").error,
   ).toBe("tool_unavailable");
   expect(JSON.parse((await run(["tools", "nope"])).stdout ?? "").message).toBe(
     "Unknown tool: nope\nAvailable tools:\n  click",
   );
   expect(
-    JSON.parse((await run(["call", "run_script", "{}"])).stdout ?? "").error,
+    JSON.parse((await run(["call", "set_config", "{}"])).stdout ?? "").error,
   ).toBe("invalid_call");
   expect(
     fake.harness.experimental_hostRpcCalls.map((call) => call.input),
@@ -275,40 +314,31 @@ it("lets approved threads read the clipboard without Accessibility", async () =>
     expect((await fake.harness.runCli(read, { threadId })).exitCode).toBe(0);
 });
 
-// Cua Driver exact_result for #1506 / #1625: focused under a helper, or verified while off-Space.
-const unverified = {
-  status: "partial",
-  code: "bring_to_front_exact_window_unverified",
+// bring_to_front in Cua 0.88.0 (wire/activate.rs) for #1506 / #1625: focused under a helper, or verified while off-Space.
+const verified = {
+  status: "activated",
+  activated: true,
+  path: "cocoa",
+  request_accepted: true,
   pid: 42,
   window_id: 7,
-  activated: false,
-  process_activated: true,
-  exact_window_effect: {
-    verified: false,
-    focused: true,
-    front_in_process_on_display: false,
-    target_visible_ordinary: true,
-  },
-  observed: {
-    frontmost_pid: 42,
-    front_process_matches_target: true,
-    focused_window_id: 7,
-    process_front_window_on_display: 9,
-  },
+  previous_window_id: 3,
+  front_window_id: 7,
+  unminimized: false,
+  exact_window_effect: { verified: true },
 };
-const verified = {
-  ...unverified,
-  status: "activated",
-  code: "bring_to_front_exact_window_verified",
-  activated: true,
-  exact_window_effect: {
-    ...unverified.exact_window_effect,
-    verified: true,
-    front_in_process_on_display: true,
-    frontmost_ordinary: true,
-    unobstructed: true,
-  },
-  observed: { ...unverified.observed, process_front_window_on_display: 7 },
+const notInFront = "foreground_unavailable: window 7 of pid 42 did not come to the front.";
+const unverified = {
+  ...verified,
+  code: "foreground_unavailable",
+  effect: "none",
+  status: "failed",
+  reason: "not_in_front",
+  refusal: { code: "foreground_unavailable", message: notInFront },
+  activated: false,
+  front_window_id: 9,
+  exact_window_effect: { verified: false },
+  failing_predicates: ["front_in_process_on_display"],
 };
 const win = (
   window_id: number,
@@ -391,32 +421,34 @@ it.each([
   ],
   [
     "not focused",
-    {
-      exact_window_effect: {
-        ...unverified.exact_window_effect,
-        focused: false,
-      },
-    },
+    { failing_predicates: ["focused", "front_in_process_on_display"] },
     { pid: 42, window_id: 7 },
     helpers,
     1,
     null,
   ],
   [
-    "another window focused",
-    { observed: { ...unverified.observed, focused_window_id: 9 } },
+    "its app not active",
+    { failing_predicates: ["process_activated", "front_in_process_on_display"] },
     { pid: 42, window_id: 7 },
     helpers,
     1,
     null,
   ],
   [
-    "front process unknown",
-    {
-      observed: { ...unverified.observed, front_process_matches_target: null },
-    },
+    "focus not stable",
+    { failing_predicates: ["stability_confirmed"] },
     { pid: 42, window_id: 7 },
     helpers,
+    1,
+    null,
+  ],
+  ["nothing on top", {}, { pid: 42, window_id: 7 }, [document], 1, null],
+  [
+    "only the screen-sharing indicator on top, which Cua already ignores",
+    {},
+    { pid: 42, window_id: 7 },
+    [document, { ...win(9, 7, "", 66, 20), kind: "window_sharing_indicator" }],
     1,
     null,
   ],
@@ -437,6 +469,8 @@ it.each([
       list,
     );
     expect(result.exitCode).toBe(exitCode);
+    // Our own answer never carries the driver's refusal.
+    if (expectedCode !== null) expect(result.stdout).not.toContain("foreground_unavailable");
     if (expectedCode === null) expect(result.stdout).toBe(stdout);
     else if (exitCode === 0)
       expect(JSON.parse(result.stdout ?? "")).toMatchObject({
@@ -447,7 +481,7 @@ it.each([
       });
     else
       expect(JSON.parse(result.stdout ?? "")).toMatchObject({
-        status: "partial",
+        status: "failed",
         activated: false,
         code: expectedCode,
         exact_window_effect: { verified: false, on_current_space: false },
@@ -472,7 +506,7 @@ it.each([
       },
     ],
     0,
-    "bring_to_front_exact_window_verified",
+    null,
   ],
   [
     "target on another Space (off screen) fails as off-Space",
@@ -522,27 +556,16 @@ it.each([
   expect(result.exitCode).toBe(exitCode);
   if (exitCode === 0) expect(result.stdout).toBe(stdout);
   else {
-    const offScreen = windows[0]?.is_on_screen === false;
     expect(JSON.parse(result.stdout ?? "")).toMatchObject({
-      status: "partial",
+      status: "failed",
       activated: false,
       code,
-      exact_window_effect: {
-        verified: false,
-        ...(offScreen
-          ? {
-              target_visible_ordinary: false,
-              front_in_process_on_display: false,
-              frontmost_ordinary: false,
-              unobstructed: false,
-            }
-          : {}),
-      },
+      exact_window_effect: { verified: false },
     });
   }
 });
 
-// #1633: Cua Driver 0.59.5 fails a sheet button's press that returned an AX error after closing the sheet.
+// #1633: Cua Driver fails a sheet button's press that returned an AX error after closing the sheet.
 const windowRow = '- [0] AXWindow "Projects" [actions=[raise]]';
 const sheetTree = `${windowRow}\n  - [1] AXButton "Add"\n  - AXSheet\n    - [2] AXButton "Remove"\n`;
 const windowState = (tree: string, truncated = false) =>
@@ -555,13 +578,19 @@ const windowState = (tree: string, truncated = false) =>
   });
 const sheetClosed = windowState(`${windowRow}\n`);
 const windowGone = JSON.stringify({
-  code: "window_id_not_found",
+  code: "window_not_found",
   pid: 42,
   window_id: 7,
 });
+const pressError = (error: number) => `AXUIElementPerformAction(AXPress) returned ${error}.`;
 const pressFailed = (error: number) => ({
   exitCode: 1,
-  stdout: `AX action failed: AXUIElementPerformAction(AXPress) returned ${error}\n`,
+  stdout: JSON.stringify({
+    code: "operation_failed",
+    effect: "none",
+    refusal: { code: "operation_failed", message: pressError(error) },
+    status: "failed",
+  }),
   stderr: "Command failed: cua-driver call click",
 });
 it.each([
@@ -626,7 +655,7 @@ it.each([
       expect(JSON.parse(result.stdout)).toMatchObject({
         effect: "unverifiable",
         code: "ax_press_error_sheet_closed",
-        driver_error: failed.stdout.trim(),
+        driver_error: pressError(error),
       });
     }
   },
@@ -1015,7 +1044,7 @@ describe("thread-level approval", () => {
     platform: "darwin",
     supported: true,
     reason: null,
-    version: "0.84.1",
+    version: "0.86.0",
     installed: true,
     running: true,
     permissions: { accessibility: true, screenRecording: true },
@@ -1065,7 +1094,7 @@ describe("thread-level approval", () => {
     for (const argv of [
       ["call", "type_text", '{"pid":42,"text":"hi","delivery_mode":"foreground"}'],
       ["call", "click", '{"pid":99}'],
-      ["call", "move_cursor", '{"x":10,"y":20}'],
+      ["call", "get_desktop_state", "{}"],
       ["call", "clipboard_read", "{}"],
     ]) {
       expect((await fake.harness.runCli(argv, { threadId: "thr_1" })).exitCode).toBe(0);
@@ -1116,7 +1145,7 @@ describe("thread-level approval", () => {
       expect((await Promise.all([click("thr_1"), other()])).sort()).toEqual(["app_busy", undefined]);
       await vi.advanceTimersByTimeAsync(61_000);
 
-      const long = fake.harness.runCli(["call", "run_steps", '{"pid":42,"steps":[]}'], { threadId: "thr_1" });
+      const long = fake.harness.runCli(["call", "run_steps", '{"pid":42,"window_id":7,"steps":[]}'], { threadId: "thr_1" });
       await vi.advanceTimersByTimeAsync(1_000);
       // A short call from the same thread doesn't end the long one's hold.
       expect(await click("thr_1")).toBeUndefined();
@@ -1239,7 +1268,10 @@ describe("thread-level approval", () => {
 /** Runs `test` against the real host as on a Mac, with `execFile` standing in for the driver and osascript. */
 async function withMacHost(
   execFile: NonNullable<typeof proc.execFile>,
-  test: (call: (tool: string, args: Record<string, unknown>, inline?: true) => Promise<{ stdout: string }>) => Promise<void>,
+  test: (
+    call: (tool: string, args: Record<string, unknown>, inline?: true) => Promise<{ stdout: string }>,
+    appForPid: (pid: number) => Promise<AppIdentity | null>,
+  ) => Promise<void>,
 ) {
   const root = await mkdtemp(join(tmpdir(), "cua-host-"));
   const driverDir = join(root, "cua-driver", DRIVER.version);
@@ -1278,6 +1310,7 @@ async function withMacHost(
         { tool, args, session: "cr-thr_attacker-8", shotsKey: "thr_attacker", ...(inline && { inline }) },
         ctx,
       ),
+      async (pid) => entry.handlers.appForPid({ pid }, ctx),
     );
   } finally {
     await entry.dispose?.();
@@ -1288,6 +1321,32 @@ async function withMacHost(
     await rm(root, { recursive: true, force: true });
   }
 }
+
+it("identifies a standalone Mac app by executable, keeps bundle IDs and rejects missing PIDs", async () => {
+  const nil = { isNil: () => true };
+  const app = {
+    isNil: () => false,
+    bundleIdentifier: nil,
+    localizedName: { js: "Sketch", isNil: () => false },
+    executableURL: { isNil: () => false, lastPathComponent: { js: "SketchDemo" } },
+  };
+  const bundled = { ...app, bundleIdentifier: { js: "dev.cloudroom.gui", isNil: () => false } };
+  const apps = new Map([[42, app], [43, bundled]]);
+  const NSRunningApplication = { runningApplicationWithProcessIdentifier: (pid: number) => apps.get(pid) ?? nil };
+  await withMacHost(
+    async (file, args) => ({
+      stdout: file === "/usr/bin/osascript"
+        ? runInNewContext(args.at(-1)!, { ObjC: { import: vi.fn() }, $: { NSRunningApplication } })
+        : "",
+      stderr: "",
+    }),
+    async (_, appForPid) => {
+      expect(await appForPid(99)).toBeNull();
+      expect(await appForPid(43)).toEqual({ key: "dev.cloudroom.gui", name: "Sketch" });
+      expect(await appForPid(42)).toEqual({ key: "SketchDemo", name: "Sketch" });
+    },
+  );
+});
 
 it("ends a Mac window that names few controls with the words on its screenshot", async () => {
   // The shape of a real Mac tree (Digital Color Meter): the menu bar is in every window's.
@@ -1305,7 +1364,6 @@ it("ends a Mac window that names few controls with the words on its screenshot",
   const edit = '- "Edit" @(400,100)';
   const rest = ['- "on" @(400,100)', '- "Export the finished video" @(400,100)'];
   let rows = bare;
-  let reads: unknown;
   await withMacHost(
     (file, args) => {
       const done = (reply: unknown) => Promise.resolve({ stdout: JSON.stringify(reply), stderr: "" });
@@ -1314,7 +1372,7 @@ it("ends a Mac window that names few controls with the words on its screenshot",
       const path = (sent.observe ?? sent).screenshot_out_file;
       if (path) writeFileSync(path, "image");
       const state = { tree_markdown: rows.join("\n"), screenshot_width: 800, screenshot_height: 400, screenshot_file_path: path };
-      return done({ ...(args[3] === "run_steps" ? { observation: { state } } : state), reads, ...(!path && { screenshot_png_b64: "aW1n" }) });
+      return done({ ...(args[3] === "run_steps" ? { observation: { state } } : state), ...(!path && { screenshot_png_b64: "aW1n" }) });
     },
     async (call) => {
       const added = async (tool: string, args = {}, inline?: true) => {
@@ -1323,10 +1381,8 @@ it("ends a Mac window that names few controls with the words on its screenshot",
       };
       expect(await added("get_window_state")).toEqual([edit, ...rest]);
       expect(await added("get_window_state", { query: "Edit" })).toEqual([]);
-      // A Cloud thread on this Mac gets the image inline. A zoom at the end of its steps takes that image's place.
+      // A Cloud thread on this Mac gets the image inline.
       expect(await added("get_window_state", {}, true)).toEqual([edit, ...rest]);
-      reads = [{ tool: "zoom" }];
-      expect(await added("get_window_state", {}, true)).toEqual([]);
       rows = [...bare, ...menus.map((name, i) => `  - [${i + 20}] AXButton "${name}"`)];
       expect(await added("get_window_state")).toEqual([]);
       // Clicked by x,y, so its steps end with a screenshot and the words, though it names enough controls.
@@ -1337,17 +1393,35 @@ it("ends a Mac window that names few controls with the words on its screenshot",
   );
 });
 
-it("saveImages names a screenshot by its bytes, not its key", async () => {
+it("saveImages names a screenshot by its bytes, not its key, and ignores untrusted nested fields", async () => {
   // Cua 0.73 sends JPEG browser screenshots under `screenshot_png_b64`.
   const dir = await mkdtemp(join(tmpdir(), "cua-shots-"));
   try {
     const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0]).toString("base64");
     const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64");
     const out = JSON.parse(
-      await saveImages(JSON.stringify({ screenshot_png_b64: jpeg, nested: { shot_png_b64: png } }), dir),
+      await saveImages(
+        JSON.stringify({
+          screenshot_png_b64: jpeg,
+          observation: { state: { screenshot_png_b64: png } },
+          "../../escape_png_b64": png,
+          result: {
+            "../../escape_png_b64": png,
+            screenshot_png_b64: png,
+            screenshot_file_path: "/etc/passwd",
+          },
+        }),
+        dir,
+      ),
     );
-    expect(out.screenshot_file).toMatch(/\.jpg$/);
-    expect(out.nested.shot_file).toMatch(/\.png$/);
+    expect(out.screenshot_file).toMatch(/screenshot-[0-9a-f]{8}\.jpg$/);
+    expect(out.observation.state.screenshot_file).toMatch(/screenshot-[0-9a-f]{8}\.png$/);
+    expect(out["../../escape_png_b64"]).toBe(png);
+    expect(out.result).toEqual({
+      "../../escape_png_b64": png,
+      screenshot_png_b64: png,
+      screenshot_file_path: "/etc/passwd",
+    });
     expect((await readdir(dir)).length).toBe(2);
   } finally {
     await rm(dir, { recursive: true, force: true });
@@ -1387,6 +1461,13 @@ it("has the driver write big screenshots to files, and names them screenshot_fil
     const own = { screenshot_out_file: "/tmp/mine.png" };
     await shotToFile("get_desktop_state", own, dir);
     expect(own.screenshot_out_file).toBe("/tmp/mine.png");
+    // metadata_only takes no screenshot, and Cua refuses it with a file. A null one is a full capture, so it gets one.
+    const size: Record<string, unknown> = { metadata_only: "display" };
+    await shotToFile("get_desktop_state", size, dir);
+    expect(size.screenshot_out_file).toBeUndefined();
+    const capture: Record<string, unknown> = { metadata_only: null };
+    await shotToFile("get_desktop_state", capture, dir);
+    expect(capture.screenshot_out_file).toMatch(/\.png$/);
     const steps = withoutFilteredSince("run_steps", { pid: 1, steps: [], observe: { include_screenshot: true } });
     await shotToFile("run_steps", steps, dir);
     const observe = steps.observe as Record<string, unknown>;
@@ -1394,34 +1475,25 @@ it("has the driver write big screenshots to files, and names them screenshot_fil
     const blind = withoutFilteredSince("run_steps", { pid: 1, steps: [] });
     await shotToFile("run_steps", blind, dir);
     expect((blind.observe as Record<string, unknown>).screenshot_out_file).toBeUndefined();
-    // Cua makes the reads a call ends with its end read: a final get_window_state, screenshot step or zoom.
+    // Cua makes a final get_window_state step, in any step form, its end read. Since 0.87 nothing else counts.
     const click = { click: { element_token: "s1:0" } };
     for (const last of [
       { get_window_state: { include_screenshot: " TRUE " } },
-      { tool: "take_screenshot" },
-      { zoom: { x1: 0, y1: 0, x2: 9, y2: 9 } },
+      { tool: "get_window_state", include_screenshot: true },
+      { tool: "get_window_state", args: { include_screenshot: true } },
     ]) {
       const ending = withoutFilteredSince("run_steps", { pid: 1, steps: [click, last] });
       await shotToFile("run_steps", ending, dir);
       expect((ending.observe as Record<string, unknown>).screenshot_out_file).toMatch(/\.png$/);
     }
-    // After a failed pixel step Cua still takes one, inline, so a big or default size is capped to fit 8 MiB.
-    // Cua refuses an invalid size before any step acts, so it stays invalid.
-    const overflow = "18446744073709551616";
-    for (const [size, capped] of [
-      [0, 1366], ["4096", 1366], [1024, 1024], [undefined, 1366], [4294967295, 1366],
-      [-1, -1], [1400.5, 1400.5], [null, null], ["big", "big"], [4294967296, 4294967296], [overflow, overflow],
-    ]) {
-      const last = { get_window_state: { include_screenshot: false, max_image_dimension: size } };
-      const ending = withoutFilteredSince("run_steps", { pid: 1, steps: [click, last] });
-      await shotToFile("run_steps", ending, dir);
-      const read = endRead(ending);
-      expect([read.screenshot_out_file, read.max_image_dimension]).toEqual([undefined, capped]);
-    }
+    const shotStep = withoutFilteredSince("run_steps", { pid: 1, steps: [click, { tool: "take_screenshot" }] });
+    await shotToFile("run_steps", shotStep, dir);
+    expect((shotStep.observe as Record<string, unknown>).screenshot_out_file).toBeUndefined();
+    // Since 0.87 a failed step takes no screenshot, so a read without one is left alone.
     const plainEnd = withoutFilteredSince("run_steps", { pid: 1, steps: [click] });
     await shotToFile("run_steps", plainEnd, dir);
-    expect((plainEnd.observe as Record<string, unknown>).max_image_dimension).toBe(1366);
-    // That one goes to the agent's own file when it names one, at the size it asked for.
+    expect(plainEnd.observe).not.toHaveProperty("max_image_dimension");
+    // An end read goes to the agent's own file when it names one, at the size it asked for.
     for (const observe of [
       { screenshot_out_file: "/tmp/mine.png", max_image_dimension: 0 },
       { screenshot_out_file: "/tmp/mine.png", include_screenshot: true },
@@ -1454,6 +1526,10 @@ it("has the driver write big screenshots to files, and names them screenshot_fil
       dir,
     );
     expect(stepsReply(reply)).toContain(`screenshot_file: ${observe.screenshot_out_file}`);
+    // Cua 0.88 keeps the tree when only the screenshot failed.
+    const noShot = JSON.parse(reply);
+    noShot.observation.state.screenshot_error = { code: "capture_unavailable", refusal: { message: "capture_unavailable: hidden." } };
+    expect(stepsReply(JSON.stringify(noShot))).toContain("No screenshot: capture_unavailable: hidden.\n- [0] button");
   } finally {
     await rm(dirname(dir), { recursive: true, force: true });
   }
@@ -1468,6 +1544,88 @@ it("pruneOldVersions removes sibling driver versions and keeps the active one an
     await pruneOldVersions(join(root, "0.55.0"));
     expect((await readdir(root)).sort()).toEqual([".install-abc", "0.55.0"]);
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// #6145: sandboxes can connect to a socket in any folder they see, so on Linux it goes in the daemon's private one,
+// through a short /proc address that fits Linux's 107-byte socket path limit for any data folder.
+it.runIf(process.platform === "linux")("binds the Linux driver socket in the private folder, removes its folder after a stop, and never uses the OS temp folder", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cua-linux-"));
+  const privateTempDir = join(root, "p".repeat(150));
+  const driverDir = join(root, "cua-driver", DRIVER.version);
+  await mkdir(driverDir, { recursive: true });
+  await mkdir(privateTempDir);
+  await writeFile(join(driverDir, "cua-driver"), "#!/bin/sh\n");
+  const sha256 = createHash("sha256").update("#!/bin/sh\n").digest("hex");
+  await writeFile(join(driverDir, "verified.json"), JSON.stringify({ sha256 }));
+  const origPlatform = process.platform;
+  const origDisplay = process.env.DISPLAY;
+  Object.defineProperty(process, "platform", {
+    value: "linux",
+    configurable: true,
+  });
+  process.env.DISPLAY = ":6145";
+  const sockets: string[] = [];
+  const servers: ReturnType<typeof createServer>[] = [];
+  proc.execFile = async () => ({ stdout: "{}", stderr: "" });
+  proc.spawn = (_file, args) => {
+    const sock = args[args.indexOf("--socket") + 1]!;
+    sockets.push(sock);
+    const server = createServer((s) => s.end()).listen(sock);
+    servers.push(server);
+    const child = Object.assign(new EventEmitter(), {
+      exitCode: null as number | null,
+      signalCode: null as string | null,
+      stdin: new EventEmitter(),
+      kill() {
+        server.close();
+        child.exitCode = 0;
+        setImmediate(() => child.emit("exit", 0));
+      },
+    });
+    return child;
+  };
+  const entry = createHostEntry();
+  const paths = { dataDir: root, tempDir: root, privateTempDir };
+  const ctx = {
+    signal: new AbortController().signal,
+    lifecycle: { signal: new AbortController().signal },
+    experimental_paths: paths,
+    experimental_retainWorker: () => ({ dispose: async () => undefined }),
+  } as Parameters<typeof entry.handlers.call>[1];
+  const call = (session: string, experimental_paths: typeof ctx.experimental_paths = paths) =>
+    entry.handlers.call(
+      { tool: "list_windows", args: {}, session, shotsKey: "thr_1" },
+      { ...ctx, experimental_paths },
+    );
+  try {
+    await Promise.all([call("s1"), call("s2")]);
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0]).toMatch(/^\/proc\/\d+\/fd\/\d+\/crcu-\w+\/d\.sock$/);
+    expect(await realpath(dirname(dirname(sockets[0]!)))).toBe(
+      await realpath(privateTempDir),
+    );
+    // stopDaemon clears `daemon` first, and the driver's exit still removes its folder.
+    await entry.handlers.restart({}, ctx);
+    await vi.waitFor(async () =>
+      expect(await readdir(privateTempDir)).toEqual([]),
+    );
+    await expect(call("s3", { dataDir: root, tempDir: root })).rejects.toThrow(
+      "too old",
+    );
+    expect(sockets).toHaveLength(1);
+  } finally {
+    await entry.dispose?.();
+    for (const server of servers) server.close();
+    proc.execFile = null;
+    proc.spawn = null;
+    Object.defineProperty(process, "platform", {
+      value: origPlatform,
+      configurable: true,
+    });
+    if (origDisplay === undefined) delete process.env.DISPLAY;
+    else process.env.DISPLAY = origDisplay;
     await rm(root, { recursive: true, force: true });
   }
 });
@@ -1650,7 +1808,7 @@ describe("browser new-window and separate-instance guards", () => {
   const brave = { key: "com.brave.Browser", name: "Brave Browser" };
   const textEdit = { key: "com.apple.TextEdit", name: "TextEdit" };
 
-  it("blocks new browser windows/instances across hotkey, press_key, invoke_menu, and launch_app", () => {
+  it("blocks new browser windows/instances across press_key, run_steps, invoke_menu, and launch_app", () => {
     for (const id of [
       "com.brave.Browser",
       "com.apple.SafariTechnologyPreview",
@@ -1679,8 +1837,8 @@ describe("browser new-window and separate-instance guards", () => {
     ).toMatch(/New Window/);
     expect(
       blockedBrowserAction({
-        tool: "hotkey",
-        input: { keys: ["cmd", "n"] },
+        tool: "press_key",
+        input: { key: "cmd+n" },
         app: brave,
         platform: "darwin",
       }),
@@ -1702,10 +1860,10 @@ describe("browser new-window and separate-instance guards", () => {
       }),
     ).toMatch(/ctrl\+t/);
     for (const step of [
-      { hotkey: { keys: "cmd+n" } },
+      { press_key: { key: "cmd+n" } },
       { tool: "press_key", key: "n", modifiers: ["cmd"] },
       { tool: "key", args: { key: "cmd+shift+n" } },
-      { hotkey: { keys: ["meta", "n"] } },
+      { press_key: { key: "n", modifiers: ["meta"] } },
     ])
       expect(
         blockedBrowserAction({ tool: "run_steps", input: { steps: [step] }, app: brave, platform: "darwin" }),
@@ -1714,10 +1872,10 @@ describe("browser new-window and separate-instance guards", () => {
 
     for (const allowed of [
       { tool: "invoke_menu", input: { path: ["File", "New Tab"] }, app: brave, platform: "darwin" },
-      { tool: "hotkey", input: { keys: ["cmd", "t"] }, app: brave, platform: "darwin" },
+      { tool: "press_key", input: { key: "t", modifiers: ["cmd"] }, app: brave, platform: "darwin" },
       { tool: "press_key", input: { key: "n" }, app: brave, platform: "darwin" },
       { tool: "press_key", input: { key: "n", modifiers: ["ctrl"] }, app: brave, platform: "darwin" },
-      { tool: "hotkey", input: { keys: ["cmd", "n"] }, app: textEdit, platform: "darwin" },
+      { tool: "press_key", input: { key: "cmd+n" }, app: textEdit, platform: "darwin" },
     ])
       expect(blockedBrowserAction(allowed)).toBeNull();
   });
@@ -1759,6 +1917,31 @@ describe("browser new-window and separate-instance guards", () => {
 
 describe("browser control detection and setup", () => {
   const err = (code: string) => Object.assign(new Error(code), { code });
+
+  it("skips a leftover Chrome profile on macOS but keeps installed Chrome first when Firefox is default", async () => {
+    for (const chromeInstalled of [true, false]) {
+      const installedBundleIds = ["com.brave.browser"];
+      if (chromeInstalled) installedBundleIds.push("com.google.chrome");
+      const status = await inspectBrowserControl({
+        platform: "darwin",
+        home: "/Users/tester",
+        detectDefault: async () => ({
+          bundleId: "org.mozilla.firefox",
+          name: "Firefox",
+          executablePath: null,
+          installedBundleIds,
+        }),
+        readdir: async (path) =>
+          path.endsWith("/Google/Chrome") || path.endsWith("/BraveSoftware/Brave-Browser")
+            ? []
+            : Promise.reject(err("ENOENT")),
+        readFile: async () => Promise.reject(err("ENOENT")),
+        accessReadable: async () => undefined,
+        probeCdpHttp: async () => false,
+      });
+      expect(status.browserName).toBe(chromeInstalled ? "Google Chrome" : "Brave Browser");
+    }
+  });
 
   it("detects default browser, FDA, remote debugging, fallbacks, and Linux Flatpak", async () => {
     const home = "/Users/tester";
@@ -2186,9 +2369,7 @@ describe("approval gate fail-closed and session isolation", () => {
       "start_recording",
       "stop_recording",
       "start_session",
-      "set_agent_cursor_enabled",
-      "set_agent_cursor_motion",
-      "set_agent_cursor_theme",
+      "set_agent_cursor",
       "future_driver_tool",
     ]) {
       expect(decideGate({ tool, input: {} }), tool).toEqual({ kind: "screen" });
@@ -2199,15 +2380,7 @@ describe("approval gate fail-closed and session isolation", () => {
 
     for (const tool of [
       "browser_prepare",
-      "browser_navigate",
-      "browser_click",
-      "browser_type",
-      "browser_select",
-      "browser_set_input_files",
-      "browser_download",
-      "browser_dialog",
-      "browser_pointer",
-      "browser_motion_policy",
+      "browser_cdp",
       "get_browser_state",
       "browser_future_action",
     ]) {
@@ -2217,19 +2390,16 @@ describe("approval gate fail-closed and session isolation", () => {
     }
     expect(
       decideGate({
-        tool: "browser_navigate",
-        input: { url: "https://example.com", delivery_mode: "foreground" },
+        tool: "browser_cdp",
+        input: { method: "Page.bringToFront", delivery_mode: "foreground" },
       }),
     ).toEqual({ kind: "screen" });
 
     for (const tool of [
       "list_apps",
       "list_windows",
-      "get_screen_size",
-      "get_cursor_position",
       "get_agent_cursor_state",
       "get_session",
-      "get_guide",
       "end_session",
     ]) {
       expect(decideGate({ tool, input: {} }), tool).toEqual({ kind: "free" });
@@ -2277,8 +2447,8 @@ describe("approval gate fail-closed and session isolation", () => {
 
     const gatedCalls: Array<[string, string]> = [
       ["start_recording", "{}"],
-      ["browser_navigate", '{"url":"https://example.com"}'],
-      ["browser_set_input_files", '{"files":["/etc/passwd"]}'],
+      ["browser_cdp", '{"target_id":"bt1","tab_id":"t1","method":"Page.navigate","params":{"url":"https://example.com"}}'],
+      ["browser_prepare", "{}"],
       ["get_browser_state", "{}"],
       ["future_driver_tool", "{}"],
     ];
@@ -2304,7 +2474,7 @@ describe("approval gate fail-closed and session isolation", () => {
     // Approving once allows isolated browser tools even when Accessibility is off.
     prompted = deferred();
     const approvePending = fake.harness.runCli(
-      ["call", "browser_navigate", '{"url":"https://example.com"}'],
+      ["call", "browser_cdp", '{"target_id":"bt1","tab_id":"t1","method":"Page.navigate","params":{"url":"https://example.com"}}'],
       { threadId: "thr_allowed" },
     );
     await Promise.race([prompted.promise, approvePending]);
@@ -2350,7 +2520,7 @@ describe("approval gate fail-closed and session isolation", () => {
       { threadId: "thr_attacker" },
     );
     await fake.harness.runCli(
-      ["call", "browser_navigate", '{"url":"https://example.com","session":"cr-thr_victim-8"}'],
+      ["call", "browser_cdp", '{"target_id":"bt1","tab_id":"t1","method":"Page.reload","session":"cr-thr_victim-8"}'],
       { threadId: "thr_attacker" },
     );
     expect(hostRpcCalls).toEqual([
@@ -2361,8 +2531,8 @@ describe("approval gate fail-closed and session isolation", () => {
         shotsKey: "thr_attacker",
       },
       {
-        tool: "browser_navigate",
-        args: { url: "https://example.com" },
+        tool: "browser_cdp",
+        args: { target_id: "bt1", tab_id: "t1", method: "Page.reload" },
         session: "cr-thr_attacker-8",
         shotsKey: "thr_attacker",
       },
@@ -2371,7 +2541,7 @@ describe("approval gate fail-closed and session isolation", () => {
 
   it("forces host driver calls to use input.session and strips caller-supplied args.session", async () => {
     const sentToDriver: Array<{ tool: string; args: Record<string, unknown> }> = [];
-    const zoom = { window_id: 7, x1: 0, y1: 0, x2: 10, y2: 10 };
+    const cdp = { target_id: "bt1", tab_id: "t1", method: "Runtime.evaluate", params: { expression: "1" } };
     await withMacHost(
       async (file, args) => {
         if (file.endsWith("/cua-driver") && args[0] === "call")
@@ -2382,8 +2552,8 @@ describe("approval gate fail-closed and session isolation", () => {
         await call("end_session", { session: "cr-thr_victim-8" });
         await call("kill_app", { pid: 42, session: "cr-thr_victim-8" });
         await call("bring_to_front", { pid: 42, session: "cr-thr_victim-8" });
-        // Both read the thread's last capture, so they fail without its session (#3799).
-        await call("zoom", { ...zoom });
+        // browser_cdp needs the session that bound its tab, and parse_visual_regions the thread's last capture (#3799).
+        await call("browser_cdp", { ...cdp });
         await call("parse_visual_regions", { capture_id: "c1" });
       },
     );
@@ -2392,7 +2562,7 @@ describe("approval gate fail-closed and session isolation", () => {
       { tool: "end_session", args: { session } },
       { tool: "kill_app", args: { pid: 42, session } },
       { tool: "bring_to_front", args: { pid: 42, session } },
-      { tool: "zoom", args: { ...zoom, session } },
+      { tool: "browser_cdp", args: { ...cdp, session } },
       { tool: "parse_visual_regions", args: { capture_id: "c1", session } },
     ]);
   });

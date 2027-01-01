@@ -8,8 +8,8 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { decodeFrame, encodeFrame, HEARTBEAT_REQUEST, HEARTBEAT_RESPONSE, type Frame } from "@cloudroom/tunnel-contract";
 import { OFFLINE_HEADER } from "./pages";
 import { GATE_AUTH_HEADER, GATE_MACHINE_ID_HEADER, MACHINE_CREDENTIAL_HEADER, PHONE_SESSION_HEADER, RELAY_SIGNAL_HEADER, SESSION_COOKIE, TUNNEL_SESSION_HEADER, TUNNEL_TARGET_HEADER } from "./protocol-headers";
-import { accountSignedOut, parseVisitorHost, readCookie, requestForTunnelDo, returnUrl, vpsRevoke } from "./worker";
-import { DESKTOP_SESSION_TTL_MS, KEEP, MACS_PER_ACCOUNT, SESSION_TTL_MS, createMacSession, createMachine, createShareCode, serverByHandle, sha256Hex } from "./store";
+import { accountSignedOut, parseVisitorHost, readCookie, requestForTunnelDo, returnUrl, unregister, vpsRevoke } from "./worker";
+import { DESKTOP_SESSION_TTL_MS, KEEP, MACS_PER_ACCOUNT, SESSION_TTL_MS, createMacSession, createMachine, createShareCode, finishRetireMac, retireStaleMacs, serverByHandle, sha256Hex } from "./store";
 
 type ClientWebSocket = NonNullable<
   Awaited<ReturnType<Miniflare["dispatchFetch"]>>["webSocket"]
@@ -137,13 +137,16 @@ function cookieFrom(response: { headers: { get(name: string): string | null } })
 }
 
 /** Simulate a per-Mac session that was already signed in when phone codes were retired. */
-async function legacyPhoneCookie(server = { handle }): Promise<string> {
+async function legacyPhoneCookie(
+  server = { handle },
+  ttl = SESSION_TTL_MS,
+): Promise<string> {
   const db = await mf.getD1Database("DB");
   const token = randomBytes(32).toString("hex");
   const now = Date.now();
   await db.prepare(
     "INSERT INTO session (token_hash, server_id, expires_at, created_at, id, last_seen_at) SELECT ?, id, ?, ?, ?, ? FROM server WHERE handle = ?",
-  ).bind(await sha256Hex(token), now + SESSION_TTL_MS, now, crypto.randomUUID(), now, server.handle).run();
+  ).bind(await sha256Hex(token), now + ttl, now, crypto.randomUUID(), now, server.handle).run();
   return `${SESSION_COOKIE}=${token}`;
 }
 
@@ -197,7 +200,7 @@ beforeAll(async () => {
     outboundService: (request: unknown) => website(request as Request),
   });
   const db = await mf.getD1Database("DB");
-  const migration = ["0001_init.sql", "0002_server_name.sql", "0003_machines.sql", "0004_account_sessions.sql", "0005_vps.sql", "0006_session_device_info.sql", "0007_session_issuer.sql"]
+  const migration = ["0001_init.sql", "0002_server_name.sql", "0003_machines.sql", "0004_account_sessions.sql", "0005_vps.sql", "0006_session_device_info.sql", "0007_session_issuer.sql", "0008_share_names.sql"]
     .map((file) => readFileSync(fileURLToPath(new URL(`../migrations/${file}`, import.meta.url)), "utf8"))
     .join(";\n");
   for (const statement of migration.replace(/--.*$/gm, "").split(";")) {
@@ -1130,29 +1133,250 @@ describe("Cloudroom Connect relay", () => {
     website = () => MiniflareResponse.json({ userId: "user-1" });
   });
 
-  it("retires a Mac's key when it signs out or signs in to another account", async () => {
+  it("retires a Mac's key when it signs out or signs in to another account, and ends its tunnel and Mac-to-Mac sign-ins (#5633)", async () => {
     const asMac = (key: string, path: string, body: unknown = {}) => fetchRelay(`https://${BASE}${path}`, {
       method: "POST",
       headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
       body: JSON.stringify(body),
     });
+    const namespace = await mf.getDurableObjectNamespace("TUNNEL_DO");
+    const online = async (mac: string) =>
+      (
+        (await (
+          await namespace
+            .get(namespace.idFromName(mac))
+            .fetch(`https://${mac}.${BASE}/__control/status`)
+        ).json()) as { online: boolean }
+      ).online;
+    const goOnline = async (mac: { handle: string; credential: string }) =>
+      serveMac(
+        (
+          await fetchRelay(`https://${mac.handle}.${BASE}/__tunnel?v=1`, {
+            headers: {
+              upgrade: "websocket",
+              authorization: `Bearer ${mac.credential}`,
+            },
+          })
+        ).webSocket!,
+      );
+    const signIn = async (from: string, to: string) => {
+      const opened = await asMac(from, "/api/computers/open", { handle: to });
+      expect(opened.status).toBe(200);
+      return `${SESSION_COOKIE}=${((await opened.json()) as { cookie: { value: string } }).cookie.value}`;
+    };
+    const use = (mac: string, cookie: string) =>
+      fetchRelay(`https://${mac}.${BASE}/api/v1/threads`, {
+        headers: { cookie },
+      });
     const leaving = await register("44444444444444444444444444444444");
     const db = await mf.getD1Database("DB");
     const leavingOwner = (await serverByHandle(db, leaving.handle, true))!;
-    expect((await asMac(leaving.credential, "/api/computers/open", { handle })).status).toBe(200);
+    await goOnline(leaving);
+    const outgoing = await signIn(leaving.credential, handle);
+    const incoming = await signIn(credential, leaving.handle);
+    const expiry = async (cookie: string) =>
+      db
+        .prepare("SELECT expires_at FROM session WHERE token_hash = ?")
+        .bind(await sha256Hex(cookie.split("=")[1]!))
+        .first<number>("expires_at");
+    // A desktop's port share ends with its 30-day sign-in, which keeps its id when renewed; old ones have no issuer.
+    const ticket = await fetchRelay(
+      `https://${leaving.handle}.${BASE}/__share?port=3000`,
+      { headers: { cookie: incoming } },
+    );
+    const share = cookieFrom(await fetchRelay(ticket.headers.get("location")!));
+    expect(await expiry(share)).toBe(await expiry(incoming));
+    await signIn(credential, leaving.handle);
+    expect((await use(`${leaving.handle}--3000`, share)).status).toBe(200);
+    const oldDesktop = await legacyPhoneCookie(leaving, DESKTOP_SESSION_TTL_MS);
+    const oldPhone = await legacyPhoneCookie(leaving);
+    const machine = (await (
+      await asMac(leaving.credential, "/api/machines", { name: "Host" })
+    ).json()) as { credential: string };
+    const { label } = (await (
+      await fetchRelay(`https://${BASE}/api/connect/machine-label`, {
+        method: "POST",
+        headers: { [MACHINE_CREDENTIAL_HEADER]: machine.credential },
+      })
+    ).json()) as { label: string };
+    const dialHost = async () => {
+      const dialed = await fetchRelay(`https://${label}.${BASE}/__tunnel?v=1`, {
+        headers: {
+          upgrade: "websocket",
+          authorization: `Bearer ${machine.credential}`,
+        },
+      });
+      dialed.webSocket?.accept();
+      return dialed.status;
+    };
+    expect(await dialHost()).toBe(101);
+    expect((await use(handle, outgoing)).status).toBe(200);
     expect((await asMac(leaving.credential, "/api/unregister")).status).toBe(200);
+    expect((await use(handle, outgoing)).status).toBe(401);
+    expect((await use(leaving.handle, incoming)).status).toBe(401);
+    expect((await use(`${leaving.handle}--3000`, share)).status).toBe(401);
+    expect((await use(leaving.handle, oldDesktop)).status).toBe(401);
+    expect((await use(leaving.handle, oldPhone)).status).not.toBe(401);
+    // A sign-in to it racing the unregister is refused in the insert itself.
+    expect(
+      await createMacSession(
+        db,
+        leavingOwner.id,
+        (await serverByHandle(db, handle, true))!,
+      ),
+    ).toBe("off");
+    // Its host keeps its key, but a 503 keeps the daemon redialing until the Mac is back.
+    expect(await dialHost()).toBe(503);
+    expect(await online(leaving.handle)).toBe(false);
+    expect((await asMac(credential, "/api/computers")).status).toBe(200);
     expect((await asMac(leaving.credential, "/api/computers")).status).toBe(401);
     expect((await asMac(leaving.credential, "/api/computers/open", { handle })).status).toBe(401);
     expect(await createMachine(db, leavingOwner, "Late host")).toEqual({ kind: "retired" });
+    await register("44444444444444444444444444444444");
+    expect(await dialHost()).toBe(101);
 
     const before = await register("55555555555555555555555555555555");
+    await goOnline(before);
+    const moved = await signIn(before.credential, handle);
     website = () => MiniflareResponse.json({ userId: "user-2" });
     const after = await register("55555555555555555555555555555555");
     website = () => MiniflareResponse.json({ userId: "user-1" });
+    expect((await use(handle, moved)).status).toBe(401);
+    expect(await online(before.handle)).toBe(false);
     expect((await asMac(before.credential, "/api/computers")).status).toBe(401);
     const listed = await asMac(after.credential, "/api/computers");
     const { computers } = (await listed.json()) as { computers: { handle: string }[] };
     expect(computers.map((computer) => computer.handle)).not.toContain(handle);
+  });
+
+  it("keeps a signing-out Mac findable by its old key until its connections close, so a retry or its next register finishes (#5633)", async () => {
+    const db = await mf.getD1Database("DB");
+    let fail = true;
+    const TUNNEL_DO = {
+      idFromName: (name: string) => name,
+      get: () => ({
+        fetch: async () => {
+          if (fail) throw new Error("relay object did not answer");
+          return new Response(null, { status: 204 });
+        },
+      }),
+    };
+    const env = {
+      DB: db,
+      BASE_DOMAIN: BASE,
+      TUNNEL_DO,
+    } as unknown as Parameters<typeof unregister>[1];
+    const ask = (key: string) =>
+      unregister(
+        new Request(`https://${BASE}/api/unregister`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${key}` },
+        }),
+        env,
+      );
+    const signIn = async (key: string) => {
+      const opened = await fetchRelay(`https://${BASE}/api/computers/open`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${key}` },
+        body: JSON.stringify({ handle }),
+      });
+      return ((await opened.json()) as { cookie: { value: string } }).cookie
+        .value;
+    };
+    const closed = async (token: string) =>
+      (await db
+        .prepare("SELECT closed_at FROM session WHERE token_hash = ?")
+        .bind(await sha256Hex(token))
+        .first<number | null>("closed_at")) !== null;
+    const mac = await register("13131313131313131313131313131313");
+    const first = await signIn(mac.credential);
+    expect((await ask(mac.credential)).status).toBe(503);
+    expect(
+      (
+        await fetchRelay(`https://${BASE}/api/computers`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${mac.credential}` },
+        })
+      ).status,
+    ).toBe(401);
+    expect(
+      (
+        await fetchRelay(`https://${handle}.${BASE}/api/v1/threads`, {
+          headers: { cookie: `${SESSION_COOKIE}=${first}` },
+        })
+      ).status,
+    ).toBe(401);
+    expect(await closed(first)).toBe(false);
+    // Turned on again before the retry worked: register closes the rest before the Mac gets its new key.
+    const again = await register("13131313131313131313131313131313");
+    expect(await closed(first)).toBe(true);
+    expect((await ask(mac.credential)).status).toBe(401);
+
+    const second = await signIn(again.credential);
+    expect((await ask(again.credential)).status).toBe(503);
+    fail = false;
+    expect((await ask(again.credential)).status).toBe(200);
+    expect(await closed(second)).toBe(true);
+    expect((await ask(again.credential)).status).toBe(401);
+
+    // Another account on the same install keeps the old key's unfinished sign-out, and skips a finished one.
+    const moving = await register("14141414141414141414141414141414");
+    const stale = () =>
+      retireStaleMacs(db, "user-2", "14141414141414141414141414141414");
+    fail = true;
+    expect((await ask(moving.credential)).status).toBe(503);
+    expect((await stale()).map((mac) => mac.handle)).toEqual([moving.handle]);
+    fail = false;
+    expect((await ask(moving.credential)).status).toBe(200);
+    expect(await stale()).toEqual([]);
+    // One retired before #5633 shipped is cleaned once.
+    await db
+      .prepare(
+        "UPDATE server SET credential_hash = lower(hex(randomblob(32))) WHERE handle = ?",
+      )
+      .bind(moving.handle)
+      .run();
+    await finishRetireMac(db, (await stale())[0]!);
+    expect(await stale()).toEqual([]);
+
+    // A failed password-reset close or a register whose second check failed stays pending until its connections close.
+    const resetInstall = "15151515151515151515151515151515";
+    website = () => MiniflareResponse.json({ userId: "user-reset-pending" });
+    const resetMac = await register(resetInstall);
+    fail = true;
+    const resetEnv = { ...env, CONNECT_SIGNAL_SECRET: "signal-secret" } as unknown as Parameters<typeof accountSignedOut>[1];
+    expect(
+      (
+        await accountSignedOut(
+          new Request(`https://${BASE}/api/account-signed-out`, {
+            method: "POST",
+            headers: { authorization: "Bearer signal-secret", "content-type": "application/json" },
+            body: JSON.stringify({ user_id: "user-reset-pending" }),
+          }),
+          resetEnv,
+        )
+      ).status,
+    ).toBe(503);
+    expect((await retireStaleMacs(db, "user-2", resetInstall)).map((m) => m.handle)).toEqual([resetMac.handle]);
+
+    const racedInstall = "16161616161616161616161616161616";
+    const racedMac = await register(racedInstall);
+    let checks = 0;
+    website = () =>
+      ++checks === 1
+        ? MiniflareResponse.json({ userId: "user-reset-pending" })
+        : new MiniflareResponse("signed out", { status: 403 });
+    expect(
+      (
+        await fetchRelay(`https://${BASE}/api/register`, {
+          method: "POST",
+          headers: { authorization: DESKTOP_AUTH, "content-type": "application/json" },
+          body: JSON.stringify({ installId: racedInstall }),
+        })
+      ).status,
+    ).toBe(401);
+    website = () => MiniflareResponse.json({ userId: "user-1" });
+    expect((await retireStaleMacs(db, "user-2", racedInstall)).map((m) => m.handle)).toEqual([racedMac.handle]);
   });
 
   it("keeps the newest sign-ins of each kind, and one kind never signs out another", async () => {

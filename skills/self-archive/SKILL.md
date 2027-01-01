@@ -13,7 +13,7 @@ Act only on an explicit request to archive this thread. Never delete the thread 
    Wait for the job to finish or push first. If you can't, don't archive: tell the user why in this thread.
 2. Send a brief closing summary before running commands.
 3. Archive the current thread and its children: `room-cli thread archive --self --json` (Local and Cloud).
-   Child threads that are still running or have queued messages stay open; the command lists them.
+   Child threads that are still running stop and are archived too.
 4. If the command fails, report the error and keep the runtime running. Do not claim the thread was archived.
 5. After success, run nothing else. Archiving stops the thread's runtime. In Cloud, the request is recorded durably and the app applies it when it next connects.
 

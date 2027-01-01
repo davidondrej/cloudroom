@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { join, win32 } from "node:path";
 import { z } from "zod";
 import type { DbQueryConnection } from "@cloudroom/db";
-import { cliSelectsModel, encodeClientTurnRequestIdNumber, isStoredFile, promptInputSchema, reasoningLevelSchema, reconcileReasoningLevel, serviceTierSchema, type PromptInput, type ReasoningLevel, type Thread } from "@cloudroom/domain";
+import { cliSelectsModel, encodeClientTurnRequestIdNumber, EXPERIMENT_TAG, isStoredFile, promptInputSchema, reasoningLevelSchema, reconcileReasoningLevel, serviceTierSchema, type PromptInput, type ReasoningLevel, type Thread } from "@cloudroom/domain";
 import { createPiLocalModelChecker, isLocalProviderId } from "@cloudroom/process-utils/local-models";
 import { isCloudroomCommand, type SendMessageRequest } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
@@ -41,34 +41,8 @@ export const retiredVmMessage = "This thread ran on the old shared cloud VM, whi
 export const CUT_SHORT = "The project copy was cut short, so some files may be missing.";
 export const STALLED = `The project copy did not finish in ${COPY_DEADLINE / 60_000} minutes, so some files may be missing.`;
 
-/** "Clear caches & builds" on a full Cloud disk: moves caches/builds to a single trash folder first, then deletes last. */
-export const CLEAR_DISK = String.raw`avail() { df -B1 --output=avail "$HOME" | tail -1; }
-before=$(avail)
-trash="$HOME/.cache/cloudroom-trash"
-rm -rf "$trash" && mkdir -p "$trash" || exit 1
-dev=$(stat -c %d "$trash")
-bin() {
-  [ -e "$1" ] || return 0
-  if [ "$(stat -c %d -- "$1")" = "$dev" ] && d=$(mktemp -d "$trash/XXXXXX") && mv -- "$1" "$d/x"; then :; else rm -rf -- "$1"; fi
-}
-cache=$(sed -n 's/.*"cache_dir":"\([^"]*\)".*/\1/p' /etc/cloudroom/storage.json 2>/dev/null)
-[ -n "$cache" ] && bin "$cache/npm/_cacache"
-for c in ~/.npm/_cacache ~/.cache/pip ~/.cache/uv ~/.cache/yarn ~/.cache/pnpm ~/.cache/go-build ~/.cache/node-gyp ~/.local/share/pnpm/store ~/.bun/install/cache; do bin "$c"; done
-for repo in /code/*/ /repos/*/ /repos/*/*/; do
-  [ -e "$repo.git" ] || continue
-  git -C "$repo" ls-files -z --others --ignored --exclude-standard --directory 2>/dev/null | while IFS= read -r -d '' path; do
-    case "$path" in */) ;; *) continue ;; esac
-    dir="$repo$path"
-    case "$(basename "$path")" in
-      node_modules) bin "$dir" ;;
-      .next|.nuxt|.svelte-kit|.turbo|.parcel-cache|.vite|dist|build|target|__pycache__|.pytest_cache|.mypy_cache|.ruff_cache|coverage|.gradle)
-        [ -z "$(find "$dir" \( -name '.env*' -o -name .git \) -print -quit 2>/dev/null)" ] && bin "$dir" ;;
-    esac
-  done
-done
-rm -rf "$trash"
-sync -f "$HOME" 2>/dev/null
-echo $(( $(avail) - before ))`;
+/** The website's answer to what "Add 32 GB" on a low Cloud disk may offer. */
+export const moreDiskSchema = z.object({ offer: z.object({ add_gb: z.number(), disk_gb: z.number(), credits_per_day: z.number() }).nullable() });
 
 const asOrigin = (value: string) => URL.canParse(value) && new URL(value).origin === value ? new URL(value) : null;
 const isLoopback = (url: URL) => url.protocol === "http:" && url.hostname === "127.0.0.1" && Boolean(url.port);
@@ -276,11 +250,17 @@ export function requireNativeThread(thread: Pick<Thread, "executionTarget">): vo
   if (isCloudThread(thread)) throw new ApiError(409, "cloudroom_unsupported", "This action is not supported for Cloud threads. Native execution is blocked.");
 }
 
+/** An experiment stays in its own sandbox, with the one agent login it has: no fork, Teleport, other agent, or other project
+ *  (a move brings that project's `.env` files). docs/scopes/experiments.md */
+export function refuseExperiment(thread: Pick<Thread, "originPluginId"> | null): void {
+  if (thread?.originPluginId === EXPERIMENT_TAG) throw new ApiError(409, "cloudroom_unsupported", "An experiment stays in its own sandbox, with its own agent. Start a new thread instead.");
+}
+
 export function storageMessage(storage: Storage | null): string | null {
   if (!storage?.enabled || storage.level !== "blocked") return null;
   if (storage.reason === "measurement_unavailable") return "Cloud disk space could not be measured. Work is paused until storage can be verified.";
   const bytes = storage.workspace_available_bytes === null || storage.history_available_bytes === null ? null : Math.min(storage.workspace_available_bytes, storage.history_available_bytes);
-  return `The cloud disk is almost full${bytes === null ? "" : ` (${(bytes / 1e9).toFixed(1)} GB free)`}. Within 30 seconds Cloudroom stops the command filling it, and work resumes. Saved messages are kept.`;
+  return `The cloud disk is almost full${bytes === null ? "" : ` (${(bytes / 1e9).toFixed(1)} GB free)`}. Cloudroom may stop the command filling it. If work stays paused, free up disk space. Saved messages are kept.`;
 }
 
 /** The project folder a thread's first message copies into, if it has one. */
@@ -390,14 +370,19 @@ export function assertCloudSwitchModel(harness: string, model: string): asserts 
   assertCloudPiModel(harness, model);
 }
 
+/** Whether a model runs on the user's own computer or network: a known local server, or one their Pi setup points there. */
+export function isLocalModel(model: string): boolean {
+  // Most agents name one `ollama/<id>`, Hermes `ollama:<id>`.
+  if (isLocalProviderId(model)) return true;
+  const slash = model.indexOf("/");
+  if (slash <= 0) return false;
+  const piHome = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
+  return createPiLocalModelChecker(join(piHome, "models.json"))(model.slice(0, slash), model.slice(slash + 1));
+}
+
 export function assertCloudPiModel(harness: CloudProvider, model: string): void {
   if (!isPi(harness)) return;
-  const slash = model.indexOf("/");
-  if (slash <= 0) return;
-  const provider = model.slice(0, slash);
-  const modelId = model.slice(slash + 1);
-  const piHome = process.env.PI_CODING_AGENT_DIR?.trim() || join(homedir(), ".pi", "agent");
-  if (isLocalProviderId(provider) || createPiLocalModelChecker(join(piHome, "models.json"))(provider, modelId)) {
+  if (isLocalModel(model)) {
     throw new ApiError(400, "cloudroom_model", "Local models run on your computer only. Start a Local thread or teleport this thread to Local.");
   }
 }
@@ -660,7 +645,7 @@ export const young = (record: SessionRecord) => record.timestamp_ms === undefine
 export const keySourceOf = (input: string | undefined) =>
   input ? z.object({ key_source: z.string().optional(), secrets: z.string().optional(), allow_mac: z.boolean().optional() })
     .transform(({ key_source: from, ...asked }) => ({ from, ...asked })).safeParse(JSON.parse(input)).data : undefined;
-export type KeySource = ReturnType<typeof keySourceOf>;
+export type KeySource = (NonNullable<ReturnType<typeof keySourceOf>> & { harness?: string }) | undefined;
 
 /** Commands that make the agent run. A goal's pause or clear doesn't. */
 export const startsWork = (item: Command) => ["prompt", "steer", "resume", "compact", "rewind"].includes(item.command)
@@ -777,7 +762,8 @@ export async function waitQuietSession(db: DbQueryConnection, client: CloudroomC
     signal.throwIfAborted();
     const session = await client.session(saved.sessionId!, signal);
     const caughtUp = (binding(db, saved.threadId)?.cursor ?? 0) >= session.last_sequence && !["pending", "starting"].includes(statusOf(session.state) ?? "");
-    const busy = ["active", "stopping"].includes(statusOf(session.state) ?? "") || session.current_request !== null || session.queue.length > 0 || commands(db, saved.threadId, "sending").some((c) => c.command !== "model");
+    // A model pick or this app's own title job needs no agent.
+    const busy = ["active", "stopping"].includes(statusOf(session.state) ?? "") || session.current_request !== null || session.queue.length > 0 || commands(db, saved.threadId, "sending").some((c) => !["model", "title"].includes(c.command));
     if (busy) throw new ApiError(409, "thread_busy", "Wait until the agent and its queued messages finish, then switch.");
     if (caughtUp) return session;
     const remaining = deadline - Date.now();

@@ -1,8 +1,26 @@
 import { Buffer } from "node:buffer";
+import { mkdtemp, rm } from "node:fs/promises";
+import { createServer, type IncomingMessage } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  createCallerProofFetch,
+  createCallerProofIssuer,
+  SERVER_CHALLENGE_HEADER,
+  SERVER_PROOF_HEADER,
+} from "@cloudroom/config/caller-proof";
 import type { HostDaemonSessionOpenResponse } from "@cloudroom/host-daemon-contract";
+import { createDeferredPromise } from "@cloudroom/test-helpers";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { WebSocketServer } from "ws";
 import type { HostDaemonLogger } from "./logger.js";
-import { ServerResponseError, type ServerClient } from "./server-client.js";
+import {
+  createServerClient,
+  createServerProofGate,
+  ServerResponseError,
+  type FetchFn,
+  type ServerClient,
+} from "./server-client.js";
 import type { ProtocolSelfUpdater } from "./protocol-self-update.js";
 import { ServerConnection } from "./server-connection.js";
 import type {
@@ -800,5 +818,283 @@ describe("ServerConnection", () => {
     } finally {
       await connection.shutdown();
     }
+  });
+});
+
+describe("ServerConnection to the server that shares its data folder (#4456)", () => {
+  const HOST_KEY = "Bearer fake-host-key";
+  const cleanups: (() => Promise<unknown> | void)[] = [];
+  afterEach(async () => {
+    for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  });
+
+  async function tempDir(): Promise<string> {
+    const dir = await mkdtemp(join(tmpdir(), "bb-server-proof-"));
+    cleanups.push(() => rm(dir, { force: true, recursive: true }));
+    return dir;
+  }
+
+  // A throwaway loopback server. It signs with the key of `httpKeyDir` and
+  // `webSocketKeyDir`; one left out answers unsigned.
+  async function loopbackServer(args: {
+    // How the first /health goes: its connection drops, it never answers, or it answers after 300 ms.
+    firstHealth?: "drop" | "slow" | "stall";
+    httpKeyDir?: string;
+    port?: number;
+    webSocketKeyDir?: string;
+  }) {
+    const sign = async (dir: string | undefined) => {
+      if (dir === undefined) return () => null;
+      const issuer = await createCallerProofIssuer({ dataDir: dir });
+      return (request: IncomingMessage) =>
+        issuer.serverProof(
+          request.headers[SERVER_CHALLENGE_HEADER] as string | undefined,
+          request.socket,
+        );
+    };
+    const [signHttp, signWebSocket] = await Promise.all([
+      sign(args.httpKeyDir),
+      sign(args.webSocketKeyDir),
+    ]);
+    const seen = { bearers: [] as string[], healthChecks: 0, sockets: 0 };
+    const asked = createDeferredPromise<void>();
+    const server = createServer(function reply(
+      request,
+      response,
+      late = false,
+    ) {
+      asked.resolve();
+      if (
+        !late &&
+        request.url === "/health" &&
+        (seen.healthChecks += 1) === 1
+      ) {
+        if (args.firstHealth === "drop") return request.socket.destroy();
+        if (args.firstHealth === "stall") return;
+        if (args.firstHealth === "slow")
+          return void setTimeout(() => reply(request, response, true), 300);
+      }
+      if (request.headers.authorization)
+        seen.bearers.push(request.headers.authorization);
+      const proof = signHttp(request);
+      if (proof !== null) response.setHeader(SERVER_PROOF_HEADER, proof);
+      const body =
+        request.url === "/internal/session/open"
+          ? createSession({
+              heartbeatIntervalMs: 60_000,
+              leaseTimeoutMs: 120_000,
+              sessionId: "session-1",
+            })
+          : { ok: true };
+      response
+        .writeHead(request.url === "/internal/session/open" ? 201 : 200, {
+          "content-type": "application/json",
+        })
+        .end(JSON.stringify(body));
+    });
+    const wss = new WebSocketServer({ noServer: true });
+    const handshakeProofs = new WeakMap<IncomingMessage, string | null>();
+    wss.on("headers", (headers, request) => {
+      const proof = handshakeProofs.get(request);
+      if (proof) headers.push(`${SERVER_PROOF_HEADER}: ${proof}`);
+    });
+    server.on("upgrade", (request, socket, head) => {
+      if (request.headers.authorization)
+        seen.bearers.push(request.headers.authorization);
+      handshakeProofs.set(request, signWebSocket(request));
+      wss.handleUpgrade(request, socket, head, () => {
+        seen.sockets += 1;
+      });
+    });
+    await new Promise<void>((resolve) =>
+      server.listen(args.port ?? 0, "127.0.0.1", resolve),
+    );
+    const port = (server.address() as { port: number }).port;
+    const close = async () => {
+      for (const client of wss.clients) client.terminate();
+      wss.close();
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    };
+    cleanups.push(close);
+    return {
+      asked: asked.promise,
+      close,
+      port,
+      seen,
+      url: `http://127.0.0.1:${port}`,
+    };
+  }
+
+  function connect(
+    serverUrl: string,
+    dataDir: string,
+    {
+      onSessionOpened = () => {},
+      sharesDataDir = true,
+      startupTimeoutMs = 1_500,
+    } = {},
+  ) {
+    const plain: FetchFn = (input, init) =>
+      fetch(input, { ...init, redirect: "error" });
+    const serverProofFetch = sharesDataDir
+      ? createServerProofGate(serverUrl, dataDir, plain)
+      : undefined;
+    const logger = createLogger();
+    const connection = new ServerConnection({
+      dataDir,
+      hostId: "host-1",
+      hostKey: "fake-host-key",
+      hostName: "test-host",
+      instanceId: "instance-1",
+      localApiPort: null,
+      logger,
+      onSessionOpened,
+      serverClient: createServerClient({
+        fetchFn: createCallerProofFetch(serverProofFetch ?? plain),
+        getSessionId: () => "session-1",
+        hostKey: "fake-host-key",
+        logger,
+        serverUrl,
+      }),
+      serverProofFetch,
+      serverUrl,
+      startupTimeoutMs,
+    });
+    cleanups.push(() => connection.shutdown());
+    return connection;
+  }
+
+  it("gives a server that can't prove it no host key and no session", async () => {
+    const dataDir = await tempDir();
+    // Another Cloudroom's key: it signs, but not for this data folder.
+    const other = await loopbackServer({
+      httpKeyDir: await tempDir(),
+      webSocketKeyDir: await tempDir(),
+    });
+    const connection = connect(other.url, dataDir);
+
+    await expect(connection.start()).rejects.toThrow(/timed out/u);
+    expect(other.seen).toMatchObject({ bearers: [], sockets: 0 });
+  });
+
+  it("opens no session over a WebSocket handshake that can't prove it", async () => {
+    const dataDir = await tempDir();
+    const server = await loopbackServer({ httpKeyDir: dataDir });
+    const onSessionOpened = vi.fn();
+    const connection = connect(server.url, dataDir, { onSessionOpened });
+
+    await expect(connection.start()).rejects.toThrow(/timed out/u);
+    expect(onSessionOpened).not.toHaveBeenCalled();
+  });
+
+  it("connects to its own server, and back to it after a restart, never to a program that took the port meanwhile", async () => {
+    const dataDir = await tempDir();
+    const first = await loopbackServer({
+      httpKeyDir: dataDir,
+      webSocketKeyDir: dataDir,
+    });
+    const reopened = createDeferredPromise<void>();
+    const onSessionOpened = vi.fn(() => {
+      if (onSessionOpened.mock.calls.length === 2) reopened.resolve();
+    });
+    const connection = connect(first.url, dataDir, { onSessionOpened });
+    await expect(connection.start()).resolves.toMatchObject({
+      sessionId: "session-1",
+    });
+    expect(first.seen.bearers).toContain(HOST_KEY);
+
+    await first.close();
+    const squatter = await loopbackServer({ port: first.port });
+    await squatter.asked;
+    await squatter.close();
+    expect(squatter.seen).toMatchObject({ bearers: [], sockets: 0 });
+
+    const restarted = await loopbackServer({
+      httpKeyDir: dataDir,
+      port: first.port,
+      webSocketKeyDir: dataDir,
+    });
+    await reopened.promise;
+    expect(restarted.seen.bearers).toContain(HOST_KEY);
+  }, 25_000);
+
+  it("gives up on a stalled /health after its deadline and connects on the next try", async () => {
+    const dataDir = await tempDir();
+    const server = await loopbackServer({
+      firstHealth: "stall",
+      httpKeyDir: dataDir,
+      webSocketKeyDir: dataDir,
+    });
+    const connection = connect(server.url, dataDir, {
+      startupTimeoutMs: 12_000,
+    });
+
+    await expect(connection.start()).resolves.toMatchObject({
+      sessionId: "session-1",
+    });
+    expect(server.seen.bearers).toContain(HOST_KEY);
+  }, 20_000);
+
+  it("enrolls on first launch when one /health probe drops, sending the enroll key once", async () => {
+    const dataDir = await tempDir();
+    const server = await loopbackServer({
+      firstHealth: "drop",
+      httpKeyDir: dataDir,
+    });
+    const gate = createServerProofGate(server.url, dataDir, fetch);
+
+    const response = await gate(`${server.url}/internal/hosts/enroll`, {
+      headers: { authorization: "Bearer fake-enroll-key" },
+      method: "POST",
+    });
+    expect(response.ok).toBe(true);
+    expect(server.seen).toMatchObject({
+      bearers: ["Bearer fake-enroll-key"],
+      healthChecks: 2,
+    });
+  });
+
+  it("enrolls on first launch through a /health slower than the normal deadline, given no deadline", async () => {
+    const dataDir = await tempDir();
+    // /health answers after 300 ms: a 200 ms deadline (standing in for the 5 s one) gives up, none waits.
+    const enroll = async (deadlineMs: number | null) => {
+      const server = await loopbackServer({
+        firstHealth: "slow",
+        httpKeyDir: dataDir,
+      });
+      const gate = createServerProofGate(
+        server.url,
+        dataDir,
+        fetch,
+        deadlineMs,
+      );
+      const response = await gate(`${server.url}/internal/hosts/enroll`, {
+        headers: { authorization: "Bearer fake-enroll-key" },
+        method: "POST",
+      }).catch((caught: unknown) => caught);
+      return { response, seen: server.seen };
+    };
+    const short = await enroll(200);
+    expect(String(short.response)).toMatch(/fetch failed/u);
+    expect(short.seen.bearers).toEqual([]);
+    const long = await enroll(null);
+    expect(long.response).toMatchObject({ ok: true });
+    expect(long.seen).toMatchObject({
+      bearers: ["Bearer fake-enroll-key"],
+      healthChecks: 1,
+    });
+  });
+
+  it("keeps connecting a joined or tunneled machine's loopback server as before", async () => {
+    const tunnel = await loopbackServer({});
+    const connection = connect(tunnel.url, await tempDir(), {
+      sharesDataDir: false,
+    });
+
+    await expect(connection.start()).resolves.toMatchObject({
+      sessionId: "session-1",
+    });
+    expect(tunnel.seen.bearers).toContain(HOST_KEY);
   });
 });

@@ -7,7 +7,8 @@ import type { Hono } from "hono";
 import type { AppDeps } from "../types.js";
 import { ApiError } from "../errors.js";
 import { getLatestThreadInterruptedReason, getThread } from "@cloudroom/db";
-import { requireThreadEnvironment } from "../services/lib/entity-lookup.js";
+import { isCloudThread } from "../services/cloudroom/commands.js";
+import { resolveThreadEnvironment } from "../services/lib/entity-lookup.js";
 import { appendThreadInterruptedEventInTransaction } from "../services/threads/thread-events.js";
 import { requestThreadStopForCurrentState } from "../services/threads/thread-lifecycle.js";
 import { cancelInterruptedThreadStartInput } from "../services/threads/thread-startup-store.js";
@@ -41,10 +42,11 @@ export function registerInternalThreadMemoryLimitRoutes(
         db: deps.db,
         sessionId: payload.sessionId,
       });
-      const { thread, environment } = requireThreadEnvironment(
-        deps.db,
-        payload.threadId,
-      );
+      const thread = getThread(deps.db, payload.threadId);
+      if (!thread) throw new ApiError(404, "thread_not_found", "Thread not found");
+      // The daemon kills the mac run job itself. A Cloud thread has no Local turn to stop.
+      if (isCloudThread(thread)) return context.json({ ok: true as const });
+      const { environment } = resolveThreadEnvironment(deps.db, thread);
       if (environment.hostId !== session.hostId) {
         throw new ApiError(
           403,

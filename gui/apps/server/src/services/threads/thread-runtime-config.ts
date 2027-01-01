@@ -134,6 +134,8 @@ interface ResolveThreadRuntimeCommandConfigArgs {
   model: string;
   /** A message to a running agent: a slow host gets the thread's last config instead. */
   reuseLastIfSlow?: boolean;
+  /** Teleport reads only the instructions: no login is asked for, and the config isn't kept for reuse. */
+  instructionsOnly?: boolean;
   thread: Thread;
 }
 
@@ -201,6 +203,7 @@ export async function resolveThreadRuntimeCommandConfig(
   deps: LoggedWorkSessionDeps,
   args: ResolveThreadRuntimeCommandConfigArgs,
 ): Promise<ResolvedThreadRuntimeCommandConfig> {
+  if (args.instructionsOnly) return readThreadRuntimeCommandConfig(deps, args);
   const threadId = args.thread.id;
   const key = JSON.stringify([
     args.thread.providerId,
@@ -311,13 +314,15 @@ async function readThreadRuntimeCommandConfig(
         projectId: project.id,
       })),
     ],
-    await providerLoginEnvironment(deps, {
-      hostId: host.id,
-      providerId: args.thread.providerId,
-      threadId: args.thread.id,
-      projectId: project.id,
-      ...(args.model ? { model: args.model } : {}),
-    }),
+    args.instructionsOnly
+      ? []
+      : await providerLoginEnvironment(deps, {
+          hostId: host.id,
+          providerId: args.thread.providerId,
+          threadId: args.thread.id,
+          projectId: project.id,
+          ...(args.model ? { model: args.model } : {}),
+        }),
   );
   const injectedSkillSources = resolveSkillCatalog(deps, {
     projectSkillSources,

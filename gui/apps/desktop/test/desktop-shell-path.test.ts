@@ -316,6 +316,30 @@ describe("desktop shell PATH loading", () => {
     expect(env.PATH).toBe("C:\\Windows\\System32");
   });
 
+  it("saves the shell PATH for Cloud agents without any AppImage folder, each entry once (#5638)", async () => {
+    // An extracted run's $APPDIR, beside another AppImage's mount and an extract-and-run folder.
+    const own = "/opt/squashfs-root";
+    const env: NodeJS.ProcessEnv = { APPDIR: `${own}/` };
+    // The login shell kept what AppRun and the session put on PATH, and added ~/.local/bin again.
+    const shellPath = `/home/me/.local/bin:${own}:${own}/usr/sbin:/home/me/.local/bin:/tmp/.mount_CloudrAbC123:/tmp/.mount_CloudrAbC123/usr/sbin:/tmp/appimage_extracted_0a1b/usr/bin:/opt/squashfs-rootx/bin:/usr/bin`;
+    const fakeSpawn = createFakeSpawn({
+      result: createSpawnResult({ stdout: shellOutput(shellPath) }),
+    });
+
+    await ensurePackagedUserShellPath({
+      env,
+      isPackaged: true,
+      logger: createWarningLogger().logger,
+      platform: "linux",
+      spawnLoginShellPath: fakeSpawn.spawn,
+    });
+    // The app's own PATH keeps them.
+    expect(env.PATH).toBe(shellPath);
+    expect(env.CLOUDROOM_SHELL_PATH).toBe(
+      "/home/me/.local/bin:/opt/squashfs-rootx/bin:/usr/bin",
+    );
+  });
+
   it("drops only earlier AppRun roots at startup, and this app's own at the update handoff (#3010)", () => {
     const old = "/tmp/.mount_CloudrOLD123";
     const now = "/tmp/.mount_CloudrNEW456";

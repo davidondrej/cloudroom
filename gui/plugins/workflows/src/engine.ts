@@ -81,10 +81,10 @@ export function computeWorkflowCallCacheKey(input: {
   return sha256Hex(canonicalJson(payload));
 }
 
-function resolveInside(root: string, target: string): string {
-  const base = path.resolve(root);
-  const full = path.resolve(base, target);
-  if (full !== base && !full.startsWith(`${base}${path.sep}`)) {
+function resolveInside(paths: path.PlatformPath, root: string, target: string): string {
+  const base = paths.resolve(root);
+  const full = paths.resolve(base, target);
+  if (full !== base && !full.startsWith(`${base}${paths.sep}`)) {
     throw new Error("Workflow script path must stay inside the workspace root");
   }
   return full;
@@ -239,6 +239,7 @@ export class WorkflowEngine {
       const env = await this.#api.sdk.environments.get({ environmentId: thread.environmentId });
       if (!env.path) throw new Error("Origin environment has no workspace path");
 
+      const paths = path.win32.isAbsolute(env.path) && !path.posix.isAbsolute(env.path) ? path.win32 : path.posix;
       const candidates: string[] = [];
       if (input.name !== undefined) {
         const trimmed = input.name.trim();
@@ -247,8 +248,8 @@ export class WorkflowEngine {
           throw new Error(`Invalid workflow name "${input.name}"`);
         }
         candidates.push(
-          path.join(".cloudroom", "workflows", `${slug}.js`),
-          path.join(".bb", "workflows", `${slug}.js`),
+          paths.join(".cloudroom", "workflows", `${slug}.js`),
+          paths.join(".bb", "workflows", `${slug}.js`),
         );
       } else {
         candidates.push(input.scriptPath!);
@@ -262,7 +263,7 @@ export class WorkflowEngine {
       let read: Awaited<ReturnType<RoomPluginApi["sdk"]["files"]["read"]>> | null = null;
       let lastReadError: unknown = null;
       for (const rel of candidates) {
-        const resolved = resolveInside(envPath, path.resolve(base, rel));
+        const resolved = resolveInside(paths, envPath, paths.resolve(base, rel));
         try {
           read = await this.#api.sdk.files.read({
             path: resolved,
@@ -470,15 +471,23 @@ export class WorkflowEngine {
   }
 
   onThreadFailed(threadId: string, error: string): void {
+    if (this.#failWorker(threadId, error)) {
+      // Stop also cancels provider retries that could restart the worker after its call ended.
+      void this.#api.sdk.threads.stop({ threadId }).catch(() => {});
+    }
+  }
+
+  #failWorker(threadId: string, error: string): boolean {
     const worker = this.#workersByThread.get(threadId);
-    if (!worker) return;
+    if (!worker) return false;
     this.#workersByThread.delete(threadId);
     this.#store.settleCall(worker.callId, "failed", null, error);
     worker.reject(new Error(error));
+    return true;
   }
 
   onThreadDeleted(threadId: string): void {
-    this.onThreadFailed(threadId, "Worker thread was deleted");
+    this.#failWorker(threadId, "Worker thread was deleted");
   }
 
   async #stopV175Workers(signal: AbortSignal): Promise<void> {

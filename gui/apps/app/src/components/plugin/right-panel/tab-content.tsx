@@ -44,7 +44,6 @@ function renderTabBody(
     if (tab.target === undefined) return null;
     return (
       <LazyThreadTerminalPanel
-        canCreateTerminal
         fixedPanelTarget={tab.target}
         fixedTerminalId={tab.terminalId}
         isPanelOpen={deps.isOpen}
@@ -103,7 +102,6 @@ function renderTabBody(
         isPanelOpen={deps.isOpen}
         lineRange={tab.lineRange}
         source={tab.source}
-        statusLabel={tab.statusLabel}
       />
     );
   }

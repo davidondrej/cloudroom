@@ -78,20 +78,6 @@ const RPC_ENVELOPE_PROBE = z
   })
   .passthrough();
 
-function isTerminalControlFrame(
-  type: HostDaemonDaemonWsMessage["type"],
-): boolean {
-  switch (type) {
-    case "terminal.error":
-    case "terminal.exited":
-    case "terminal.opened":
-    case "terminal.replay":
-      return true;
-    default:
-      return false;
-  }
-}
-
 function recoverableMessageKey(
   message: HostDaemonDaemonWsMessage,
 ): string | null {
@@ -499,7 +485,7 @@ export class ServerConnection {
       return this.terminalQueue.enqueue(serialized);
     }
 
-    if (isTerminalControlFrame(frame.type) && this.terminalQueue.hasPending) {
+    if (frame.type === "terminal.exited" && this.terminalQueue.hasPending) {
       this.terminalQueue.flush(true);
       if (this.terminalQueue.hasPending || ws.readyState !== OPEN_READY_STATE) {
         return false;
@@ -620,7 +606,11 @@ export class ServerConnection {
         const sessionId =
           stagedSessionId ?? (await this.requestNewSession()).sessionId;
         stagedSessionId = null;
-        callerProofToken = await callerTokenFor(this.options.serverUrl);
+        const { serverProofFetch } = this.options;
+        callerProofToken = await callerTokenFor(
+          this.options.serverUrl,
+          serverProofFetch ? { fetch: serverProofFetch } : {},
+        );
         return this.buildWebSocketUrl(sessionId);
       },
       {
@@ -639,6 +629,12 @@ export class ServerConnection {
         }),
         maxRetries: Number.POSITIVE_INFINITY,
         protocols: buildHostDaemonWebSocketProtocols(),
+        ...(this.options.serverProofFetch && {
+          serverProof: {
+            dataDir: this.options.dataDir,
+            serverUrl: this.options.serverUrl,
+          },
+        }),
       },
     );
     this.socket = ws;

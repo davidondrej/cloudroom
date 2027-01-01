@@ -1,3 +1,5 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import {
   getAppSettings,
@@ -6,8 +8,9 @@ import {
 } from "@cloudroom/db";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import type { McpServer } from "../../src/services/cloudroom/sandboxes.js";
-import { applySetupBundle, describeSetupApply, exportSetupBundle, personalMcp } from "../../src/services/cloudroom/setup-bundle.js";
+import { applySetupBundle, describeSetupApply, exportSetupBundle, personalMcp, shareSetupBundle } from "../../src/services/cloudroom/setup-bundle.js";
 import type { PluginService } from "../../src/services/plugins/plugin-service.js";
+import { TEAM_SKILL_FILE_NAME } from "../../src/services/skills/registry-skill-provenance.js";
 import { withTestHarness } from "../helpers/test-app.js";
 
 // No real agent CLI, shell, MCP config or GitHub lookups: the website and this Mac's MCP servers are faked below.
@@ -141,7 +144,7 @@ it("a setup share never carries an MCP key: a server that holds one is shared by
     mac.servers = Object.entries(servers).map(([name, server]) => ({ name, server }));
     const sandboxes = cloudroom(harness.deps).sandboxes as unknown as Record<string, unknown>;
     sandboxes.account = async () => ({ userId: "user_1" });
-    sandboxes.environment = async () => ({ variables: [], mcp: Object.keys(servers), repos: [] });
+    sandboxes.environment = async () => ({ variables: [], mcp: Object.keys(servers), repos: [], setup: "export DB_PASSWORD=hunter2\nmake db" });
     sandboxes.threadAccess = async () => null;
     sandboxes.autoDelete = async () => { throw new Error("offline"); };
     const plugin = (id: string, more: object) => ({ id, enabled: true, hasSettings: false, alwaysEnabled: false, isOrphanedBuiltin: false, ...more });
@@ -158,6 +161,8 @@ it("a setup share never carries an MCP key: a server that holds one is shared by
     ] } as unknown as Parameters<typeof exportSetupBundle>[2];
 
     const exported = await exportSetupBundle(harness.deps, exporting, catalog);
+    // The password goes, and the script still runs in Bash.
+    expect(exported.cloud?.setup).toBe("export DB_PASSWORD=secret-removed\nmake db");
 
     expect(exported.cloud?.mcp).toEqual([
       { name: "tavily", type: "http" }, { name: "zapier", type: "http" }, { name: "exa", type: "http" }, { name: "firecrawl", type: "sse" },
@@ -387,5 +392,34 @@ it("a shared setup never auto-adds non-http(s) MCP URLs (#3694)", async () => {
     ]);
     expect(result.checklist.mcp).toContainEqual(expect.stringMatching(/^local-file \(/));
     expect(result.checklist.mcp).toContainEqual(expect.stringMatching(/^ftp-server \(/));
+  });
+});
+
+it("a shared setup's public link leaves out the skills this person got from teammates, and their own export keeps them", async () => {
+  await withTestHarness(async (harness) => {
+    const sent: { bundle?: { skills?: { custom?: { name: string }[] } } }[] = [];
+    const sandboxes = cloudroom(harness.deps).sandboxes as unknown as Record<string, unknown>;
+    sandboxes.account = async () => ({ userId: "user_1" });
+    sandboxes.environment = async () => ({ variables: [], mcp: [], repos: [] });
+    sandboxes.threadAccess = async () => null;
+    sandboxes.autoDelete = async () => { throw new Error("offline"); };
+    sandboxes.setupShare = async (body: (typeof sent)[number]) => { sent.push(body); return { share: null }; };
+    const add = async (name: string, text: string, teamHash?: string) => {
+      const folder = join(harness.deps.config.userSkillsRootPath, name);
+      await mkdir(folder, { recursive: true });
+      await writeFile(join(folder, "SKILL.md"), `---\nname: ${name}\ndescription: ${name}\n---\n${text}\n`);
+      if (teamHash) await writeFile(join(folder, TEAM_SKILL_FILE_NAME), JSON.stringify({ hash: teamHash }));
+    };
+    await add("my-notes", "Mine to share.");
+    await add("acme-deploys", "Acme's private deploy steps.", "a".repeat(64));
+    await add("acme-refunds", "Acme's private refund rules, with my edit.", "b".repeat(64));
+    const exporting = { list: () => [], runCliCommand: async () => ({ exitCode: 1, stdout: "", stderr: "" }) } as unknown as PluginService;
+
+    await shareSetupBundle(harness.deps, exporting, undefined, "save");
+
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.bundle?.skills?.custom?.map((skill) => skill.name)).toEqual(["my-notes"]);
+    expect(JSON.stringify(sent)).not.toMatch(/acme/iu);
+    expect((await exportSetupBundle(harness.deps, exporting)).skills?.custom?.map((skill) => skill.name)).toEqual(["acme-deploys", "acme-refunds", "my-notes"]);
   });
 });

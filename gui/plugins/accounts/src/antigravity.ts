@@ -5,7 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { findCliExecutable } from "@cloudroom/process-utils";
+import {
+  ensureDataTempDir,
+  findCliExecutable,
+  killProcessGroup,
+  spawnPortablePipedProcess,
+} from "@cloudroom/process-utils";
 import {
   AGY_NO_AUTO_UPDATE,
   readAntigravityStatus,
@@ -217,15 +222,18 @@ const BUCKETS = [
   ["3p-weekly", "Weekly · 3P"],
 ] as const;
 
-/** An added account's plan and limits, read with agy's statusLine in the account's own HOME. No tokens spent. */
+/** An added account's plan and limits, read with agy's statusLine in the account's own HOME. No tokens spent.
+ *  agy runs outside any sandbox, so in a fresh folder in `dataDir`'s private temp folder (#5667). */
 export async function agyUsage(
   home: string,
+  dataDir: string,
 ): Promise<{ plan: string | null; windows: UsageWindow[] } | null> {
   const agy = findCliExecutable("agy");
   if (!agy) throw new Error("Install Antigravity on this computer to read this account's limits.");
   // In the account's own HOME agy can print the email seconds before the quota (#3647).
   const raw = await readAntigravityStatus(
     agy,
+    ensureDataTempDir(dataDir),
     { ...process.env, HOME: home, ...AGY_FILE_LOGIN },
     8_000,
   );
@@ -269,7 +277,7 @@ export async function agyUsage(
 }
 
 type Run = {
-  child: ChildProcessWithoutNullStreams;
+  child: ChildProcessWithoutNullStreams | ReturnType<typeof spawnPortablePipedProcess>;
   mac: boolean;
   home: string;
   url: string | null;
@@ -294,7 +302,8 @@ const signInLink = (output: string): string | null => {
 /** What Google shows after sign-in: one line of printable text. */
 export const isAgyCode = (code: string) => /^[!-~]{1,4096}$/.test(code.trim());
 
-// agy's sign-in needs a Unix terminal (`script`), which Windows lacks (#3437).
+// Added Antigravity accounts isolate HOME and file-token storage on macOS/Linux; Windows still only supports
+// this computer's own login (`mac: true`, #3437).
 export function assertAgyLoginSupported(): void {
   if (process.platform === "win32")
     throw new Error("Adding Antigravity accounts works on macOS and Linux for now.");
@@ -302,38 +311,52 @@ export function assertAgyLoginSupported(): void {
 
 /** Google's sign-in for an added account: agy prints a link, the user pastes back the code Google shows, and agy
  *  saves the login in the account's own HOME. The same terminal flow Cloud uses (web/antigravity-login.py).
- *  `mac` signs in this computer's own login instead: the real HOME, saved where agy keeps it (the Keychain). */
+ *  `mac` signs in this computer's own login instead: the real HOME, saved where agy keeps it (OS keychain / Windows
+ *  credential store). */
 export class AntigravityLogin {
   private readonly runs = new Map<string, Run>();
 
   async start(home: string, mac = false): Promise<{ sessionId: string; authorizeUrl: string }> {
     // Checked first: an agy that is installed but not found must not ask Windows users to install it again (#3437).
-    assertAgyLoginSupported();
+    if (!mac) assertAgyLoginSupported();
     const agy = findCliExecutable("agy");
     if (!agy) throw new Error("Install Antigravity on this computer, then try again.");
+    const windows = process.platform === "win32";
     const command = 'stty cols 4000 2>/dev/null; exec "$AGY_BIN" acp --login --disable-telemetry';
-    // `script` gives agy the terminal its sign-in needs. It takes the code from a pipe (`cat`; macOS `script` refuses
-    // Node's socket), and the whole group ends with it, as in spawnInTerminal.
+    // `script` gives agy the terminal its sign-in needs on Unix. It takes the code from a pipe (`cat`; macOS `script`
+    // refuses Node's socket), and the whole group ends with it, as in spawnInTerminal. On Windows, `agy acp --login`
+    // reads the pasted code over plain stdio pipes (#3475).
     const tty =
       process.platform === "darwin"
         ? `/usr/bin/script -q /dev/null /bin/sh -c '${command}'`
         : `/usr/bin/script -q -c '${command}' /dev/null`;
-    const child = spawn("/bin/sh", ["-c", `cat | { ${tty}; kill 0; }`], {
-      env: {
-        ...process.env,
-        ...(mac ? {} : AGY_FILE_LOGIN),
-        HOME: home,
-        AGY_BIN: agy,
-        ...AGY_NO_AUTO_UPDATE,
-      },
-      stdio: "pipe",
-      detached: true,
-    });
-    child.stderr.resume();
+    const child = windows
+      ? spawnPortablePipedProcess({
+          command: agy,
+          args: ["acp", "--login", "--disable-telemetry"],
+          env: {
+            ...process.env,
+            ...AGY_NO_AUTO_UPDATE,
+          },
+        })
+      : spawn("/bin/sh", ["-c", `cat | { ${tty}; kill 0; }`], {
+          env: {
+            ...process.env,
+            ...(mac ? {} : AGY_FILE_LOGIN),
+            HOME: home,
+            AGY_BIN: agy,
+            ...AGY_NO_AUTO_UPDATE,
+          },
+          stdio: "pipe",
+          detached: true,
+        });
     // Typing into an agy that already ended must not throw where nothing catches it.
     child.stdin.on("error", () => {});
-    let output = "";
+    let stdoutOutput = "";
+    let stderrOutput = "";
     let stopped = false;
+    let settled = false;
+    let drainTimer: ReturnType<typeof setTimeout> | null = null;
     const sessionId = randomUUID();
     const run: Run = {
       child,
@@ -346,23 +369,31 @@ export class AntigravityLogin {
       stop: () => {
         stopped = true;
         try {
-          process.kill(-child.pid!);
+          killProcessGroup({ child, signal: "SIGTERM" });
         } catch {}
       },
     };
     const timer = setTimeout(run.stop, LOGIN_MS);
     run.done = new Promise<string>((resolve, reject) => {
-      child.on("error", () => reject(new Error("Could not start Antigravity.")));
-      // The saved login decides, not how agy ended.
-      child.on("close", () => {
+      const settle = (exitCode: number | null) => {
+        if (settled) return;
+        settled = true;
         clearTimeout(timer);
+        if (drainTimer !== null) {
+          clearTimeout(drainTimer);
+          drainTimer = null;
+        }
         run.exited = true;
+        // Release pipe handles if a stray descendant kept them open past process exit.
+        child.stdout.destroy();
+        child.stderr.destroy();
         // Ended before a code was sent (timed out or cancelled): nothing can finish it any more.
         if (!run.sent) this.runs.delete(sessionId);
         // This computer's login isn't a file: agy ending by itself without saying Google refused is the success.
         if (mac && run.sent) {
+          const combined = plainText(`${stdoutOutput}\n${stderrOutput}`);
           if (stopped) reject(new Error("Antigravity sign-in timed out. Start again."));
-          else if (/couldn't log in|login cancelled/iu.test(plainText(output)))
+          else if (/couldn't log in|login cancelled/iu.test(combined) || (windows && exitCode !== 0))
             reject(new Error("Google didn't accept that code. Start again."));
           else resolve("");
           return;
@@ -380,21 +411,48 @@ export class AntigravityLogin {
               ),
             ),
           );
+      };
+      child.on("error", () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (drainTimer !== null) {
+          clearTimeout(drainTimer);
+          drainTimer = null;
+        }
+        run.exited = true;
+        if (!run.sent) this.runs.delete(sessionId);
+        reject(new Error("Could not start Antigravity."));
+      });
+      // The saved login decides, not how agy ended. Settle on `exit` after a short drain in case a descendant
+      // inherits stdout/stderr pipes and prevents `close` from firing.
+      child.on("close", (exitCode) => settle(exitCode));
+      child.on("exit", (exitCode) => {
+        if (!settled && drainTimer === null) {
+          drainTimer = setTimeout(() => settle(exitCode), 500);
+        }
       });
     });
     run.done.catch(() => {});
-    child.stdout.on("data", (chunk: Buffer) => {
+    const onOutput = (stream: "stdout" | "stderr") => (chunk: Buffer) => {
       if (run.url && !mac) return;
-      output = (output + chunk.toString()).slice(-32_768);
+      const text = chunk.toString();
+      if (stream === "stdout") stdoutOutput = (stdoutOutput + text).slice(-32_768);
+      else stderrOutput = (stderrOutput + text).slice(-32_768);
       // After the link, only what agy says about the code matters.
       if (run.url) return;
-      run.url = signInLink(output);
-      if (run.url) output = "";
-    });
+      run.url = signInLink(stdoutOutput) ?? signInLink(stderrOutput);
+      if (run.url) {
+        stdoutOutput = "";
+        stderrOutput = "";
+      }
+    };
+    child.stdout.on("data", onOutput("stdout"));
+    child.stderr.on("data", onOutput("stderr"));
     this.runs.set(sessionId, run);
     for (let waited = 0; !run.url && !run.exited && waited < 20_000; waited += 250)
       await new Promise((resolve) => setTimeout(resolve, 250));
-    if (!run.url) {
+    if (!run.url || run.exited) {
       run.stop();
       this.runs.delete(sessionId);
       throw new Error("Antigravity did not show its Google sign-in link. Try again.");
@@ -409,12 +467,18 @@ export class AntigravityLogin {
     if (!isAgyCode(code)) throw new Error("Paste the code Google showed.");
     if (!run.sent) {
       run.sent = true;
-      run.child.stdin.write(`${code.trim()}\n`);
+      run.child.stdin.write(`${code.trim()}${process.platform === "win32" ? "\r\n" : "\n"}`);
     }
-    // A wrong code makes agy ask again instead of exiting.
-    const timer = setTimeout(run.stop, 60_000);
+    // A wrong code makes agy ask again instead of exiting; enforce our own deadline even if pipes stay open.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        run.stop();
+        reject(new Error("Antigravity sign-in timed out. Start again."));
+      }, 60_000);
+    });
     try {
-      return { home: run.home, login: await run.done };
+      return { home: run.home, login: await Promise.race([run.done, timeout]) };
     } finally {
       clearTimeout(timer);
       this.runs.delete(sessionId);

@@ -3,7 +3,7 @@ import type { Context } from "hono";
 import { lookupMimeType } from "@cloudroom/config/mime-types";
 import { z } from "zod";
 import type { DbQueryConnection } from "@cloudroom/db";
-import { rawDiffFileStatSchema, workspaceStatusSchema, type RawDiffFileStat, type WorkspaceDiffTarget, type WorkspaceStatus } from "@cloudroom/domain";
+import { rawDiffFileStatSchema, threadGitDiffResponseSchema, workspaceStatusSchema, type RawDiffFileStat, type WorkspaceDiffTarget, type WorkspaceStatus } from "@cloudroom/domain";
 import { diffPatchEntrySchema, environmentDiffBranchesQuerySchema, environmentDiffBranchesResponseSchema, environmentDiffFileQuerySchema, environmentDiffPatchRequestSchema, environmentDiffQuerySchema, environmentStatusQuerySchema, type DiffFileEntry, type DiffPatchEntry, type EnvironmentDiffBranchesResponse, type EnvironmentDiffFileQuery, type EnvironmentDiffFileResponse, type EnvironmentDiffFilesResponse } from "@cloudroom/server-contract";
 import { coreGitTarget } from "@cloudroom/host-workspace";
 import { DIFF_FILE_PATCH_MAX_BYTES, WORKSPACE_DIFF_MAX_FILES, WORKSPACE_STATUS_MAX_UNTRACKED_LINE_STAT_BYTES, WORKSPACE_STATUS_MAX_UNTRACKED_LINE_STAT_FILES } from "../../constants.js";
@@ -155,8 +155,8 @@ export function fetchAndSaveCloudGitStatus(db: DbQueryConnection, threadId: stri
 }
 
 /** Serves `/environments/cloudgit_<thread>/...`, the Git reads the diff and info panels make, from the Cloud thread's sandbox.
- *  Reads never wake it. While it sleeps, status comes from the snapshot saved for the same comparison branch, and diffs
- *  from this run's recent answers. */
+ *  Only the CLI's whole diff wakes it (routes.ts). While it sleeps, status comes from the snapshot saved for the same
+ *  comparison branch, and diffs from this run's recent answers. */
 export async function cloudGitResponse(deps: AppDeps, threadId: string, context: Context, run: CloudGitRun): Promise<unknown> {
   const saved = binding(deps.db, threadId);
   if (!saved) throw new ApiError(404, "not_found", "Environment not found");
@@ -182,6 +182,10 @@ export async function cloudGitResponse(deps: AppDeps, threadId: string, context:
         const files = await cloudGitDiffFiles(run, target);
         remember(`files ${threadId} ${JSON.stringify(target)}`, files.files);
         value = files;
+      } else if (action === "diff") {
+        const output = await core(run, ["diff", coreGitTarget(toWorkspaceDiffTarget(environmentDiffQuerySchema.parse(context.req.query())))]);
+        if (!output) throw new CloudGitError("This sandbox's Core is too old to show its diff here.", null);
+        value = { outcome: "available", diff: threadGitDiffResponseSchema.parse(json(output)) };
       } else if (action === "diff/patch") {
         const request = environmentDiffPatchRequestSchema.parse(body);
         const known = recent.get(`files ${threadId} ${JSON.stringify(request.target)}`)?.value as DiffFileEntry[] | undefined;

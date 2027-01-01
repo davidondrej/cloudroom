@@ -78,3 +78,129 @@ it.each([
     await rm(work, { recursive: true, force: true });
   }
 }, 60_000);
+
+it.each([false, true])("an Accounts timeout blocks only turns that need the saved login (added accounts: %s)", async (added) => {
+  const work = await mkdtemp(join(tmpdir(), "accounts-plugin-"));
+  process.env.HOME = work;
+  vi.stubEnv("CLAUDE_CONFIG_DIR", work);
+  vi.stubGlobal("fetch", () => new Promise(() => {}));
+  const db = createConnection(":memory:");
+  migrate(db);
+  if (added) {
+    setPluginKvValue(db, "accounts", "accounts:v1", JSON.stringify([account("a"), cursor("b")]));
+    setPluginKvValue(db, "accounts", "order:v1", JSON.stringify({ "claude-code": ["a"], "acp-cursor": ["b"] }));
+  }
+  await writeFile(join(work, "host-id"), "h");
+  const service = createPluginService({
+    aiServices: createAiServiceRegistry(), telemetry: createNoopTelemetryService(), db, logger: testLogger as unknown as Logger,
+    hub: { getDaemonSessionIdForHost: () => null, notifyPluginSignal: () => 0, notifySystem: () => {} },
+    dataDir: work, appVersion: "0.9.0", providerEnvResolveTimeoutMs: 100,
+    bundledPlugins: [{ name: "accounts", pluginId: "accounts", autoInstall: true, defaultEnabled: true, rootDir: resolveBuiltinPluginRootPath("accounts") }],
+  });
+  service.bindSdk({ baseUrl: "http://localhost:3334" });
+  try {
+    await service.start();
+    const secrets = join(work, "plugins", "accounts", "secrets");
+    const env = (providerId: string, hostId = "h") => service.resolveProviderEnv({ providerId, context: { threadId: "t", hostId } });
+    const error = { status: 409, body: { code: "provider_login_error" } };
+    for (const provider of ["claude-code", "acp-cursor"]) {
+      if (added) await expect(env(provider)).rejects.toMatchObject(error);
+      else await expect(env(provider)).resolves.toEqual({ entries: [] });
+    }
+    await expect(env("codex")).resolves.toEqual({ entries: [] });
+    await expect(env("claude-code", "paired")).resolves.toEqual({ entries: [] });
+    if (added) {
+      await writeFile(join(secrets, "a.json"), JSON.stringify({ accessToken: "fake", refreshToken: "", expiresAt: null }));
+      await expect(env("claude-code", "paired")).rejects.toMatchObject(error);
+    }
+  } finally {
+    await service.stop();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    await rm(work, { recursive: true, force: true, maxRetries: 3 });
+  }
+}, 30_000);
+
+it("a saved login that can't be read stops the turn, unless none was saved for another machine (#1190)", async () => {
+  const work = await mkdtemp(join(tmpdir(), "accounts-plugin-"));
+  process.env.HOME = work;
+  vi.stubEnv("CLAUDE_CONFIG_DIR", work);
+  const db = createConnection(":memory:");
+  migrate(db);
+  setPluginKvValue(
+    db,
+    "accounts",
+    "accounts:v1",
+    JSON.stringify([{ ...account("t"), profile: null }, cursor("b")]),
+  );
+  setPluginKvValue(
+    db,
+    "accounts",
+    "order:v1",
+    JSON.stringify({ "claude-code": ["t"], "acp-cursor": ["b"] }),
+  );
+  await writeFile(join(work, "host-id"), "h");
+  const service = createPluginService({
+    aiServices: createAiServiceRegistry(),
+    telemetry: createNoopTelemetryService(),
+    db,
+    logger: testLogger as unknown as Logger,
+    hub: {
+      getDaemonSessionIdForHost: () => null,
+      notifyPluginSignal: () => 0,
+      notifySystem: () => {},
+    },
+    dataDir: work,
+    appVersion: "0.9.0",
+    bundledPlugins: [
+      {
+        name: "accounts",
+        pluginId: "accounts",
+        autoInstall: true,
+        defaultEnabled: true,
+        rootDir: resolveBuiltinPluginRootPath("accounts"),
+      },
+    ],
+  });
+  try {
+    await service.start();
+    const secrets = join(work, "plugins", "accounts", "secrets");
+    await writeFile(join(secrets, "t.json"), "{");
+    await writeFile(join(secrets, "b.json"), "{}");
+    const env = (
+      providerId: string,
+      hostId = "h",
+      turn: { threadId?: string } = { threadId: "t" },
+    ) =>
+      service.resolveProviderEnv({ providerId, context: { ...turn, hostId } });
+    const error = {
+      status: 409,
+      body: {
+        code: "provider_login_error",
+        message: expect.stringContaining("can't be read"),
+      },
+    };
+    for (const [provider, hostId] of [
+      ["claude-code", "h"],
+      ["claude-code", "paired"],
+      ["acp-cursor", "h"],
+      ["acp-cursor", "paired"],
+    ]) {
+      await expect(env(provider!, hostId)).rejects.toMatchObject(error);
+      // A call outside a thread, such as naming one, keeps this computer's login.
+      await expect(env(provider!, hostId, {})).resolves.toEqual({
+        entries: [],
+      });
+    }
+    await rm(join(secrets, "t.json"));
+    await rm(join(secrets, "b.json"));
+    for (const provider of ["claude-code", "acp-cursor"]) {
+      await expect(env(provider)).rejects.toMatchObject(error);
+      await expect(env(provider, "paired")).resolves.toEqual({ entries: [] });
+    }
+  } finally {
+    await service.stop();
+    vi.unstubAllEnvs();
+    await rm(work, { recursive: true, force: true, maxRetries: 3 });
+  }
+}, 30_000);

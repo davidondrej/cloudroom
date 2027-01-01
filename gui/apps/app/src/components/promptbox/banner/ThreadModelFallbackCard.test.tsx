@@ -54,12 +54,6 @@ const mocks = vi.hoisted(() => ({
       resetsAt: null,
       models: [
         {
-          model: "cloudroom/cloudroom-agent",
-          modelLabel: "Auto",
-          reasoningLevel: "high",
-          reasoningLabel: "High",
-        },
-        {
           model: "cloudroom/deepseek-v4.1-flash-1214",
           modelLabel: "DeepSeek V4.1 Flash 1214",
           reasoningLevel: "high",
@@ -153,12 +147,6 @@ beforeEach(() => {
   };
   mocks.planLimitAgents.cloudroomAgent.models = [
     {
-      model: "cloudroom/cloudroom-agent",
-      modelLabel: "Auto",
-      reasoningLevel: "high",
-      reasoningLabel: "High",
-    },
-    {
       model: "cloudroom/deepseek-v4.1-flash-1214",
       modelLabel: "DeepSeek V4.1 Flash 1214",
       reasoningLevel: "high",
@@ -182,7 +170,7 @@ describe("ThreadModelFallbackCard", () => {
     expect(
       screen.getByText("Anthropic's safety filter blocked Fable 5"),
     ).toBeTruthy();
-    expect(screen.getByText("Auto · mix of frontier models")).toBeTruthy();
+    expect(screen.getByText("DeepSeek V4.1 Flash 1214")).toBeTruthy();
     expect(
       screen.getByRole("button", { name: "Switch to Uncensored" }),
     ).toBeTruthy();
@@ -227,7 +215,7 @@ describe("ThreadModelFallbackCard", () => {
     expect(screen.queryByRole("button", { name: "Switch to Uncensored" })).toBeNull();
   });
 
-  it("switches to Uncensored or Cloudroom Auto when idle, and shows actual model when Auto is absent", async () => {
+  it("switches to Uncensored when idle, and shows the Cloudroom model", async () => {
     renderWithQuery(
       <ThreadModelFallbackCard fallback={refusalFallback} threadId="thread-1" />,
     );
@@ -254,7 +242,7 @@ describe("ThreadModelFallbackCard", () => {
     expect(screen.getByText("DeepSeek V4.1 Flash 1214")).toBeTruthy();
   });
 
-  it("stops an active Opus 4.8 turn first, then switches to Cloudroom Auto once idle", () => {
+  it("stops an active Opus 4.8 turn first, then switches to Cloudroom once idle", () => {
     mocks.planLimitAgents.thread = {
       id: "thread-1",
       providerId: "claude-code",
@@ -286,7 +274,7 @@ describe("ThreadModelFallbackCard", () => {
       {
         id: "thread-1",
         providerId: "cloudroom-agent",
-        model: "cloudroom/cloudroom-agent",
+        model: "cloudroom/deepseek-v4.1-flash-1214",
         reasoningLevel: "high",
         resend: true,
       },

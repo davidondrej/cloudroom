@@ -6,13 +6,17 @@ import {
   setThreadExecutionOverride,
   upsertProjectExecutionDefaults,
 } from "@cloudroom/db";
-import { turnScope } from "@cloudroom/domain";
+import { threadSchema, turnScope } from "@cloudroom/domain";
 import {
   registerHostRpcResponder,
   registerProviderHostRpcResponder,
   type HostRpcHandlerResult,
 } from "../helpers/host-rpc.js";
 import { readJson } from "../helpers/json.js";
+import {
+  createUserAnswerResolution,
+  createUserQuestionPayload,
+} from "../helpers/pending-interactions.js";
 import {
   catalogAnswer,
   healthAnswer,
@@ -21,6 +25,7 @@ import {
 import { availableModelFixture } from "../helpers/available-models.js";
 import {
   seedEnvironment,
+  seedEvent,
   seedHostSession,
   seedProjectWithSource,
   seedQueuedMessage,
@@ -31,6 +36,8 @@ import {
 } from "../helpers/seed.js";
 import { textInput } from "../helpers/prompt-input.js";
 import { withTestHarness } from "../helpers/test-app.js";
+import { readAttachment } from "../../src/services/projects/attachments.js";
+import { pendingHarnessSwitchSeed } from "../../src/services/threads/thread-transcript.js";
 import { runQueuedMessageDispatch } from "../../src/services/threads/queued-message-dispatch.js";
 import { resolveExistingThreadPermissionMode } from "../../src/services/threads/thread-execution-plan.js";
 import type { TestAppHarness } from "../helpers/test-app.js";
@@ -97,6 +104,88 @@ function patchThread(harness: TestAppHarness, threadId: string, body: unknown) {
     body: JSON.stringify(body),
   });
 }
+
+it("explains when a parent limits a Pi child's requested permission mode (#5996)", async () => {
+  await withTestHarness(async (harness) => {
+    const { host, session, thread: parent } = seedProviderThread(harness);
+    const model = "openai/gpt-5.4";
+    stubProviderCatalog(harness, host.id, session.id, "pi", model);
+    seedThreadRuntimeState(harness.deps, {
+      threadId: parent.id,
+      environmentId: parent.environmentId,
+      providerThreadId: "claude-parent",
+      permissionMode: "auto",
+    });
+    const spawn = async (permissionMode: string) => {
+      const response = await harness.app.request("/api/v1/threads", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          origin: "cli",
+          projectId: parent.projectId,
+          parentThreadId: parent.id,
+          startedOnBehalfOf: { initiator: "agent", senderThreadId: parent.id },
+          environment: { type: "reuse", environmentId: parent.environmentId },
+          providerId: "pi",
+          model,
+          permissionMode,
+          input: textInput("Start child"),
+        }),
+      });
+      expect(response.status).toBe(400);
+      return readJson(response);
+    };
+    const message = "Provider pi only supports full permission mode.";
+    await expect(spawn("auto")).resolves.toEqual({ code: "invalid_request", message });
+    await expect(spawn("full")).resolves.toEqual({
+      code: "invalid_request",
+      message: `${message} The parent thread limits this child to auto.`,
+    });
+  });
+});
+
+it("keeps a Local child's spawn effort on tells before its first turn (#5885)", async () => {
+  await withTestHarness(async (harness) => {
+    const { host, session, thread: parent } = seedProviderThread(harness);
+    const { projectId, providerId } = parent;
+    const model = "claude-opus-5-6";
+    stubProviderCatalog(harness, host.id, session.id, providerId, model);
+    upsertProjectExecutionDefaults(harness.db, {
+      projectId,
+      providerId,
+      model: "claude-opus-5[1m]",
+      permissionMode: "full",
+      serviceTier: "default",
+      reasoningLevel: "xhigh",
+    });
+    const post = async (path: string, body: object) =>
+      readJson(await harness.app.request(`/api/v1/threads${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }));
+    const child = threadSchema.parse(await post("", {
+      projectId,
+      providerId,
+      model,
+      reasoningLevel: "high",
+      origin: "cli",
+      parentThreadId: parent.id,
+      startedOnBehalfOf: { initiator: "agent", senderThreadId: parent.id },
+      environment: { type: "reuse", environmentId: parent.environmentId },
+      input: textInput("Start later"),
+      sendAt: Date.now() + 60_000,
+    }));
+    const tell = (reasoningLevel?: string) => post(`/${child.id}/send`, {
+      senderThreadId: parent.id,
+      input: textInput("Follow up"),
+      mode: "steer-if-active",
+      reasoningLevel,
+    });
+    expect(await tell()).toMatchObject({ queuedMessage: { model, reasoningLevel: "high" } });
+    expect(await tell("low")).toMatchObject({ queuedMessage: { model, reasoningLevel: "low" } });
+  });
+});
 
 describe("PATCH /threads/:id execution override", () => {
   for (const provider of [
@@ -804,6 +893,47 @@ describe("PATCH /threads/:id execution override", () => {
     });
   });
 
+  it("carries only resolved answers into the Local switch history and inline summary (#5854)", async () => {
+    await withTestHarness(async (harness) => {
+      const seeded = seedProviderThread(harness);
+      const { thread } = seeded;
+      registerSwitchHost(harness, seeded);
+      seedThreadRuntimeState(harness.deps, {
+        threadId: thread.id,
+        environmentId: thread.environmentId,
+        providerThreadId: "claude-1",
+      });
+      for (const [sequence, status] of (["pending", "resolved"] as const).entries()) {
+        seedEvent(harness.deps, {
+          threadId: thread.id,
+          sequence: sequence + 3,
+          type: "system/interaction/lifecycle",
+          scope: turnScope("turn-1"),
+          data: {
+            interaction: {
+              id: "question",
+              origin: { kind: "provider", providerId: "claude-code", providerRequestId: "ask" },
+              status,
+              statusReason: null,
+              payload: createUserQuestionPayload({ prompt: "Where?" }),
+              resolution: status === "pending" ? null : createUserAnswerResolution({ freeText: "Only today" }),
+            },
+          },
+        });
+      }
+      const switched = await patchThread(harness, thread.id, { providerId: "codex", model: "gpt-5" });
+      expect(switched.status).toBe(200);
+      const [note, file] = pendingHarnessSwitchSeed(harness.db, thread.id)?.input ?? [];
+      if (note?.type !== "text" || file?.type !== "localFile") throw new Error("Missing history");
+      const history = await readAttachment(harness.deps.config.dataDir, thread.projectId, file.path);
+      for (const text of [note.text, history.content.toString()]) {
+        expect(text).toContain("## Agent\n\nWhere?\n\n## User\n\nStaging\nOnly today");
+        expect(text.match(/Where\?/g)).toHaveLength(1);
+        expect(text).not.toContain("Production");
+      }
+    });
+  });
+
   it("skips switch history for pending Local threads (#2365)", async () => {
     await withTestHarness(async (harness) => {
       const { thread } = seedThreadFixture(harness, {
@@ -909,12 +1039,14 @@ describe("PATCH /threads/:id execution override", () => {
 
       let stopCalls = 0;
       const startedModes: string[] = [];
+      const listedProviders: string[] = [];
       registerHostRpcResponder(harness, {
         hostId: host.id,
         sessionId: session.id,
         handle: ({ command }) => {
           if (command.type === "provider.health") return healthAnswer("ready");
           if (command.type === "provider.list_models") {
+            listedProviders.push(command.providerId);
             return catalogAnswer([
               availableModelFixture({ model: "opencode/model-a" }),
               availableModelFixture({ model: "gemini-3-pro" }),
@@ -942,6 +1074,8 @@ describe("PATCH /threads/:id execution override", () => {
       });
       expect(rejected.status).toBe(400);
       expect(stopCalls).toBe(0);
+      // Nor does it list OpenCode's models first: that starts OpenCode in the thread's folder.
+      expect(listedProviders).not.toContain("acp-opencode");
       expect(getThread(harness.db, thread.id)?.providerId).toBe("claude-code");
 
       // acp-antigravity supports accept-edits and full: auto steps down to accept-edits.

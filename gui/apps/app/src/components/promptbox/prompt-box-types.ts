@@ -265,7 +265,15 @@ const MODEL_SHORTCUTS = [
   ["opus", "claude-code", "Claude Code"],
   ["astra", "codex", "Codex"],
   ["neon", "acp-antigravity", "Antigravity"],
+  ["grok", "acp-grok", "Grok Build"],
 ] as const;
+
+/** Grok IDs have no family word, and a Grok beta counts as its version until the release itself is listed. */
+function newestForShortcut(models: readonly string[], name: string): string | null {
+  if (name !== "grok") return newestModel(models, name);
+  const newest = newestModel(models.map((id) => id.replace(/-beta$/u, "")), "grok-*");
+  return newest === null || models.includes(newest) ? newest : `${newest}-beta`;
+}
 
 /** New drafts load the harness's models on pick. An existing thread already owns its harness and models. */
 export function promptModelShortcuts(
@@ -279,7 +287,7 @@ export function promptModelShortcuts(
   for (const [name, providerId, harnessName] of MODEL_SHORTCUTS) {
     const harness = provider.options?.find(({ value }) => value === providerId);
     // A thread switches only within its own harness, to a model its list already has.
-    const known = "models" in source && source.providerId === providerId ? newestModel(source.models, name) : null;
+    const known = "models" in source && source.providerId === providerId ? newestForShortcut(source.models, name) : null;
     if ("models" in source ? !known : !harness) continue;
     shortcuts.push({
       name,
@@ -292,10 +300,10 @@ export function promptModelShortcuts(
               void Promise.resolve(selectModel({ providerId, model: known! })).catch(() => {});
             }
           : async () => {
-              const model = newestModel(await source.loadModels(providerId), name);
+              const model = newestForShortcut(await source.loadModels(providerId), name);
               // Rejecting drops a held Enter, so the prompt never goes to the old model.
               if (!model) {
-                appToast.error(`${harnessName} lists no ${name} model.`);
+                appToast.error(`No ${name} model found. Open ${harnessName} in the model picker to check it's installed and signed in.`);
                 throw new Error(`${harnessName} lists no ${name} model`);
               }
               await selectModel({ providerId, model });

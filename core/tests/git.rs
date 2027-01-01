@@ -101,6 +101,58 @@ impl Drop for Repo {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn repo_sync_warns_only_with_work_to_push_on_an_unrecognized_thread_branch() {
+    use cloudroom::workspace::repo_sync::{RepoSync, Target};
+    let repo = Repo::new("repo-sync");
+    repo.git(&["commit", "--allow-empty", "-qm", "base"]);
+    repo.git(&["remote", "add", "origin", ".git/github.com/team/app"]);
+    repo.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    repo.git(&["config", "cloudroom.repo-sync-home", "room/old"]);
+    repo.git(&["checkout", "-qb", "room/loop"]);
+    let sync = RepoSync::new(&cloudroom::config::Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        token: String::new(),
+        state_dir: repo.0.clone(),
+        repository: repo.0.clone(),
+        api_url: None,
+        store: "test".into(),
+        instance: None,
+        account_home: repo.0.clone(),
+        default_harness: cloudroom::runtime::Kind::Codex,
+        harnesses: Default::default(),
+        storage: None,
+        rpc_timeout: Default::default(),
+        diagnostic_upload: Default::default(),
+        previous_exit_wait: Default::default(),
+    });
+    let repos = serde_json::from_value::<Vec<_>>(json!([
+        {"repo": "team/app", "branch": "main", "every": 30}
+    ]))
+    .unwrap();
+    let check = || {
+        sync.nudge(&repo.0);
+        sync.check(
+            &repos,
+            vec![Target {
+                path: repo.0.canonicalize().unwrap(),
+                tell: Some("loop".into()),
+                busy: false,
+                shared: false,
+            }],
+        )
+    };
+    let notices = check().await;
+    assert!(notices.is_empty(), "{notices:?}");
+    repo.write("note", "local");
+    assert!(check().await[0].1.contains("RepoSync did not push"));
+    fs::remove_file(repo.0.join("note")).unwrap();
+    assert!(check().await.is_empty());
+    repo.git(&["commit", "--allow-empty", "-qm", "local"]);
+    assert!(check().await[0].1.contains("RepoSync did not push"));
+}
+
 /// `path status insertions deletions` for each file, in order.
 fn summary(files: &Value) -> Vec<String> {
     files
@@ -212,6 +264,42 @@ fn status_counts_lines_and_names_every_kind_of_change() {
         json!({ "kind": "detached", "headSha": head })
     );
     assert_eq!(status["workingTree"]["state"], "clean");
+}
+
+#[test]
+fn mass_deletions_skip_similarity_matching_but_keep_line_counts() {
+    let repo = Repo::new("mass-deletions");
+    for i in 0..500 {
+        repo.write(&format!("build/{i}"), "old\n");
+    }
+    repo.write("before", "a\nb\nc\nd\n");
+    repo.write("a.ts", "original\n");
+    repo.commit("build");
+    fs::remove_dir_all(repo.0.join("build")).unwrap();
+    repo.git(&["mv", "before", "after"]);
+    repo.write("after", "a\nb\nc\ne\n");
+    repo.git(&["add", "-u"]);
+    repo.write("a.ts", "original\nextra\n");
+
+    let tree = &repo.json(&["status"])["workingTree"];
+    assert_eq!(tree["files"].as_array().unwrap().len(), 503);
+    assert_eq!(tree["files"][0]["insertions"], 1);
+    assert_eq!(tree["lineStatsComplete"], true);
+    assert_eq!(tree["deletions"], 504);
+    assert_eq!(
+        repo.json(&["files", "uncommitted"])["files"][1]["statusLetter"],
+        "A"
+    );
+
+    repo.write("build/0", "old\n");
+    repo.git(&["add", "build/0"]);
+    let tree = &repo.json(&["status"])["workingTree"];
+    assert_eq!(tree["files"][1]["status"], "R");
+    assert_eq!(tree["deletions"], 500);
+    assert_eq!(
+        repo.json(&["files", "uncommitted"])["files"][1]["statusLetter"],
+        "R"
+    );
 }
 
 #[test]

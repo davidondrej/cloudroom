@@ -36,7 +36,7 @@ if os.environ.get("CLOUDROOM_A0LITE"):
         def default_cloudroom(call):
             if not call.exception and isinstance(call.result, dict) and not call.result.get("provider"):
                 call.result["provider"] = "cloudroom"
-                call.result.setdefault("model", "cloudroom-agent")
+                call.result.setdefault("model", "deepseek-v4.1-flash-1214")
 
     models = []  # `provider/model`, of every provider with a key or chosen once in A0 Lite
     asked = step = None  # the command as the model wrote it, and the tool call that is being told

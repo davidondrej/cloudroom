@@ -190,6 +190,24 @@ export class CodexDelegationTracker {
     this.hasPendingNativeTurnStart = hasPendingNativeTurnStart;
   }
 
+  ownsThread(threadId: string): boolean {
+    return (
+      this.callIdByAgentThread.has(threadId) ||
+      this.parentCallByChildThread.has(threadId)
+    );
+  }
+
+  /** Subagent threads and their open turns. A later call to a subagent replaces its thread's parent call. */
+  listActiveThreads(): { threadId: string; turnIds: string[] }[] {
+    return [...this.parentCallByChildThread].map(([threadId, callId]) => {
+      const callIds = [callId, this.callIdByAgentThread.get(threadId)];
+      const turns = [...this.parentCallByTurn].filter(([, id]) =>
+        callIds.includes(id),
+      );
+      return { threadId, turnIds: turns.map(([turnId]) => turnId) };
+    });
+  }
+
   clearThread(providerThreadId: string): ThreadDelta[] {
     this.interactionKindByThread.delete(providerThreadId);
     this.unclassifiedByThread.delete(providerThreadId);

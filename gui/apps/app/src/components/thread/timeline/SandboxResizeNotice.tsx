@@ -3,18 +3,24 @@ import { cn } from "@cloudroom/shared-ui/lib/utils";
 // What the website tells the agent once its sandbox is resized (web/lib/sandbox-resize.ts). Messages from before
 // 2026-12-19 don't have the old size.
 const RESIZED =
-  /^\[Cloudroom\] This sandbox has been resized to (\d+) vCPUs and (\d+) GiB RAM(?: \(was (\d+) vCPUs and (\d+) GiB RAM\))?\./;
+  /^\[Cloudroom\] This sandbox has been resized to (\d+) vCPUs and (\d+) GiB RAM(?: \(was (\d+) vCPUs and (\d+) GiB RAM\))?\.(?: Its disk is now (\d+) GB \(was (\d+) GB\)\.)?/;
 const GB_PER_CHIP = 4;
+const GB_PER_PLATE = 16;
 
 interface Size {
   vcpus: number;
   gb: number;
 }
 
+interface Resize {
+  now: Size;
+  was: Size | null;
+  /** In GB, only when it grew. */
+  disk: { now: number; was: number } | null;
+}
+
 /** The finished resize this message reports, or null for any other message. */
-export function sandboxResize(
-  text: string,
-): { now: Size; was: Size | null } | null {
+export function sandboxResize(text: string): Resize | null {
   const match = RESIZED.exec(text);
   if (match === null) return null;
   return {
@@ -23,6 +29,10 @@ export function sandboxResize(
       match[3] === undefined
         ? null
         : { vcpus: Number(match[3]), gb: Number(match[4]) },
+    disk:
+      match[5] === undefined
+        ? null
+        : { now: Number(match[5]), was: Number(match[6]) },
   };
 }
 
@@ -147,6 +157,37 @@ function MemoryStick({ now, was }: { now: number; was: number }) {
   );
 }
 
+/** A drive with a plate per 16 GB, up to the biggest disk (128 GB). */
+function Drive({ now, was }: { now: number; was: number }) {
+  return (
+    <svg viewBox="0 0 136 34" className="w-full max-w-[136px]" aria-hidden>
+      <rect
+        x=".5"
+        y=".5"
+        width="135"
+        height="33"
+        rx="5"
+        fill="#1a1a1a"
+        stroke="#fff"
+        strokeOpacity=".22"
+      />
+      {Array.from({ length: 8 }, (_, index) => (
+        <Cell
+          key={index}
+          index={index}
+          now={now / GB_PER_PLATE}
+          was={was / GB_PER_PLATE}
+          x={9 + index * 13}
+          y={8}
+          width={11}
+          height={18}
+        />
+      ))}
+      <circle cx="123" cy="17" r="2.5" className="fill-primary" />
+    </svg>
+  );
+}
+
 function Amount({
   now,
   was,
@@ -174,8 +215,9 @@ function Amount({
   );
 }
 
-function headline(now: Size, was: Size | null): string {
+function headline({ now, was, disk }: Resize): string {
   const changes = was === null ? [] : [now.vcpus - was.vcpus, now.gb - was.gb];
+  if (disk) changes.push(disk.now - disk.was);
   const grew = changes.some((change) => change > 0);
   const shrank = changes.some((change) => change < 0);
   if (grew === shrank) return "Sandbox resized";
@@ -186,14 +228,24 @@ function headline(now: Size, was: Size | null): string {
  *  3 of 8). Always dark, like hardware, as the card that asked for it. In a narrow chat each part sits above its
  *  number. */
 export function SandboxResizeNotice({
-  resize: { now, was },
+  resize,
 }: {
-  resize: NonNullable<ReturnType<typeof sandboxResize>>;
+  resize: Resize;
 }) {
-  const part =
-    "flex min-w-0 flex-1 flex-col items-center gap-2 px-3 text-center @min-[460px]:flex-row @min-[460px]:gap-3 @min-[460px]:px-4 @min-[460px]:text-left";
-  const picture =
-    "flex h-[50px] w-full items-center justify-center @min-[460px]:w-auto";
+  const { now, was, disk } = resize;
+  // A bigger disk alone shows only the disk. All three parts keep their pictures above their numbers.
+  const compute =
+    disk === null || was?.vcpus !== now.vcpus || was?.gb !== now.gb;
+  const row = !compute || disk === null;
+  const part = cn(
+    "flex min-w-0 flex-1 flex-col items-center gap-2 px-3 text-center",
+    row &&
+      "@min-[460px]:flex-row @min-[460px]:gap-3 @min-[460px]:px-4 @min-[460px]:text-left",
+  );
+  const picture = cn(
+    "flex h-[50px] w-full items-center justify-center",
+    row && "@min-[460px]:w-auto",
+  );
   return (
     <div
       className="@container my-3.5 flex w-full flex-col items-center gap-2"
@@ -201,23 +253,46 @@ export function SandboxResizeNotice({
     >
       <div
         title="The sandbox restarted. Files and chat are kept. Running processes, such as dev servers, stopped."
-        className="dark flex w-full max-w-[540px] items-center rounded-xl border border-white/12 bg-[#0b0b0b] py-3"
+        className={cn(
+          "dark flex w-full items-center rounded-xl border border-white/12 bg-[#0b0b0b] py-3",
+          compute ? "max-w-[540px]" : "max-w-[270px]",
+        )}
       >
-        <div className={cn(part, "@min-[460px]:basis-2/5 @min-[460px]:grow-0")}>
-          <div className={picture}>
-            <Cpu now={now.vcpus} was={was?.vcpus ?? now.vcpus} />
+        {compute ? (
+          <>
+            <div
+              className={cn(
+                part,
+                row && "@min-[460px]:basis-2/5 @min-[460px]:grow-0",
+              )}
+            >
+              <div className={picture}>
+                <Cpu now={now.vcpus} was={was?.vcpus ?? now.vcpus} />
+              </div>
+              <Amount now={now.vcpus} was={was?.vcpus} unit="vCPU" />
+            </div>
+            <div className="w-px shrink-0 self-stretch bg-white/10" />
+            <div className={part}>
+              <div className={cn(picture, row && "@min-[460px]:w-[136px]")}>
+                <MemoryStick now={now.gb} was={was?.gb ?? now.gb} />
+              </div>
+              <Amount now={now.gb} was={was?.gb} unit="GB RAM" />
+            </div>
+          </>
+        ) : null}
+        {compute && disk ? (
+          <div className="w-px shrink-0 self-stretch bg-white/10" />
+        ) : null}
+        {disk ? (
+          <div className={part}>
+            <div className={cn(picture, row && "@min-[460px]:w-[136px]")}>
+              <Drive now={disk.now} was={disk.was} />
+            </div>
+            <Amount now={disk.now} was={disk.was} unit="GB disk" />
           </div>
-          <Amount now={now.vcpus} was={was?.vcpus} unit="vCPU" />
-        </div>
-        <div className="w-px shrink-0 self-stretch bg-white/10" />
-        <div className={part}>
-          <div className={cn(picture, "@min-[460px]:w-[136px]")}>
-            <MemoryStick now={now.gb} was={was?.gb ?? now.gb} />
-          </div>
-          <Amount now={now.gb} was={was?.gb} unit="GB RAM" />
-        </div>
+        ) : null}
       </div>
-      <div className="text-xs text-muted-foreground">{headline(now, was)}</div>
+      <div className="text-xs text-muted-foreground">{headline(resize)}</div>
     </div>
   );
 }

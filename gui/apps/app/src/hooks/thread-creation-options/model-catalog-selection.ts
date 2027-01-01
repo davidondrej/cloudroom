@@ -1,4 +1,7 @@
 import {
+  ACP_AGENT_MANAGED_REASONING_EFFORT,
+  RETIRED_AUTO_MODEL,
+  currentModel,
   defaultReasoningLevel,
   reasoningLevelSchema,
   reconcileReasoningLevel,
@@ -32,13 +35,22 @@ interface ResolvedModelCatalogSelection {
   reasoningOptions: PickerOption<ReasoningLevel>[];
 }
 
+function agentManaged(model: AvailableModel | undefined) {
+  const efforts = model?.supportedReasoningEfforts;
+  return efforts?.length === 1 &&
+    efforts[0]!.description === ACP_AGENT_MANAGED_REASONING_EFFORT.description;
+}
+
 export function resolveModelReasoningLevel(
   model: AvailableModel | undefined,
   preferredReasoningLevel: ReasoningLevel,
+  provider: ReasoningLabelSource | undefined,
 ): ReasoningLevel {
-  const supportedReasoningLevels =
-    model?.supportedReasoningEfforts.map((effort) => effort.reasoningEffort) ??
-    [];
+  // Match thread-reasoning-policy when ACP couldn't read this model's levels (#712).
+  const supportedReasoningLevels = agentManaged(model)
+    ? reasoningLevelSchema.options.filter((level) =>
+        provider?.reasoningLevels?.some(({ id }) => id === level))
+    : model?.supportedReasoningEfforts.map((effort) => effort.reasoningEffort) ?? [];
   return supportedReasoningLevels.length === 0
     ? preferredReasoningLevel
     : reconcileReasoningLevel(
@@ -66,7 +78,7 @@ function toModelPickerOption(
 }
 
 export function resolveModelCatalogSelection({
-  models,
+  models: listed,
   selectedOnlyModels,
   selectedModel: rawSelectedModel,
   preferredReasoningLevel,
@@ -74,6 +86,10 @@ export function resolveModelCatalogSelection({
   includeUnlisted,
   formatModelLabel,
 }: ResolveModelCatalogSelectionArgs): ResolvedModelCatalogSelection {
+  // A chat saved on Auto shows the model it runs. It keeps its ID, as a new one would switch a Cloud session's agent.
+  const models = rawSelectedModel === RETIRED_AUTO_MODEL
+    ? listed.map((m) => m.model === currentModel(rawSelectedModel) ? { ...m, model: rawSelectedModel } : m)
+    : listed;
   // The catalog describes options. Only a thread with no choice inherits its default.
   const activeModel = rawSelectedModel
     ? models.find((m) => m.model === rawSelectedModel) ??
@@ -90,7 +106,7 @@ export function resolveModelCatalogSelection({
   const levels = activeModel?.supportedReasoningEfforts.map((e) => e.reasoningEffort) ??
     (selectedModel ? reasoningLevelSchema.options.filter((level) =>
       provider?.reasoningLevels?.some(({ id }) => id === level)) : []);
-  const reasoningOptions = [...new Set(levels)].map((value) => ({
+  const reasoningOptions = agentManaged(activeModel) ? [] : [...new Set(levels)].map((value) => ({
     value,
     label: reasoningLevelLabel(value, provider),
   }));
@@ -100,6 +116,7 @@ export function resolveModelCatalogSelection({
   const reasoningLevel = resolveModelReasoningLevel(
     activeModel,
     preferredLevel,
+    provider,
   );
 
   return {
@@ -107,7 +124,7 @@ export function resolveModelCatalogSelection({
     activeModel,
     modelOptions,
     moreModelOptions: selectedOnlyModels
-      .filter((model) => !modelOptions.some((option) => option.value === model.model))
+      .filter((model) => !model.model.startsWith("cloudroom/") && !modelOptions.some((option) => option.value === model.model))
       .map((model) => toModelPickerOption(model, formatModelLabel)),
     reasoningLevel,
     reasoningOptions,

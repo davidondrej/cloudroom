@@ -12,6 +12,7 @@ import type {
 } from "../connection.js";
 import type { DbNotifier } from "../notifier.js";
 import { pendingInteractions, threads } from "../schema.js";
+import { setMcpScope } from "./app-settings.js";
 import { setProjectHidden } from "./projects.js";
 import {
   allOf,
@@ -132,6 +133,7 @@ export function deleteThread(
   }
 
   deleteWhere(db, threads, eq(threads.id, id));
+  setMcpScope(db, id, null);
   notifyThreadSearchObservers(db, (observer) => observer.onDeleteThread(id));
   notifier.notifyThread(id, ["thread-deleted"], { projectId: row.projectId });
   notifier.notifyProject(row.projectId, ["threads-changed"]);

@@ -1493,6 +1493,7 @@ export interface PluginProviderFallbackModel {
       cachedInput?: number;
     };
     newUntil?: string;
+    selfhosted?: boolean;
   };
 }
 
@@ -1647,6 +1648,14 @@ export interface PluginProviderDeclaration {
      * redundant probe. The default is therefore the safe one.
      */
     scope?: PluginProviderModelCatalogScope;
+    /**
+     * `"workspace"` only: the agent asks the user before it loads a folder's
+     * own code (Pi's project trust), so bb may list any folder. Unset, bb lists
+     * a folder only for a thread of the agent there (a model change or a
+     * switch). A create and the picker use that folder's last list, else the
+     * machine-wide one.
+     */
+    experimental_asksFolderTrust?: boolean;
   };
   /**
    * Daemon environment variables this provider's bridge may read. Provider
@@ -1912,9 +1921,13 @@ export interface PluginMentionProviderRegistration {
    * Resolves one picked item into agent context, called once per unique
    * item at message send time. The returned `context` is attached to the
    * message as an agent-visible (user-hidden) prompt input. Throwing blocks
-   * the send with a visible error.
+   * the send with a visible error. `target.threadId` is the Cloud thread the
+   * message goes to, which may not be the one the item was picked in: a pasted
+   * item keeps its id. Null for a Local or new thread; older apps pass no
+   * `target`. A send that is retried resolves again and must get the same
+   * `context`.
    */
-  resolve(itemId: string):
+  resolve(itemId: string, target?: { threadId: string | null }):
     | {
         context: string;
         experimental_images?: readonly ExperimentalPluginMentionImage[];

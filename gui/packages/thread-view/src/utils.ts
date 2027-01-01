@@ -1,3 +1,6 @@
+import type { PromptInput, PromptTextMention } from "@cloudroom/domain";
+import type { TimelineConversationAttachments } from "@cloudroom/server-contract";
+
 export function assertNever(value: never): never {
   throw new Error(`Unexpected value: ${String(value)}`);
 }
@@ -362,4 +365,93 @@ export function getVisibleTextBufferText(
     buf.visibleCache = buf.visibleChunks.join("");
   }
   return buf.visibleCache;
+}
+
+export interface ParsedPromptInput {
+  text: string;
+  webImages: number;
+  localImages: number;
+  localFiles: number;
+  imageUrls: string[];
+  localImagePaths: string[];
+  localFilePaths: string[];
+  mentions: PromptTextMention[];
+}
+
+/** Also reads the app's instant copy of a sent message, so nothing changes when the server's row replaces it. */
+export function parsePromptInput(
+  input: ReadonlyArray<PromptInput> | undefined,
+): ParsedPromptInput | null {
+  if (!Array.isArray(input) || input.length === 0) return null;
+
+  const textParts: string[] = [];
+  const imageUrls: string[] = [];
+  const localImagePaths: string[] = [];
+  const localFilePaths: string[] = [];
+  const mentions: PromptTextMention[] = [];
+  let webImages = 0;
+  let localImages = 0;
+  let localFiles = 0;
+  let offset = 0;
+
+  for (const part of input) {
+    if (part.visibility === "agent-only") continue;
+    switch (part.type) {
+      case "text":
+        if (part.text.length > 0) {
+          if (part.mentions) {
+            for (const m of part.mentions) {
+              if (m.start >= 0 && m.end > m.start && m.end <= part.text.length) {
+                mentions.push({
+                  ...m,
+                  start: offset + m.start,
+                  end: offset + m.end,
+                });
+              }
+            }
+          }
+          textParts.push(part.text);
+          offset += part.text.length;
+        }
+        break;
+      case "image":
+        webImages += 1;
+        if (part.url.length > 0) imageUrls.push(part.url);
+        break;
+      case "localImage":
+        localImages += 1;
+        if (part.path.length > 0) localImagePaths.push(part.path);
+        break;
+      case "localFile":
+        localFiles += 1;
+        if (part.path.length > 0) localFilePaths.push(part.path);
+        break;
+    }
+  }
+
+  const text = textParts.join("");
+  if (!text && webImages === 0 && localImages === 0 && localFiles === 0) {
+    return null;
+  }
+  return {
+    text,
+    webImages,
+    localImages,
+    localFiles,
+    imageUrls,
+    localImagePaths,
+    localFilePaths,
+    mentions,
+  };
+}
+
+export function toAttachments(parsed: ParsedPromptInput): TimelineConversationAttachments {
+  return {
+    webImages: parsed.webImages,
+    localImages: parsed.localImages,
+    localFiles: parsed.localFiles,
+    imageUrls: parsed.imageUrls,
+    localImagePaths: parsed.localImagePaths,
+    localFilePaths: parsed.localFilePaths,
+  };
 }

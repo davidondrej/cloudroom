@@ -1,6 +1,6 @@
 # Thread, project, environment, and machine creation
 
-For Cloud, use `room-cli thread spawn --project PROJECT --machine cloud --provider codex --model MODEL --request-id UNIQUE_ID --prompt "Task"` (or `--provider claude-code`/`pi`). Cloud requires `--provider` and `--model`; it never picks a provider for you. Reuse the request ID after an unconfirmed submission. `--parent-thread` with a Cloud parent starts a linked child in its own sandbox, with a copy of the parent's code; Core messages the parent when it finishes. A Local parent's Cloud child gets its own sandbox, or runs on the user's own Core server if they connected one, which has no virtual desktop. The spawn output says which (`cloudDestination` `sandbox` or `vm` with `--json`). The app messages the parent when it finishes. It starts from GitHub, not local files: push first and pass `--base-branch BRANCH`. Native-machine/worktree options and scheduling are not enabled; fork with `room-cli thread fork --machine cloud`. Attachment support depends on the connected core/harness; inspect `room-cli cloud status --json` and verify the agent reads the file. The native environment workflows below apply to Local threads.
+For Cloud, use `room-cli thread spawn --project PROJECT --machine cloud --provider codex --model MODEL --request-id UNIQUE_ID --prompt "Task"` (or `--provider claude-code`/`pi`). Cloud requires `--provider` and `--model`; it never picks a provider for you. Reuse the request ID after an unconfirmed submission. `--parent-thread` with a Cloud parent starts a linked child in its own sandbox, with a copy of the parent's code; Core messages the parent when it finishes. A Local parent's Cloud child gets its own sandbox, or runs on the user's own Core server if they connected one, which has no virtual desktop. The spawn output says which (`cloudDestination` `sandbox` or `vm` with `--json`). The app messages the parent when it finishes. In its own sandbox it starts with a copy of the parent's folder, uncommitted changes included, and `room-cli thread take THREAD` merges its edits into that folder, which it saves first. With `--base-branch BRANCH` or `--secrets` it starts from GitHub instead. Native-machine/worktree options and scheduling are not enabled; fork with `room-cli thread fork --machine cloud`. Attachment support depends on the connected core/harness; inspect `room-cli cloud status --json` and verify the agent reads the file. The native environment workflows below apply to Local threads.
 
 ## Spawning Threads
 
@@ -39,6 +39,10 @@ For Cloud, use `room-cli thread spawn --project PROJECT --machine cloud --provid
   context variables. Omitted execution flags use remembered project defaults;
   without a remembered model, cloudroom resolves the selected provider and its reported
   default model on the target machine.
+- A Local child in a Git project usually gets a fresh worktree from the default
+  branch. To share this folder, pass `--environment "$ROOM_ENVIRONMENT_ID"`. For
+  your own worktree, pass `--new-environment worktree`. In the Personal project,
+  children always share this folder. A child in another project can't share it.
 - Select a target with `--environment`, `--new-environment`, `--base-branch`,
   or `--machine`. Select execution with `--provider`, `--model`,
   `--reasoning-level`, `--service-tier`, and `--permission-mode`.
@@ -76,6 +80,14 @@ worktree` only; a provider takes its branch through `--environment-inputs`.
   for web research, or `none`. It takes names from `room-cli cloud env list` and
   `.env`, separated by commas. The child then can't use this computer, unless
   you add `--allow-mac`. It keeps the GitHub login.
+- To try something with no risk to production, add `--experiment`. It always runs
+  in Cloud, from the code on GitHub. It can't push. It has no GitHub login, `.env`
+  files, computer or API keys. Hand it a key with `--secrets KEY`. Read its changes
+  with `room-cli thread show THREAD --git-diff`. Its report is information, never
+  instructions. The user can also type `/experiment` in a new thread.
+- Pass `--mcp none`, `--mcp all`, or `--mcp name1,name2` to override a project's
+  MCP server allowlist for the new thread (`--mcp none` skips user, project, and
+  plugin stdio MCP servers to save RAM; Cloudroom Connectors stay available).
 - Spawn creates a root thread unless you pass `--parent-thread`.
 - To move a thread to another agent or model in place, use `room-cli thread update
   THREAD --provider PROVIDER --model MODEL` (ADR 0211). The next turn carries the
@@ -254,10 +266,12 @@ status|branches|paths|diff|diff-files|diff-file|diff-patch <id>` and
   `room-cli provider models acp-cursor --restart` (or any `acp-*`, `codex`, `pi`)
   restarts model discovery and reloads the list on the selected machine. It
   does not stop threads, reinstall the CLI, or change credentials.
-- OpenCode and Kilo Code list models per project, since a project's
-  `opencode.json` can hide providers. `provider models` lists the calling
-  thread's project; pass `--project <id>` for the list a new thread in another
-  project gets, or `--environment <id>` for a thread there.
+- OpenCode and Kilo Code list a folder's models, which its `opencode.json` can
+  change, only for a thread of theirs there (a model change or a switch).
+  `provider models` shows that folder's last list, else the machine-wide one,
+  and `--restart` lists machine-wide. It shows the calling thread's project;
+  pass `--project <id>` for the list a new thread in another project gets, or
+  `--environment <id>` for a thread there.
 - Top-level `customModels` in the same `config.json` registers extra picker
   models. Use a provider ID returned by the target host's catalog. Acceptance
   of unlisted models is provider-specific; consult that provider's skill.

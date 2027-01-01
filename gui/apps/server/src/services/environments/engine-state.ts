@@ -22,10 +22,15 @@ import type {
   PluginEnvironmentProviderCreateResult,
   PluginEnvironmentProviderProgress,
 } from "@cloudroom/plugin-sdk/environment-provider";
-import { listProcessesWithCwdUnder } from "@cloudroom/process-utils";
+import {
+  ensureDataPrivateDir,
+  listProcessesWithCwdUnder,
+  WORKTREE_NOTES_DIR_NAME,
+} from "@cloudroom/process-utils";
 import type { ThreadResponse } from "@cloudroom/server-contract";
 import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
 import { findHostDataDir } from "../lib/entity-lookup.js";
+import { weakMapGetOrCreate } from "../lib/per-db-registry.js";
 import {
   invokeEnvironmentProvider,
   type PluginEnvironmentProviderRecord,
@@ -144,12 +149,7 @@ class EnvironmentOpLedger {
 const opLedgers = new WeakMap<object, EnvironmentOpLedger>();
 
 export function environmentOpsForDb(db: object): EnvironmentOpLedger {
-  let ledger = opLedgers.get(db);
-  if (!ledger) {
-    ledger = new EnvironmentOpLedger();
-    opLedgers.set(db, ledger);
-  }
-  return ledger;
+  return weakMapGetOrCreate(opLedgers, db, () => new EnvironmentOpLedger());
 }
 
 /** Registers a setup run started outside the engine, so the provisioning sweep doesn't mark its row abandoned (#1306).
@@ -297,7 +297,10 @@ export function worktreeNotesDir(
   engineDeps: Pick<EnvironmentEngineDeps, "config">,
   envId: string,
 ): string {
-  return path.join(engineDeps.config.dataDir, "worktree-notes", envId);
+  return path.join(
+    ensureDataPrivateDir(engineDeps.config.dataDir, WORKTREE_NOTES_DIR_NAME),
+    envId,
+  );
 }
 
 /**

@@ -1,8 +1,7 @@
 import { fork, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
-import { realpath } from "node:fs/promises";
 import { Socket } from "node:net";
-import { join } from "node:path";
+import { dirname } from "node:path";
 import { performance } from "node:perf_hooks";
 import type { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
@@ -13,17 +12,17 @@ import type {
 } from "@cloudroom/host-daemon-contract";
 import type { HostWatcher } from "@cloudroom/host-watcher";
 import {
-  DATA_TEMP_DIR_NAME,
   createPluginProcessTempDir,
   nodeModeExecPath,
   sanitizeInheritedChildProcessEnv,
 } from "@cloudroom/process-utils";
 import { summarizeError } from "./error-utils.js";
+import { isFsErrorWithCode } from "./fs-errors.js";
 import type { HostDaemonLogger } from "./logger.js";
 import { isRetryableArtifactFetchError } from "./node-artifact-cache.js";
 import { ensureCachedPluginHostArtifact } from "./plugin-host-artifact-cache.js";
 import { WorkerWatchRegistry } from "./plugin-host-watch-batcher.js";
-import { safeRemoveInsideRoot } from "./safe-fs-remove.js";
+import { safeRemoveInsideRoot, safeRemoveSyncInsideRoot, type SafeRemoveOptions } from "./safe-fs-remove.js";
 
 export type PluginHostCallCommand = Extract<
   HostDaemonOnlineRpcCommand,
@@ -84,8 +83,7 @@ export interface WorkerSession {
   readyAtMs: number | null;
   readonly child: ChildProcess;
   readonly closed: Promise<void>;
-  readonly tempRootDir: string;
-  readonly tempDir: string;
+  readonly cleanedUp: Promise<void>;
   readonly pending: Map<string, PendingCallRecord>;
   readonly ready: Promise<void>;
   readonly resolveReady: () => void;
@@ -337,28 +335,68 @@ export interface BootWorkerAttemptArgs {
   readonly hooks: WorkerHostHooks;
 }
 
-async function createWorkerTempDir(
+// The worker's temp folder in the plugin's data folder, and its private one in
+// the daemon's own `.cloudroom-tmp`, which agent sandboxes can't see: a Unix
+// socket in a folder they can only read still takes their connections (#6145).
+async function createWorkerTempDirs(
   dataDir: string,
-): Promise<{ tempRootDir: string; tempDir: string }> {
+  daemonDataDir: string,
+): Promise<{
+  tempDir: string;
+  privateTempDir: string;
+  dirs: SafeRemoveOptions[];
+}> {
   const tempDir = await createPluginProcessTempDir({
     prefix: "room-host",
     dataDir,
   });
-  const realDataDir = await realpath(dataDir);
-  return {
-    tempRootDir: join(realDataDir, DATA_TEMP_DIR_NAME),
-    tempDir,
-  };
+  const dir = (targetPath: string) => ({
+    rootDir: dirname(targetPath),
+    targetPath,
+  });
+  try {
+    const privateTempDir = await createPluginProcessTempDir({
+      prefix: "host",
+      dataDir: daemonDataDir,
+    });
+    return {
+      tempDir,
+      privateTempDir,
+      dirs: [dir(tempDir), dir(privateTempDir)],
+    };
+  } catch (error) {
+    await removeWorkerTempDir(dir(tempDir)).catch(() => {});
+    throw error;
+  }
+}
+
+async function removeWorkerTempDirs(
+  dirs: readonly SafeRemoveOptions[],
+): Promise<void> {
+  const results = await Promise.allSettled(dirs.map(removeWorkerTempDir));
+  const failed = results.find((result) => result.status === "rejected");
+  if (failed) throw failed.reason;
+}
+
+async function removeWorkerTempDir(paths: SafeRemoveOptions): Promise<void> {
+  try {
+    await safeRemoveInsideRoot(paths);
+  } catch (error) {
+    // The sync variant checks containment with Node's link walker instead of native realpath.
+    if (process.platform !== "win32" || !isFsErrorWithCode(error, "EISDIR") || error.syscall !== "realpath")
+      throw error;
+    safeRemoveSyncInsideRoot(paths);
+  }
 }
 
 function wireCloseAndCleanup(args: {
   readonly child: ChildProcess;
   readonly pluginId: string;
-  readonly tempRootDir: string;
-  readonly tempDir: string;
+  readonly tempDirs: readonly SafeRemoveOptions[];
   readonly logger: PluginHostManagerOptions["logger"];
 }): {
   readonly closed: Promise<void>;
+  readonly cleanedUp: Promise<void>;
   readonly setStderrDetacher: (detach: () => void) => void;
 } {
   let resolveClosed!: () => void;
@@ -377,22 +415,17 @@ function wireCloseAndCleanup(args: {
     void closed.then(() => clearTimeout(grace));
   });
 
-  void closed
-    .then(() =>
-      safeRemoveInsideRoot({
-        rootDir: args.tempRootDir,
-        targetPath: args.tempDir,
-      }),
-    )
-    .catch((error) => {
-      args.logger.warn(
-        { pluginId: args.pluginId, err: error },
-        "Failed to remove host plugin temporary directory",
-      );
-    });
+  const cleanedUp = closed.then(() => removeWorkerTempDirs(args.tempDirs));
+  void cleanedUp.catch((error) => {
+    args.logger.warn(
+      { pluginId: args.pluginId, err: error },
+      "Failed to remove host plugin temporary directory",
+    );
+  });
 
   return {
     closed,
+    cleanedUp,
     setStderrDetacher: (detach) => {
       detachStderr = detach;
     },
@@ -692,8 +725,7 @@ function createWorkerSession(args: {
   readonly child: ChildProcess;
   readonly closed: Promise<void>;
   readonly startedAtMs: number;
-  readonly tempRootDir: string;
-  readonly tempDir: string;
+  readonly cleanedUp: Promise<void>;
 }): WorkerSession {
   let resolveReady!: () => void;
   let rejectReady!: (error: Error) => void;
@@ -724,8 +756,7 @@ function createWorkerSession(args: {
     readyAtMs: null,
     child: args.child,
     closed: args.closed,
-    tempRootDir: args.tempRootDir,
-    tempDir: args.tempDir,
+    cleanedUp: args.cleanedUp,
     pending: new Map(),
     ready,
     resolveReady,
@@ -821,9 +852,12 @@ export async function bootWorkerAttempt(
     control,
     hooks,
   } = args;
-  const { tempRootDir, tempDir } = await createWorkerTempDir(dataDir);
+  const { tempDir, privateTempDir, dirs } = await createWorkerTempDirs(
+    dataDir,
+    options.dataDir,
+  );
   if (!hooks.canContinueStartup()) {
-    await safeRemoveInsideRoot({ rootDir: tempRootDir, targetPath: tempDir });
+    await removeWorkerTempDirs(dirs);
     hooks.assertStartupActive();
   }
 
@@ -833,7 +867,14 @@ export async function bootWorkerAttempt(
   try {
     child = fork(
       resolveWorkerEntryScript(),
-      [artifactPath, command.pluginId, command.generation, dataDir, tempDir],
+      [
+        artifactPath,
+        command.pluginId,
+        command.generation,
+        dataDir,
+        tempDir,
+        privateTempDir,
+      ],
       {
         execPath: nodeModeExecPath(),
         env: sanitizeInheritedChildProcessEnv({
@@ -855,15 +896,14 @@ export async function bootWorkerAttempt(
       },
       "Failed to start host plugin worker",
     );
-    await safeRemoveInsideRoot({ rootDir: tempRootDir, targetPath: tempDir });
+    await removeWorkerTempDirs(dirs);
     throw error;
   }
 
-  const { closed, setStderrDetacher } = wireCloseAndCleanup({
+  const { closed, cleanedUp, setStderrDetacher } = wireCloseAndCleanup({
     child,
     pluginId: command.pluginId,
-    tempRootDir,
-    tempDir,
+    tempDirs: dirs,
     logger: options.logger,
   });
 
@@ -874,8 +914,7 @@ export async function bootWorkerAttempt(
     child,
     closed,
     startedAtMs,
-    tempRootDir,
-    tempDir,
+    cleanedUp,
   });
   hooks.registerWorker(worker);
 

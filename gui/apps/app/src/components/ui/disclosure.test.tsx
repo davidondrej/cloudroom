@@ -58,7 +58,7 @@ function fireResize(): void {
 }
 
 describe("ExpandablePanel body height", () => {
-  it("snaps content growth inside an open body but eases the toggle", () => {
+  it("uses auto height at rest without observing, and eases toggles before returning to auto", () => {
     vi.stubGlobal("ResizeObserver", ResizeObserverStub);
     const view = renderPanel(true);
     const region =
@@ -69,9 +69,8 @@ describe("ExpandablePanel body height", () => {
     }
 
     expect(region.style.transitionDuration).toBe("0s");
-
-    fireResize();
-    expect(region.style.transitionDuration).toBe("0s");
+    expect(region.style.height).toBe("auto");
+    expect(ResizeObserverStub.instances).toHaveLength(0);
 
     view.rerender(
       <ExpandablePanel
@@ -87,6 +86,61 @@ describe("ExpandablePanel body height", () => {
 
     vi.spyOn(performance, "now").mockReturnValue(performance.now() + 10_000);
     fireResize();
+    expect(region.style.transitionDuration).toBe("0s");
+    expect(region.style.height).toBe("auto");
+  });
+
+  it("keeps the locked pixel height through toggle measurement on both expand and collapse", () => {
+    vi.useFakeTimers();
+    const observedClipHeights: string[] = [];
+    let region: HTMLElement | null = null;
+    let inner: HTMLElement | null = null;
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(
+      function (this: HTMLElement) {
+        if (this === inner && region !== null) {
+          observedClipHeights.push(region.style.height);
+        }
+        return this.textContent?.length ?? 0;
+      },
+    );
+
+    render(<TogglablePanel collapsedContent={<span>Collapsed summary</span>} />);
+    const header = screen.getByRole("button", { name: "Tool call" });
+    inner = screen.getByText("Collapsed summary").parentElement;
+    region = inner?.parentElement ?? null;
+    if (!inner || !region) {
+      throw new Error("Panel body region was not rendered");
+    }
+
+    const previewHeight = `${"Collapsed summary".length}px`;
+    const bodyHeight = `${"Expanded body".length}px`;
+    expect(region.style.height).toBe("auto");
+
+    // Expand: lock reads inner while height is auto, then layout effect reads
+    // inner while clip still holds the locked preview pixel height.
+    fireEvent.click(header);
+    expect(observedClipHeights).toEqual(["auto", previewHeight]);
+    expect(region.style.height).toBe(bodyHeight);
+    expect(region.style.transitionDuration).toBe("");
+
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(region.style.height).toBe("auto");
+    expect(region.style.transitionDuration).toBe("0s");
+
+    // Collapse: lock reads inner while height is auto, then layout effect reads
+    // inner while clip still holds the locked body pixel height.
+    observedClipHeights.length = 0;
+    fireEvent.click(header);
+    expect(observedClipHeights).toEqual(["auto", bodyHeight]);
+    expect(region.style.height).toBe(previewHeight);
+    expect(region.style.transitionDuration).toBe("");
+
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(region.style.height).toBe("auto");
     expect(region.style.transitionDuration).toBe("0s");
   });
 });
@@ -169,7 +223,7 @@ describe("ExpandablePanel deferred body realization", () => {
     }
     const previewHeight = `${"Collapsed summary".length}px`;
     const bodyHeight = `${"Expanded body".length}px`;
-    expect(region.style.height).toBe(previewHeight);
+    expect(region.style.height).toBe("auto");
 
     let toggleCommit: {
       ariaExpanded: string | null;

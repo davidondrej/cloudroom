@@ -68,7 +68,14 @@ import {
   useProjectSkills,
   useSkillContent,
   useSkillFiles,
+  useTeamSkills,
 } from "@/hooks/queries/skills-queries";
+import {
+  teamSkillBadge,
+  TeamSkillPage,
+  TeamSkillsShelf,
+  useTeamSkillMenuItem,
+} from "@/components/tools/TeamSkills";
 import { CreateWithTemplatesButton } from "@/components/create-via-prompt-examples";
 import { useLocalOpenTargets } from "@/hooks/useLocalOpenTargets";
 
@@ -116,6 +123,8 @@ function SkillDetailPage({
   const deleteSkill = useDeleteSkill(projectId);
   const { canOpenPreferredFileTarget, openPathInPreferredFileTarget } =
     useLocalOpenTargets({ enabled: skill !== null });
+  const teamSkills = useTeamSkills().skills;
+  const teamItem = useTeamSkillMenuItem(skill, filesQuery.data?.files ?? []);
 
   const deletableScope: EditableSkillScope | null =
     skill && skill.manageable && isSkillEditable(skill) ? skill.scope : null;
@@ -135,6 +144,8 @@ function SkillDetailPage({
       skill={skill}
       copies={copies}
       onSelectCopy={onSelectCopy}
+      teamBadge={skill ? teamSkillBadge(teamSkills, skill.name) : undefined}
+      teamItem={teamItem}
       providerRoster={providerRoster}
       files={filesQuery.data?.files ?? ["SKILL.md"]}
       selectedPath={selectedPath}
@@ -187,6 +198,8 @@ export function SkillsLibrary() {
   const skillsQuery = useProjectSkills(PERSONAL_PROJECT_ID);
   const skills = skillsQuery.data?.skills ?? EMPTY_SKILLS;
   const skillGroups = useMemo(() => groupSkillCopies(skills), [skills]);
+  const teamSkills = useTeamSkills().skills;
+  const teamSkillName = new URLSearchParams(location.search).get("team");
   const hasError = skillsQuery.isError && skillsQuery.data === undefined;
   const isLoading =
     skillsQuery.isFetching && skillsQuery.data === undefined && !hasError;
@@ -473,7 +486,7 @@ export function SkillsLibrary() {
   const selectedRegistrySkill =
     registrySkillOnPage ?? registryEntryQuery.data ?? null;
   useResourceRouteLabel(
-    selectedSkill?.name ?? selectedRegistrySkill?.name ?? null,
+    selectedSkill?.name ?? selectedRegistrySkill?.name ?? teamSkillName,
   );
   const registryDetailQuery = useQuery({
     queryKey: ["skills-registry-detail", selectedRegistrySkill?.id ?? "none"],
@@ -764,9 +777,12 @@ export function SkillsLibrary() {
           onAdd={addRegistrySkill}
           onEditLocalSkill={editSkillViaThread}
         />
+      ) : teamSkillName !== null ? (
+        <TeamSkillPage name={teamSkillName} />
       ) : (
         <SkillsOverview
           skills={skills}
+          teamSkills={teamSkills}
           providerRoster={providerRoster}
           isLoading={isLoading}
           hasError={hasError}
@@ -780,6 +796,7 @@ export function SkillsLibrary() {
               featuredSkills={featuredSkills}
               featuredStars={featuredStars}
               leading={modeToggle}
+              teamShelf={<TeamSkillsShelf />}
               action={
                 <CreateWithTemplatesButton
                   label="New skill"

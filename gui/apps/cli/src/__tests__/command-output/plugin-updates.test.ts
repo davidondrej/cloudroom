@@ -167,13 +167,15 @@ describe("room-cli plugin update commands", () => {
       }),
     );
 
-    await expect(
-      runCommand(["plugin", "reload", "missing", "--json"], register),
-    ).rejects.toThrow("process.exit:1");
+    await runCommand(["plugin", "reload", "missing", "--json"], register);
 
     expect(collectLogPayloads(vi.mocked(console.log))).toEqual([
       JSON.stringify({ ok: false, error: 'unknown plugin "missing"' }, null, 2),
     ]);
+    // An exit code, not process.exit(): piped JSON past 64 KiB must flush (#5684).
+    expect(vi.mocked(process.exit)).not.toHaveBeenCalled();
+    expect(process.exitCode).toBe(1);
+    process.exitCode = undefined;
   });
 
   it("reload prints only the requested plugin in human output", async () => {

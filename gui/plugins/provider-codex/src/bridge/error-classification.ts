@@ -26,8 +26,10 @@ export const CLOUDROOM_ACCESS_TOKEN_ENV = "CLOUDROOM_CODEX_ACCESS_TOKEN";
 export const CLOUDROOM_ACCOUNT_ID_ENV = "CLOUDROOM_CODEX_ACCOUNT_ID";
 export const CLOUDROOM_PLAN_TYPE_ENV = "CLOUDROOM_CODEX_PLAN_TYPE";
 
-export const CHILD_REQUEST_TIMEOUT_MS = 60_000;
 export const THREAD_CREATION_BUDGET_MS = 110_000;
+/** A busy Windows PC can take over a minute just to boot Codex. */
+export const CHILD_REQUEST_TIMEOUT_MS =
+  process.platform === "win32" ? THREAD_CREATION_BUDGET_MS : 60_000;
 export const OPTIONAL_CHECK_TIMEOUT_MS = 3_000;
 export const OPTIONAL_POST_INIT_WAIT_MS = 5_000;
 export const INTERRUPT_SETTLE_TIMEOUT_MS = 5_000;
@@ -229,6 +231,7 @@ export async function retryOnCodexError<T>(
 
 const providerOptionsSchema = z
   .object({
+    mcpAllow: z.array(z.string()).optional(),
     memoryEnabled: z.boolean().optional(),
     providerSubagentsEnabled: z.boolean().optional(),
     contextWindow: z.number().int().min(100_000).max(872_000).optional(),
@@ -248,6 +251,7 @@ export function decodeCodexOptions(
   return {
     sessionOptions: {
       ...options,
+      ...(parsed.mcpAllow !== undefined ? { mcpAllow: parsed.mcpAllow } : {}),
       ...(parsed.memoryEnabled !== undefined
         ? { memoryEnabled: parsed.memoryEnabled }
         : {}),
@@ -280,6 +284,7 @@ export function computeConstructionSignature(
     deepapiBaseUrl: options.envVars?.DEEPAPI_API_BASE_URL ?? null,
     cwd,
     reasoningLevel: options.reasoningLevel ?? null,
+    mcpAllow: options.mcpAllow ?? null,
     memoryEnabled: options.memoryEnabled ?? null,
     providerSubagentsEnabled: options.providerSubagentsEnabled ?? null,
     contextWindow: options.contextWindow ?? null,

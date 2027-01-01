@@ -20,7 +20,6 @@ import {
   type StartupControl,
   type WorkerSession,
 } from "./plugin-host-startup.js";
-import { safeRemoveInsideRoot } from "./safe-fs-remove.js";
 
 type PluginHostCancelCommand = Extract<
   HostDaemonOnlineRpcCommand,
@@ -798,10 +797,7 @@ export class PluginHostManager {
       "Host plugin worker stopped",
     );
     this.rejectPendingCalls(worker, reason);
-    await safeRemoveInsideRoot({
-      rootDir: worker.tempRootDir,
-      targetPath: worker.tempDir,
-    });
+    await worker.cleanedUp;
     if (slot !== undefined) {
       this.pruneSlotIfIdle(slot);
     }

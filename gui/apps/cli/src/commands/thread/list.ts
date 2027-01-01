@@ -9,7 +9,7 @@ import {
 import { action } from "../../action.js";
 import { CLI_READ_TIMEOUT_MS, createCliRoomSdk } from "../../client.js";
 import { resolveExplicitIdFlag } from "../../context-env.js";
-import { getErrorMessage, joinValues, outputJson } from "../helpers.js";
+import { cloudStartWait, getErrorMessage, joinValues, outputJson } from "../helpers.js";
 import { parseStatus } from "./count.js";
 import { pickFields, printJsonLines, printThreadTable } from "./list-output.js";
 
@@ -299,7 +299,7 @@ export function registerListCommand(
         }
 
         // Preserve rows when project-name lookup is denied, while still failing on timeouts (#1688).
-        const projects = await sdk.projects
+        const projects = sdk.projects
           .list({ includePersonal: false })
           .catch((err: unknown) => {
             if (
@@ -310,8 +310,21 @@ export function registerListCommand(
             }
             return [];
           });
-        const namesByProjectId = new Map(projects.map((p) => [p.id, p.name]));
+        const pending = rows.filter((row) =>
+          row.executionTarget === "cloud" && row.archivedAt == null &&
+          (row.status === "pending" || row.status === "starting"),
+        );
+        const waits = Promise.all(pending.map(async ({ id }) => {
+          const status = await sdk.cloudroom.threadStatus(id, AbortSignal.timeout(5_000)).catch(() => null);
+          const notice = cloudStartWait(status);
+          return notice ? { id, notice } : null;
+        }));
+
+        const namesByProjectId = new Map((await projects).map((p) => [p.id, p.name]));
         printThreadTable(rows, namesByProjectId);
+        for (const item of await waits) {
+          if (item) console.log(`@thread:${item.id} ${item.notice}`);
+        }
         if (truncated) console.log(notice);
       }),
     );

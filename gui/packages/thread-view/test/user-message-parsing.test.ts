@@ -5,15 +5,13 @@ import {
   decodeThreadEventRow,
   type TimelineEventFactory,
 } from "./timeline-test-harness.js";
-import {
-  parsePromptInput,
-  type AcceptedClientRequest,
-} from "../src/events.js";
+import type { AcceptedClientRequest } from "../src/events.js";
 import {
   buildClientUserRows,
   resolveTurnRequestKind,
   shouldPreservePendingMessages,
 } from "../src/messages.js";
+import { parsePromptInput } from "../src/utils.js";
 
 type ClientTurnRequestedEventRow = ReturnType<
   TimelineEventFactory["clientTurnRequested"]

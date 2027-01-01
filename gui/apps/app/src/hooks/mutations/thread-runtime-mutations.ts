@@ -124,7 +124,7 @@ export function useSendThreadMessage() {
         const executeSend = () =>
           sdk.threads.send({
             executionInputSources: reconciled.executionInputSources,
-            // Only the message boxes send through here; scripts and agents can still be held as repeats (#264).
+            // Only the message boxes send through here; automated senders are rate-limited on repeats.
             fromComposer: true,
             input: payload.input,
             mode: payload.mode,

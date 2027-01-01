@@ -25,7 +25,7 @@ import { writeHostFile as legacyWrite } from "./file-write.js";
 import * as legacy from "./host-files.js";
 import * as legacyPaths from "./path-mutations.js";
 
-export { browseHostDirectory } from "./host-files.js";
+export { browseHostDirectory, resolveHostRealFolder } from "./host-files.js";
 
 const READ_FILE_BYTES = 50 * 1024 * 1024;
 /** A 50 MB file as base64 in JSON, with room to spare. */
@@ -39,6 +39,11 @@ type ContentResult = Extract<ReadResult, { content: string }>;
 
 function core(): string | null {
   return coreWith("fs");
+}
+
+/** Reads need a Core that opens rooted files with no link in their path: an older one with `fs` reads by path. */
+function reader(): string | null {
+  return coreWith("fs_no_links");
 }
 
 /** Runs `cloudroom fs COMMAND` with one JSON request, and turns its refusals into the daemon's errors. */
@@ -84,7 +89,7 @@ export function readHostFile(
 ): Promise<ContentResult>;
 export function readHostFile(command: CommandOf<"host.read_file">, options?: Options): Promise<ReadResult>;
 export async function readHostFile(command: CommandOf<"host.read_file">, options?: Options): Promise<ReadResult> {
-  const binary = core();
+  const binary = reader();
   if (!binary) return legacy.readHostFile(command, options);
   const { mimeType, image, limit } = fileType(command.path);
   return withType(await coreFs<ReadResult>(binary, "read", { ...command, image, limit }, options), mimeType);
@@ -93,7 +98,7 @@ export async function readHostFile(command: CommandOf<"host.read_file">, options
 export async function readHostRelativeFile(
   command: CommandOf<"host.read_file_relative">,
 ): Promise<HostDaemonOnlineRpcResult<"host.read_file_relative">> {
-  const binary = core();
+  const binary = reader();
   if (!binary) return legacy.readHostRelativeFile(command);
   const { mimeType, image } = fileType(command.path);
   return withType(await coreFs<ContentResult>(binary, "read-relative", { ...command, image }), mimeType);
@@ -102,7 +107,7 @@ export async function readHostRelativeFile(
 export async function readHostFileMetadata(
   command: CommandOf<"host.file_metadata">,
 ): Promise<HostDaemonOnlineRpcResult<"host.file_metadata">> {
-  const binary = core();
+  const binary = reader();
   return binary ? coreFs(binary, "metadata", command) : legacy.readHostFileMetadata(command);
 }
 
@@ -191,9 +196,10 @@ async function listPaths(binary: string, command: CommandOf<"host.list_files"> |
     if (active !== undefined) return active;
     const promise = coreFs<{ paths: Listed[] }>(binary, "list", request).then((reply) => reply.paths);
     inFlightListings.set(key, promise);
-    void promise.finally(() => {
+    const cleanup = () => {
       if (inFlightListings.get(key) === promise) inFlightListings.delete(key);
-    });
+    };
+    void promise.then(cleanup, cleanup);
     return promise;
   }
   const stamp = await readListingStamp(command.path);

@@ -2,7 +2,7 @@ Schedule flags:
 
 ```text
 --cron <expr>                  Recurring 5-field cron expression
---timezone <tz>                IANA timezone for --cron
+--timezone <tz>                IANA timezone for --cron. Without it, or with `mine`: the user's, and the loop moves with it
 --every <duration>             Local recurring interval (5s-24h, e.g. 5s, 30s, 5m; under 60s requires script mode)
 --at <datetime>                One-shot run time, preferably ISO 8601
 --in <duration>                One-shot delay, e.g. 5m, 2h, 24h

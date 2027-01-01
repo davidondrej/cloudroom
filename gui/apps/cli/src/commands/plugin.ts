@@ -475,7 +475,8 @@ function emitMutationJson(
   res: { ok: boolean },
 ): boolean {
   if (!outputJson(opts, res)) return false;
-  if (!res.ok) process.exit(1);
+  // Set the code and return: process.exit() here cuts piped JSON off at the 64 KiB pipe buffer (#5684).
+  if (!res.ok) process.exitCode = 1;
   return true;
 }
 
@@ -1702,7 +1703,7 @@ function registerPluginRuntimeSubcommands(
           );
           for (const p of issues) console.error(p);
         }
-        if (issues.length > 0) process.exit(1);
+        if (issues.length > 0) process.exitCode = 1;
       }),
     );
 

@@ -8,6 +8,7 @@ import {
   FILE_LIST_QUERY_MAX_LENGTH,
   hostSchema,
   jsonValueSchema,
+  mcpScopeSchema,
   neverStopBridgeSchema,
   neverStopSwitchInputSchema,
   type PendingInteraction,
@@ -212,6 +213,8 @@ export const createThreadRequestSchema = z
      */
     cloudSecrets: text.max(13_000).optional(),
     cloudAllowMac: onlyTrue,
+    /** Per-thread MCP allowlist override (`all`, `none`, or `selected`). Omitted inherits the project's setting. */
+    mcpConfig: mcpScopeSchema.nullable().optional(),
     providerId: optionalText,
     origin: threadCreateOriginSchema,
     ...pluginOrigin,
@@ -228,6 +231,8 @@ export const createThreadRequestSchema = z
     sourceThreadId: optionalText,
     sourceSeqEnd: count.optional(),
     startedOnBehalfOf: startedOnBehalfOfSchema.nullable().default(null),
+    /** "Fresh thread": this one takes over from that thread, with its open subagents (ADR 20270101-193103). */
+    continuesThreadId: optionalText,
     /** The agent thread whose `room-cli` call made this one, for the logs (docs/scopes/credit-burn.md). */
     launcherThreadId: text.regex(/^thr_[a-z0-9]{1,40}$/).optional(),
     originKind: threadOriginKindSchema.nullable().default(null),
@@ -347,7 +352,7 @@ const retryTurnRequestSchema = z.strictObject({
   accountSwitch: z
     .strictObject({ provider: nonEmpty, from: nonEmpty, to: nonEmpty })
     .optional(),
-  /** The user clicked Retry for this exact model after the provider rejected it. */
+  /** The user clicked Retry for this exact model: the one that failed, or another one picked since. */
   confirmedModel: optionalText,
   /** A new session that gets the conversation so far, for one the agent can't reopen (#335). */
   freshSession: onlyTrue,
@@ -565,6 +570,8 @@ export const updateThreadRequestSchema = z
     visibility: threadVisibilitySchema.optional(),
     /** After a harness switch, the new agent continues right away. */
     resend: flag.optional(),
+    /** The user's click gives an agent that only runs with full access just that, on a thread with less. */
+    permissionMode: z.literal("full").optional(),
     /** Opts in from the limit card, or swaps models in the bridge popover. */
     neverStop: neverStopSwitchInputSchema.optional(),
   })

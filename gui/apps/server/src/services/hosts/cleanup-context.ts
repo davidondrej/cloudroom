@@ -1,16 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import type { DbConnection } from "@cloudroom/db";
+import { weakMapGetOrCreate } from "../lib/per-db-registry.js";
 
 const storageByDb = new WeakMap<DbConnection, AsyncLocalStorage<string>>();
-
-function hostScopeForDb(db: DbConnection): AsyncLocalStorage<string> {
-  let als = storageByDb.get(db);
-  if (als === undefined) {
-    als = new AsyncLocalStorage<string>();
-    storageByDb.set(db, als);
-  }
-  return als;
-}
 
 export function withHostCleanup<T>(
   deps: { db: DbConnection },
@@ -20,7 +12,11 @@ export function withHostCleanup<T>(
   if (hostId === null) {
     return run();
   }
-  return hostScopeForDb(deps.db).run(hostId, run);
+  return weakMapGetOrCreate(
+    storageByDb,
+    deps.db,
+    () => new AsyncLocalStorage<string>(),
+  ).run(hostId, run);
 }
 
 export function isHostCleanupAllowed(

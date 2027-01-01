@@ -17,6 +17,16 @@ export function computeMutedPrefixLength(
   return prefix.test(text) ? (/^[^\]]*\]\s*/u.exec(text)?.[0].length ?? 0) : 0;
 }
 
+/** A loop's run ends its reply with a "Loop note:" line for the loop's next run (ADR 0297). The chat hides that last
+ *  line, unless it is the whole reply. Loops read the saved reply, so they still get it. */
+export function withoutLoopNote(text: string): string {
+  const reply = text.trimEnd();
+  const lastLine = reply.lastIndexOf("\n") + 1;
+  return /^[\s>*_-]*Loop note:/u.test(reply.slice(lastLine))
+    ? reply.slice(0, lastLine).trimEnd() || text
+    : text;
+}
+
 export function turnRequestLabel({
   kind,
   status,

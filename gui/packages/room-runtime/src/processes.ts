@@ -13,7 +13,7 @@ import {
 import { readFile } from "node:fs/promises";
 import { freemem, totalmem } from "node:os";
 import { join } from "node:path";
-import { createCallerProofFetch } from "@cloudroom/config/caller-proof";
+import { createCallerProofFetch, createServerProofFetch } from "@cloudroom/config/caller-proof";
 import {
   HOST_DAEMON_EXIT_FILE,
   hasProcessExited,
@@ -62,6 +62,8 @@ export const HOST_AUTH_FILE = "auth.json";
 const HOST_ID_FILE = "host-id";
 
 const serverFetch = createCallerProofFetch((input, init) => fetch(input, init));
+// Our own server shares the data folder, so its replies must prove it before a proof file is written for it (#4456).
+const ownServerFetch = (dataDir: string): typeof fetch => createCallerProofFetch(createServerProofFetch(() => dataDir));
 
 export const delay = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -371,9 +373,14 @@ export async function expectedHostId(dataDir: string, env: NodeJS.ProcessEnv): P
   return hostId;
 }
 
-/** Asks the server for a one-time enroll key, keeping the host ID this machine already has. */
-export async function requestEnrollKey(serverUrl: string, hostId: string | null): Promise<{ enrollKey: string; hostId: string }> {
-  const response = await serverFetch(`${serverUrl}/internal/hosts/enroll-key`, {
+/** Asks the server for a one-time enroll key, keeping the host ID this machine already has. `ownDataDir`: the server is ours. */
+export async function requestEnrollKey(
+  serverUrl: string,
+  hostId: string | null,
+  ownDataDir?: string,
+): Promise<{ enrollKey: string; hostId: string }> {
+  const fetchImpl = ownDataDir === undefined ? serverFetch : ownServerFetch(ownDataDir);
+  const response = await fetchImpl(`${serverUrl}/internal/hosts/enroll-key`, {
     body: JSON.stringify(hostId === null ? {} : { hostId }),
     headers: { "content-type": "application/json" },
     method: "POST",
@@ -392,7 +399,7 @@ export async function requestEnrollKey(serverUrl: string, hostId: string | null)
 /** A fresh data folder enrolls its own host daemon with the local server on first start. */
 export async function withAutoJoin(dataDir: string, serverUrl: string, env: NodeJS.ProcessEnv): Promise<NodeJS.ProcessEnv> {
   if (toOptionalString(env.ROOM_HOST_ENROLL_KEY) !== undefined || existsSync(join(dataDir, HOST_AUTH_FILE))) return env;
-  const key = await requestEnrollKey(serverUrl, toOptionalString(env.ROOM_HOST_ID) ?? (await readSavedHostId(dataDir)));
+  const key = await requestEnrollKey(serverUrl, toOptionalString(env.ROOM_HOST_ID) ?? (await readSavedHostId(dataDir)), dataDir);
   return { ...env, ROOM_HOST_ENROLL_KEY: key.enrollKey, ROOM_HOST_ID: key.hostId };
 }
 

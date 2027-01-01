@@ -33,36 +33,27 @@ export default function (pi: ExtensionAPI) {
     });
     if (kept.length < messages.length) return { messages: kept };
   });
-  // Uncensored takes at most 10 images and Uncensored and Cloudroom Agent a 4.5 MiB body, but Pi resends every image a
-  // thread has read (#3829), so one big message made every later request fail with 413 (#5166). Swap the oldest images
-  // in this request for a note until it fits; the saved session keeps them. The GUI's room-pi-extension.ts does the same
-  // for Local Uncensored.
-  let omittedBefore = 0;
+  // For our own models: leave old images out of a request that is too big, and compact from the prompt cache.
+  type Sent = { payload: unknown; leaf: string | null; provider: string; model: string; at: number; tokens?: number };
+  let omittedBefore = 0, sent: Sent | undefined, answered: Sent | undefined;
   pi.on("before_provider_request", ({ payload }, ctx) => {
+    sent = undefined;
     const provider = ctx.model?.provider;
-    const imageType = provider === "uncensored" ? "image_url" : provider === "cloudroom" ? "image" : undefined;
-    const messages = imageType ? (payload as { messages?: unknown } | null)?.messages : undefined;
-    if (!Array.isArray(messages)) return;
-    // Anthropic's format also puts a read tool's images inside its tool_result.
-    const find = (content: unknown): Record<string, unknown>[] => Array.isArray(content) ? content.flatMap((part) =>
-      part?.type === imageType ? [part] : part?.type === "tool_result" ? find(part.content) : []) : [];
-    const images = messages.flatMap((message) => find(message?.content));
-    let left = images.length, bytes = Buffer.byteLength(JSON.stringify(payload)), omitted = 0;
-    for (const part of images) {
-      if ((provider !== "uncensored" || left <= 10) && bytes <= 4 * 1024 * 1024) break;
-      left--;
-      omitted++;
-      bytes -= JSON.stringify(part).length;
-      delete part.image_url;
-      delete part.source;
-      Object.assign(part, { type: "text", text: `[Earlier image omitted to fit ${provider === "uncensored" ? "Uncensored" : "Cloudroom"}'s request limit.]` });
-      bytes += JSON.stringify(part).length;
-    }
+    if (provider !== "uncensored" && provider !== "cloudroom") return;
+    const omitted = fitImages(payload, provider);
     // Tell the user once each time more images are left out, not on every step of a turn. Core shows it as a warning.
     if (omitted > omittedBefore) Writable.prototype.write.call(process.stdout, JSON.stringify({ type: "cloudroom_images_omitted", count: omitted }) + "\n");
     omittedBefore = omitted;
+    sent = { payload, leaf: ctx.sessionManager.getLeafId(), provider, model: ctx.model!.id, at: Date.now() };
   });
-  pi.on("session_compact", () => { omittedBefore = 0; });
+  pi.on("message_end", ({ message }) => {
+    if (!sent || message.role !== "assistant" || message.stopReason === "error" || message.stopReason === "aborted") return;
+    const { input, output, cacheRead, cacheWrite } = message.usage, prompt = input + cacheRead + cacheWrite;
+    // Only a prompt that mostly came from the cache is sure to be there again.
+    answered = cacheRead * 2 > prompt ? { ...sent, tokens: prompt + output } : undefined;
+  });
+  pi.on("session_before_compact", (event, ctx) => summarizeFromCache(answered, event, ctx));
+  pi.on("session_compact", () => { omittedBefore = 0; answered = undefined; });
   const pending = new Map<string, (reply: { result?: string; error?: string; session_id?: string }) => void>();
   pi.registerCommand("cloudroom_context", {
     description: "Cloudroom context-only notice (v1)",

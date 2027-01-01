@@ -128,7 +128,6 @@ export {
   isErrorQueueReleaseHeld,
   listLatestThreadStateEventRowsByThreadIds,
   listOpenTurnInputAcceptedRowsByThreadIds,
-  listRecentNewTurnRequestRows,
   listStoredClientTurnRequestIdsInRange,
   listStoredClientTurnRequestRowsByKeys,
   listStoredTurnInputAcceptedRowsByClientRequestIds,
@@ -161,6 +160,7 @@ export {
 } from "./event-turn-queries.js";
 export {
   countContextCompactions,
+  getLatestBackgroundTaskEventRow,
   hasOpenTurnContextCompaction,
   hasTurnContextCompaction,
   latestContextResetSequence,

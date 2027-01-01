@@ -399,6 +399,17 @@ async function runTurnStartedDispatch(
       respectRequeuePacing: false,
     });
   }
+  // Reports that wait for the other agents join a turn that starts first.
+  for (const row of listQueuedThreadMessagesWaitingOnKind(deps.db, {
+    kind: "time",
+    threadId,
+  })) {
+    if (row.systemNotice === null || row.sendAt === null) continue;
+    await attemptAutomaticQueuedMessage(deps, row, {
+      now: row.sendAt,
+      respectRequeuePacing: false,
+    });
+  }
 }
 
 async function runWorkspaceReadyDispatch(

@@ -185,12 +185,104 @@ export function readOpenedUrl(dir: string): string | null {
 
 export const openerUrl = (saved: string): string | null => saved.replace(/\^/g, "").match(/https:\/\/[^\s"\\]+/)?.[0] ?? null;
 
-/** Anthropic's official Claude Code installer for this OS. It needs no terminal and puts `claude` in ~/.local/bin. */
-export function claudeInstallerCommand(platform: NodeJS.Platform = process.platform): { command: string; args: string[]; display: string } {
-  if (platform === "win32") {
-    const display = "irm https://claude.ai/install.ps1 | iex";
-    return { command: `${process.env.SystemRoot ?? "C:\\Windows"}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`, args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", display], display };
+/** How long the Windows installer may keep downloading. A dead connection fails within a few minutes on its own. */
+const WINDOWS_DOWNLOAD_MINUTES = 30;
+const WINDOWS_INSTALLER_URL = "https://claude.ai/install.ps1";
+const WINDOWS_ERROR_PREFIX = "Cloudroom install error: ";
+
+/**
+ * Runs Anthropic's install.ps1 as is, with six fixes around it:
+ * - The real error is printed on one line (`windowsInstallError`). PowerShell's own report ends in `+ FullyQualifiedErrorId : …`.
+ * - Its one big download (over 300 MB) goes through Windows' own curl, which resumes after a drop and on the next try.
+ *   curl skips the Windows proxy settings, so PowerShell downloads when curl can't connect at all.
+ * - An install still running from before an app restart finishes first, so two never write the same file.
+ * - Its own modules load first. Started from PowerShell 7, it found 7's instead and lost Get-FileHash after the download.
+ * - A web page (Claude isn't offered in every country) is never run as a script.
+ * - TLS 1.2 is on, and curl downloads over https only, redirects too (#6175).
+ * No double quotes in here: this is one `-Command` argument. Company PCs can limit PowerShell to Constrained Language,
+ * which blocks .NET calls: only the UTF-8 output, TLS 1.2 and the lock use them, and all three are skipped there.
+ */
+const WINDOWS_INSTALL = `
+$env:PSModulePath = (Join-Path $PSHOME 'Modules') + ';' + $env:PSModulePath
+try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
+$lock = $null
+$locked = $false
+try {
+  $lock = New-Object Threading.Mutex($false, 'Local\\CloudroomClaudeInstall') -ErrorAction Stop
+  try { $locked = $lock.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $locked = $true }
+  if (-not $locked) {
+    try { $null = $lock.WaitOne() } catch [System.Threading.AbandonedMutexException] { }
+    $locked = $true
+    if (Test-Path (Join-Path $env:USERPROFILE '.local\\bin\\claude.exe')) {
+      try { $lock.ReleaseMutex() } catch { }
+      exit 0
+    }
   }
-  const display = "curl -fsSL https://claude.ai/install.sh | bash";
-  return { command: "/bin/bash", args: ["-c", display], display };
+} catch { }
+function Get-DownloadedBytes($File) { if (Test-Path -PathType Leaf $File) { (Get-Item $File).Length } else { 0 } }
+function Invoke-WebRequest($Uri, $OutFile, $ErrorAction) {
+  $curl = Join-Path $env:SystemRoot 'System32\\curl.exe'
+  Get-ChildItem (Split-Path $OutFile) -Filter 'claude-*.exe' | Where-Object { $_.FullName -ne $OutFile } | Remove-Item -Force -ErrorAction SilentlyContinue
+  $end = (Get-Date).AddMinutes(${WINDOWS_DOWNLOAD_MINUTES})
+  $stuck = 0
+  while (Test-Path $curl) {
+    $left = [int]($end - (Get-Date)).TotalSeconds
+    if ($left -lt 1) { throw 'the download took longer than ${WINDOWS_DOWNLOAD_MINUTES} minutes' }
+    & $curl -sIL --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 30 $Uri | Where-Object { $_ -match '^content-length' } | Out-Host
+    $before = Get-DownloadedBytes $OutFile
+    & $curl -fsSL --proto '=https' --proto-redir '=https' -C - --connect-timeout 20 --speed-limit 1024 --speed-time 45 --max-time $left -o $OutFile $Uri
+    $code = $LASTEXITCODE
+    if ($code -eq 0) { return }
+    if ($code -eq 23) {
+      Remove-Item -Force $OutFile -ErrorAction SilentlyContinue
+      throw 'the file could not be saved (curl 23)'
+    }
+    $after = Get-DownloadedBytes $OutFile
+    if ($after -eq 0) { break }
+    if ($after -gt $before) { $stuck = 0 } else { $stuck++ }
+    if ($code -eq 22) { Remove-Item -Force $OutFile }
+    if ($stuck -ge 3) { throw ('the connection keeps dropping (curl ' + $code + ')') }
+    Start-Sleep -Seconds 3
+  }
+  Microsoft.PowerShell.Utility\\Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing -ErrorAction Stop
+}
+try {
+  $installer = Invoke-RestMethod ${WINDOWS_INSTALLER_URL}
+  if ($installer -isnot [string] -or $installer.TrimStart().StartsWith('<')) { throw 'got a web page instead of the installer' }
+  Invoke-Expression $installer
+} catch {
+  $reason = ($_.Exception.Message -replace '\\s+', ' ').Trim()
+  if ($reason -match 'Checksum') { Remove-Item (Join-Path $env:USERPROFILE '.claude\\downloads\\claude-*.exe') -Force -ErrorAction SilentlyContinue }
+  Write-Output ('${WINDOWS_ERROR_PREFIX}' + $reason)
+  exit 1
+} finally {
+  if ($locked -and $lock) { try { $lock.ReleaseMutex() } catch { } }
+}
+`.trim();
+
+/** Why the Windows installer failed, from its output, or null when it never said. `claude install` prints its own reason after a ✘. */
+export function windowsInstallError(output: string): string | null {
+  const reason = output.split(WINDOWS_ERROR_PREFIX)[1]?.split(/\r?\n/)[0]?.trim();
+  if (!reason) return null;
+  const detail = /^Installation failed/.test(reason) ? output.match(/Couldn't install Claude Code\s+(\S[^\r\n]*)/)?.[1] : undefined;
+  return detail ? `${reason}: ${detail}` : reason;
+}
+
+/** The size of the download in bytes, from the installer's output so far, or null before it is known. */
+export const windowsInstallSize = (output: string): number | null => Number([...output.matchAll(/^content-length:\s*(\d+)/gim)].at(-1)?.[1]) || null;
+
+/** Anthropic's official Claude Code installer for this OS. It needs no terminal and puts `claude` in ~/.local/bin. */
+export function claudeInstallerCommand(platform: NodeJS.Platform = process.platform): { command: string; args: string[]; display: string; timeoutMs: number } {
+  if (platform === "win32") {
+    const display = `irm ${WINDOWS_INSTALLER_URL} | iex`;
+    return {
+      command: `${process.env.SystemRoot ?? "C:\\Windows"}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`,
+      args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", WINDOWS_INSTALL],
+      display,
+      timeoutMs: (WINDOWS_DOWNLOAD_MINUTES + 5) * 60_000,
+    };
+  }
+  const display = "curl -fsSL --proto '=https' --proto-redir '=https' https://claude.ai/install.sh | bash";
+  return { command: "/bin/bash", args: ["-c", display], display, timeoutMs: 10 * 60_000 };
 }

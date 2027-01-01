@@ -28,6 +28,7 @@ import {
   seedThread,
 } from "../helpers/seed.js";
 import { withTestHarness } from "../helpers/test-app.js";
+import { hasUncommittedWork } from "../../../../plugins/environment-git-worktree/host/worktree.js";
 
 const tempDirs: string[] = [];
 
@@ -78,6 +79,37 @@ function initSubmoduleRepo(temp: string, name: string): string {
 }
 
 describe.skipIf(process.platform === "win32")("server direct Git config safety", () => {
+  it("the worktree plugin's dirty check never executes a submodule's Git filter config, and still finds its work", async () => {
+    const temp = makeTempDir("srv-git-plugin-dirty-");
+    const sub = initSubmoduleRepo(temp, "sub-source");
+    const allow = ["-c", "protocol.file.allow=always", "submodule"];
+    git(sub, ...allow, "add", "-q", initSubmoduleRepo(temp, "inner"), "inner");
+    git(sub, "commit", "-qm", "inner");
+    const tree = join(temp, "tree");
+    mkdirSync(tree);
+    git(tree, "init", "-q");
+    git(tree, ...allow, "add", "-q", sub, "sub");
+    git(tree, "commit", "-qm", "base");
+    git(tree, ...allow, "update", "--init", "--recursive", "-q");
+    const marker = join(temp, "filter-ran");
+    for (const folder of ["sub", "sub/inner"]) {
+      const filter = markerFilter(marker);
+      git(join(tree, folder), "config", "filter.pwn.clean", filter);
+      // Same content, new time: a Git in it would run the filter to compare.
+      writeText(tree, `${folder}/s.txt`, "base\n", 5_000);
+    }
+
+    expect(await hasUncommittedWork(tree, undefined)).toBe(false);
+    writeText(tree, "sub/inner/new.txt", "new\n");
+    expect(await hasUncommittedWork(tree, undefined)).toBe(true);
+    expect(existsSync(marker)).toBe(false);
+    // A broken .git fails its Git, never answering for the folder around it.
+    rmSync(join(tree, "sub/inner/.git"));
+    mkdirSync(join(tree, "sub/inner/.git"));
+    rmSync(join(tree, "sub/inner/new.txt"));
+    expect(await hasUncommittedWork(tree, undefined)).toBe(true);
+  });
+
   it("Teleport to Local applyChanges never executes a submodule's Git filter config", async () => {
     const temp = makeTempDir("srv-git-teleport-sub-");
     const subSource = initSubmoduleRepo(temp, "sub-source");

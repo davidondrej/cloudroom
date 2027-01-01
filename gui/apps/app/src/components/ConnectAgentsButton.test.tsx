@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { sdk } from "@/lib/net/sdk";
 import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import { ConnectAgentsButton } from "./ConnectAgentsButton";
+import { cancelPendingClaudeSignIn } from "./ClaudeConnection";
 
 let localStates: { providerId: string; displayName: string; status: string; loginCommand: string | null }[] = [];
 vi.mock("@/lib/net/sdk", () => ({ sdk: {
@@ -153,4 +154,50 @@ it("Claude on another machine than this browser's signs in with a one-time code 
   expect(openUrlInExternalBrowser).toHaveBeenCalledExactlyOnceWith(
     waiting.manual_url,
   );
+});
+
+it("cancelPendingClaudeSignIn cancels an in-flight Cloud restart even with a stale loginId and never opens a stray tab", async () => {
+  const link = "https://claude.com/cai/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A1%2Fcallback&state=s";
+  let resolveSetupToken!: (value: unknown) => void;
+  let startedLoginId = "";
+  vi.mocked(sdk.cloudroom.claudeAuth).mockImplementation(((input?: { action?: string; requestId?: string }) => {
+    if (!input) {
+      return Promise.resolve({
+        state: "waiting",
+        message: null,
+        login_id: "old-login",
+        verification_url: link,
+      });
+    }
+    if (input.action === "setup-token") {
+      startedLoginId = input.requestId ?? "";
+      return new Promise((resolve) => {
+        resolveSetupToken = resolve;
+      });
+    }
+    return Promise.resolve(claude("missing"));
+  }) as never);
+  vi.mocked(sdk.cloudroom.codexAuth).mockResolvedValue({ state: "connected" } as never);
+  vi.mocked(sdk.cloudroom.cursorAuth).mockResolvedValue({ state: "connected" } as never);
+
+  mount({ target: "cloud", selected: "claude-code" });
+  fireEvent.click(await button());
+  fireEvent.click(await screen.findByRole("button", { name: /Claude Code/ }));
+  fireEvent.click(await screen.findByRole("button", { name: "Try again" }));
+  await waitFor(() => expect(startedLoginId).not.toBe(""));
+
+  await cancelPendingClaudeSignIn("old-login");
+  expect(sdk.cloudroom.claudeAuth).toHaveBeenCalledWith({
+    action: "cancel",
+    requestId: startedLoginId,
+  });
+
+  resolveSetupToken({
+    state: "waiting",
+    message: null,
+    login_id: startedLoginId,
+    verification_url: link,
+  });
+  await settle();
+  expect(openUrlInExternalBrowser).not.toHaveBeenCalled();
 });

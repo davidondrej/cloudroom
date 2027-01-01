@@ -21,6 +21,7 @@ import {
   privateDataPaths,
   SEARCH_INDEX_DIR_NAME,
   THREAD_HISTORY_DIR_NAME,
+  WORKTREE_NOTES_DIR_NAME,
 } from "../src/plugin-process-paths.js";
 
 const roots: string[] = [];
@@ -175,6 +176,7 @@ it("lists the data folder's secret files, including ones found by scanning", asy
         "cloudroom.db-journal",
         "bb.db",
         "caller-proofs",
+        "claude-unsaved-sessions",
         join("plugins", "snapshots"),
         join("plugins", "github", "secrets"),
         join("plugins", "accounts", "profiles", "p1", ".credentials.json"),
@@ -259,9 +261,10 @@ it("denies the Pi homes that hold Cloudroom Agent's and Uncensored's inference t
   await mkdir(piHome("snapshots"), { recursive: true });
 
   const paths = privateDataPaths(dataDir);
-  expect(paths.filter((path) => path.includes("bridge-data")).sort()).toEqual(
-    [...known, piHome("provider-next")].sort(),
-  );
+  const plugins = join(dataDir, "plugins"); // Not the real app's, on a computer that has it.
+  expect(
+    paths.filter((path) => path.startsWith(plugins) && path.includes("bridge-data")).sort(),
+  ).toEqual([...known, piHome("provider-next")].sort());
   expect(new Set(paths).size).toBe(paths.length);
 });
 
@@ -450,4 +453,26 @@ it("denies .cloudroom-tmp so sandboxed agents cannot read staged server temp fil
   await rm(tempRoot, { recursive: true, force: true });
   await symlink(project, tempRoot, "dir");
   expect(privateDataPaths(dataDir)).not.toContain(tempRoot);
+});
+
+it("denies worktree-notes so sandboxed agents cannot read parked worktree secrets, and ignores a symlinked worktree-notes", async () => {
+  const dataDir = await makeRoot(tmpdir());
+  const notesRoot = join(dataDir, WORKTREE_NOTES_DIR_NAME);
+
+  expect(privateDataPaths(dataDir)).toContain(notesRoot);
+  const info = await stat(notesRoot);
+  expect(info.isDirectory()).toBe(true);
+  if (process.platform !== "win32") expect(info.mode & 0o777).toBe(0o700);
+
+  const missing = join(dataDir, "missing");
+  expect(privateDataPaths(missing)).toContain(
+    join(missing, WORKTREE_NOTES_DIR_NAME),
+  );
+  await expect(stat(missing)).rejects.toThrow();
+
+  // A symlinked worktree-notes stays off the list so sandboxes do not hide its target.
+  const project = await makeRoot(tmpdir());
+  await rm(notesRoot, { recursive: true, force: true });
+  await symlink(project, notesRoot, "dir");
+  expect(privateDataPaths(dataDir)).not.toContain(notesRoot);
 });

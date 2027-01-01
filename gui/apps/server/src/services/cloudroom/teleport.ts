@@ -61,7 +61,7 @@ import { cloudroomSystemPrompt } from "../threads/custom-instructions.js";
 import { withPluginContext } from "../plugins/plugin-mentions.js";
 import { cloudPromptLimit, cloudroom, promptPayload } from "./commands.js";
 import { clonePlace, cloudFolder, homeFolder, planProjectCopy, projectRepository, workspaceId } from "./project-copy.js";
-import { capabilitiesSchema, coreModel, harnessProfile, telemetryErrorCode } from "./protocol.js";
+import { capabilitiesSchema, coreModel, harnessProfile, refuseExperiment, telemetryErrorCode } from "./protocol.js";
 import { SANDBOX_PREFIX } from "./sandboxes.js";
 import { scrub } from "./setup-telemetry.js";
 import {
@@ -76,6 +76,7 @@ import {
   pendingTeleports,
   saveBinding,
   saveTeleportProgress,
+  teleportFailure,
   teleportProgress,
   TIMED_OUT,
   type TeleportProgress,
@@ -118,6 +119,7 @@ const HARNESSES = {
   "acp-cursor": "cursor",
   "acp-opencode": "opencode",
   "acp-antigravity": "antigravity",
+  "acp-grok": "grok",
 } as const;
 type Harness = (typeof HARNESSES)[keyof typeof HARNESSES];
 function harnessOf(providerId: string): Harness | undefined {
@@ -126,6 +128,7 @@ function harnessOf(providerId: string): Harness | undefined {
 export function assertTeleportAllowed(thread: Thread | null): void {
   if (thread?.originPluginId === DIRECTOR_PLUGIN_ID)
     throw new ApiError(409, "teleport_unavailable", DIRECTOR_TELEPORT_MESSAGE);
+  refuseExperiment(thread);
 }
 
 const blocksTeleport = (deps: AppDeps, child: Thread) =>
@@ -420,7 +423,7 @@ class Teleport {
         "teleport_unavailable",
         thread.providerId === "acp-cursor"
           ? `Cursor threads can't Teleport to Cloud yet, so this thread stays on this ${HERE}. Start a new Cloud thread to keep working in Cloud.`
-          : "Teleport supports Codex, Pi, Claude Code, opencode, and Antigravity.",
+          : "Teleport supports Codex, Pi, Claude Code, Grok Build, opencode, and Antigravity.",
       );
     const all = [thread];
     for (let i = 0; i < all.length; i++)
@@ -488,6 +491,7 @@ class Teleport {
       const nativeId = getLastProviderThreadId(this.deps, source.id);
       if (
         env?.hostId === environment.hostId &&
+        (env.path || source.archivedAt) &&
         nativeId &&
         harnessOf(source.providerId)
       )
@@ -512,13 +516,15 @@ class Teleport {
         env && env.hostId !== environment.hostId
           ? `${name} runs on another computer, so Teleport can't take its conversation from this ${HERE}. Archive it to leave it out, then Teleport.`
           : !harnessOf(source.providerId)
-            ? `${name} runs an agent Teleport can't take; it supports Codex, Pi, Claude Code, Cursor, opencode, and Antigravity. Archive it to leave it out, then Teleport.`
-            : !nativeId && pendingImportFork(this.deps.db, source.id)
-              ? `Send ${source.title ?? "this imported chat"} a message first, then Teleport.`
-              : !nativeId && threadHasProviderSession(this.deps.db, source.id)
-                ? // A switch or context clear starts a new session; the old chat stays but can't be carried (#4401).
-                  `${name}'s agent was switched or its context cleared, so its new session has nothing saved yet. Send it a message first${source.id === thread.id ? "" : ", or archive it to leave it out"}, then Teleport.`
-                : `${name} has no saved conversation on this ${HERE} yet. Send it a message first${source.id === thread.id ? "" : ", or archive it to leave it out"}, then Teleport.`,
+            ? `${name} runs an agent Teleport can't take; it supports Codex, Pi, Claude Code, Grok Build, Cursor, opencode, and Antigravity. Archive it to leave it out, then Teleport.`
+            : !env?.path
+              ? `${name} has no workspace folder on this ${HERE} yet. Open its workspace or archive it to leave it out, then Teleport.`
+              : !nativeId && pendingImportFork(this.deps.db, source.id)
+                ? `Send ${source.title ?? "this imported chat"} a message first, then Teleport.`
+                : !nativeId && threadHasProviderSession(this.deps.db, source.id)
+                  ? // A switch or context clear starts a new session; the old chat stays but can't be carried (#4401).
+                    `${name}'s agent was switched or its context cleared, so its new session has nothing saved yet. Send it a message first${source.id === thread.id ? "" : ", or archive it to leave it out"}, then Teleport.`
+                  : `${name} has no saved conversation on this ${HERE} yet. Send it a message first${source.id === thread.id ? "" : ", or archive it to leave it out"}, then Teleport.`,
       );
     });
     const last = getLastExecutionOptions(this.deps, threadId);
@@ -585,7 +591,7 @@ class Teleport {
   ): Promise<{ model: string; reasoning: string; warnings: string[] }> {
     const existing = teleportProgress(this.deps.db, threadId);
     if (existing && !["cancelled", "complete"].includes(existing.phase))
-      throw new ApiError(409, "teleport_in_progress", "Teleport is already running for this thread.");
+      throw new ApiError(409, "teleport_in_progress", teleportFailure(this.deps.db, threadId, existing) ?? "Teleport is already running for this thread.");
     const { thread, environment, all, sessions, execution } = this.validate(
       threadId,
       choice,
@@ -832,6 +838,8 @@ class Teleport {
         "teleport_running",
         "The cloud agent has started. Use Stop.",
       );
+    // A failed check saved no transfer. Archive keeps the binding if Cloud may have started.
+    if (progress.phase === "cancelled" && !binding(this.deps.db, threadId)) return;
     const state = this.load(progress.id);
     state.cancelRequested = true;
     this.save(state);
@@ -1193,12 +1201,15 @@ class Teleport {
             throw new Error(
               "Source instructions are unavailable; nothing was transferred.",
             );
+          // A removed worktree has no instructions to read. Keep the archived child's history.
+          if (thread.parentThreadId && thread.archivedAt && !environment.path) return null;
           const config = await resolveThreadRuntimeCommandConfig(this.deps, {
             thread,
             environment,
             model:
               getLastExecutionOptions(this.deps, source.threadId)?.model ??
               state.model,
+            instructionsOnly: true,
           });
           return {
             threadId: source.threadId,
@@ -1208,7 +1219,7 @@ class Teleport {
         }),
       );
       const extraText = JSON.stringify({
-        instructionSnapshots,
+        instructionSnapshots: instructionSnapshots.filter(Boolean),
         instructions:
           "This is reference history. Do not replay past tool actions. Queued follow-ups are delivered separately.",
         threads: state.sessions.map((source) => ({

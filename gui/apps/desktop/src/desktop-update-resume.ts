@@ -194,6 +194,28 @@ export async function hasLocalBackgroundWork(serverUrl: string): Promise<boolean
   );
 }
 
+const loopsSchema = z.object({
+  result: z.object({
+    automations: z.array(
+      z.object({ automation: z.object({ enabled: z.boolean().optional() }) }),
+    ),
+  }),
+});
+
+/** True when quitting would stop something: a working agent, background work, or an active Local loop or wake-up. */
+export async function hasWork(serverUrl: string): Promise<boolean> {
+  const [running, background, loops] = await Promise.all([
+    requestJson(serverUrl, "/threads/running"),
+    hasLocalBackgroundWork(serverUrl),
+    requestJson(serverUrl, "/plugins/automations/rpc/automations_overview", "POST", null),
+  ]);
+  return (
+    runningThreadsSchema.parse(running).length > 0 ||
+    background ||
+    loopsSchema.parse(loops).result.automations.some(({ automation }) => automation.enabled === true)
+  );
+}
+
 export async function stopThreadsForUpdate(
   args: UpdateResumeArgs,
 ): Promise<void> {

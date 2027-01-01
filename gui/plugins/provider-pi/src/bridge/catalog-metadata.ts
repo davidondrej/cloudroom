@@ -211,6 +211,9 @@ function parseSingleModelInfo(
   if (typeof item["newUntil"] === "string" && item["newUntil"].trim()) {
     info.newUntil = item["newUntil"].trim();
   }
+  if (typeof item["selfhosted"] === "boolean") {
+    info.selfhosted = item["selfhosted"];
+  }
   return Object.keys(info).length > 0 ? info : undefined;
 }
 

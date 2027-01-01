@@ -3,14 +3,16 @@
 //   {account-auth, status-previews, transfers, children, lifecycle, queue, messaging, stream, delivery}.ts
 import type { DbConnection, DbTransaction } from "@cloudroom/db";
 import type { PromptInput, ReasoningLevel, ServiceTier, Thread } from "@cloudroom/domain";
+import type { MoreDisk } from "@cloudroom/sdk";
 import type { CreateThreadRequest, EditMessageRequest, ForkThreadRequest, SendMessageRequest } from "@cloudroom/server-contract";
 import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
 import { CloudAccountAuth } from "./account-auth.js";
 import { CloudChildren } from "./children.js";
-import type { CloudroomClient, VmRun } from "./client.js";
+import { CloudroomError, type CloudroomClient, type VmRun } from "./client.js";
 import { burnCoachNote } from "./delivery-notes.js";
 import { CloudDelivery } from "./delivery.js";
+import { clearDisk, diskUse } from "./disk.js";
 import { CloudHostBridge, importedThreadIds, type CloudHostDeps } from "./host-bridge.js";
 import { CloudLifecycle } from "./lifecycle.js";
 import { CloudMessaging } from "./messaging.js";
@@ -21,6 +23,8 @@ import {
   HOSTED_WEBSITE,
   isCloudThread,
   promptPayload,
+  publicError,
+  refuseExperiment,
   requireNativeThread,
   trustedWebsite,
   type CloudMessageRequest,
@@ -32,6 +36,7 @@ import { sandboxThread, type SandboxTrigger, type SandboxWakeTrigger } from "./s
 import { CloudStatusPreviews } from "./status-previews.js";
 import { binding, type Binding } from "./store.js";
 import { createDeepapiConsent } from "./deepapi-consent.js";
+import { historyProgress } from "./events.js";
 import { CloudStream } from "./stream.js";
 import { CloudTransfers } from "./transfers.js";
 
@@ -124,7 +129,7 @@ class CloudroomService {
       start: () => this.delivery.start(),
       deliver: (threadId) => this.delivery.deliver(threadId),
       follow: (saved, client) => this.stream.follow(saved, client),
-      readHistory: (threadId, again) => this.stream.readHistory(threadId, again),
+      readHistory: (threadId) => this.stream.readHistory(threadId, "archive"),
       enqueue: (threadId, id, action, input, at) => this.queueEngine.enqueue(threadId, id, action, input, at),
       currentReasoning: (threadId, saved) => this.queueEngine.currentReasoning(threadId, saved),
       saveSpeed: (thread, speed, tx) => this.queueEngine.saveSpeed(thread, speed, tx),
@@ -200,12 +205,50 @@ class CloudroomService {
   terminalConnection(threadId: string) { return this.rt.terminalConnection(threadId); }
   requireOwnThread(saved: Binding) { return this.rt.requireOwnThread(saved); }
   threadOwnerCheck() { return this.rt.threadOwnerCheck(); }
-  clearDisk(threadId: string) { return this.rt.clearDisk(threadId); }
+  /** "Clear caches & builds" through Core. A sandbox whose Core can't be reached, often for the full disk itself, is
+   *  cleared by the website before setup, then woken (#4442), but only when Core could not be reached or start, so the
+   *  command never ran (`down`): one that may have run, or a refused wake, keeps its error and asks nothing more. An
+   *  older website can't (400): the first error says more. Not cleared by the website:
+   *  Core answered meanwhile, so Core clears it. Its reply lost: it may have run, so it never goes again. */
+  async clearDisk(threadId: string): Promise<{ freedBytes: number }> {
+    try { return await clearDisk(this.rt, threadId); }
+    catch (error) {
+      const down = error instanceof ApiError && error.status === 503 && error.body.code === "cloudroom_vm_run" && (error.body.details as { down?: boolean } | undefined)?.down === true;
+      const sandbox = down && sandboxThread(binding(this.rt.host.db, threadId)?.coreUrl ?? "");
+      if (!sandbox) throw error;
+      const { cleared, freed } = await this.rt.sandboxes.clearDisk(sandbox).catch((failure: unknown) => {
+        if (failure instanceof CloudroomError && failure.status === 400) throw error;
+        throw new ApiError(failure instanceof CloudroomError && (failure.status === 409 || failure.status === 429) ? failure.status : 503, "cloud_disk_clear", publicError(failure));
+      });
+      if (!cleared) return clearDisk(this.rt, threadId);
+      void this.measureDisk(threadId).catch(() => {});
+      if (freed === null) throw new ApiError(503, "cloud_disk_clear", "The sandbox is running again. The clear may have run, but its reply was lost, so how much it freed is unknown.");
+      return { freedBytes: freed };
+    }
+  }
+  moreDisk(threadId: string, accept?: MoreDisk) { return this.rt.moreDisk(threadId, accept); }
+  diskUse(threadId: string) { return diskUse(this.rt, threadId); }
   /** Reads the disk again after a file left it, so its notice is right at once. */
   async measureDisk(threadId: string) { await this.stream.measureDisk(threadId, await this.rt.threadClient(threadId, false), true); }
+  /** CLI reads have no screen subscription. A partial read must not look like a complete backup. */
+  async readMissingHistory(threadId: string) {
+    const db = this.host.db, saved = binding(db, threadId);
+    if (!saved?.sessionId || sandboxThread(saved.coreUrl) !== threadId || this.rt.peek(threadId)?.stream) return;
+    const pending = historyProgress(db, threadId), shown = this.host.hasShownEvents(threadId);
+    if (shown && !pending && !this.rt.peek(threadId)?.historyRead) return;
+    const unavailable = () => new ApiError(503, "cloud_history_unavailable", "Could not load this Cloud thread's history. Try again shortly.");
+    await this.rt.requireOwnThread(saved);
+    if (binding(db, threadId)?.sessionId !== saved.sessionId) throw unavailable();
+    await this.stream.readHistory(threadId, "cli");
+    const current = binding(db, threadId);
+    if (current?.sessionId !== saved.sessionId || !current.cursor || !this.host.hasShownEvents(threadId)
+      || this.rt.peek(threadId)?.historyState !== `${saved.sessionId}:${current.cursor}`
+      || historyProgress(db, threadId)) throw unavailable();
+  }
+
   runOnVm(input: VmRun, threadId?: string, signal?: AbortSignal) { return this.rt.runOnVm(input, threadId, signal); }
   threadWorkspace(threadId: string, signal?: AbortSignal) { return this.rt.threadWorkspace(threadId, signal); }
-  runInCheckout(threadId: string, script: string, stdin?: Buffer, signal?: AbortSignal) { return this.rt.runInCheckout(threadId, script, stdin, signal); }
+  runInCheckout(threadId: string, script: string, stdin?: Buffer, signal?: AbortSignal, wake?: boolean) { return this.rt.runInCheckout(threadId, script, stdin, signal, wake); }
   wakeAhead(threadId: string, trigger: SandboxWakeTrigger, warmAgent?: boolean) { return this.rt.wakeAhead(threadId, trigger, warmAgent); }
   retryReconnect(threadId: string) {
     const sandbox = sandboxThread(binding(this.rt.host.db, threadId)?.coreUrl ?? "");
@@ -265,22 +308,23 @@ class CloudroomService {
   restore(threadId: string, retry?: boolean) { return this.lifecycle.restore(threadId, retry); }
   restoredSince(threadId: string, at: number) { return this.rt.restoredSince(threadId, at); }
   sideChat(source: Thread, request: ForkThreadRequest) { return this.lifecycle.sideChat(source, request); }
-  switchHarness(thread: Thread, target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null; omitLastReply?: boolean }, prepare: (seed: boolean) => Promise<(tx: DbTransaction) => void>, onStep?: (step: string) => void) { return this.lifecycle.switchHarness(thread, target, prepare, onStep); }
-  moveProject(thread: Thread, projectId: string, prepare: (seed: boolean) => Promise<(tx: DbTransaction) => void>) { return this.lifecycle.moveProject(thread, projectId, prepare); }
+  async switchHarness(thread: Thread, target: { providerId: string; model: string; reasoningLevel: ReasoningLevel | null; omitLastReply?: boolean }, prepare: (seed: boolean) => Promise<(tx: DbTransaction) => void>, onStep?: (step: string) => void) { if (target.providerId !== thread.providerId) refuseExperiment(thread); return this.lifecycle.switchHarness(thread, target, prepare, onStep); }
+  async moveProject(thread: Thread, projectId: string, prepare: (seed: boolean) => Promise<(tx: DbTransaction) => void>) { refuseExperiment(thread); return this.lifecycle.moveProject(thread, projectId, prepare); }
 
   // Messaging, queue & controls
   create(request: CreateThreadRequest, awaitingCore?: boolean, fork?: { sourceThreadId: string; endSequence: number }) { return this.messaging.create(request, awaitingCore, fork); }
   macLimit(threadId: string) { return this.rt.macLimit(threadId); }
-  threadStatus(threadId: string) { return this.messaging.threadStatus(threadId); }
+  threadStatus(threadId: string) { this.stream.refreshDisk(threadId); return this.messaging.threadStatus(threadId); }
   updateReasoningOverride(thread: Thread, reasoningLevel: ReasoningLevel | null) { return this.messaging.updateReasoningOverride(thread, reasoningLevel); }
   updateSpeed(thread: Thread, speed: ServiceTier) { return this.queueEngine.updateSpeed(thread, speed); }
   saveSpeed(thread: Thread, speed: ServiceTier, tx?: DbTransaction) { this.queueEngine.saveSpeed(thread, speed, tx); }
   changeModel(thread: Thread, model: string, reasoningLevel: ReasoningLevel | null, checkIdleSession?: () => void) { return this.messaging.changeModel(thread, model, reasoningLevel, checkIdleSession); }
   messageDelivery(threadId: string, rawId: string) { return this.messaging.messageDelivery(threadId, rawId); }
-  send(thread: Thread, payload: SendMessageRequest) { return this.messaging.send(thread, payload); }
+  send(thread: Thread, payload: SendMessageRequest, options?: { beforeEnqueue?: () => () => void }) { return this.messaging.send(thread, payload, options); }
   control(threadId: string, action: "stop" | "resume", offline?: boolean) { return this.messaging.control(threadId, action, offline); }
-  queueMessage(thread: Thread, payload: CloudMessageRequest) { return this.queueEngine.queueMessage(thread, payload); }
+  queueMessage(thread: Thread, payload: CloudMessageRequest, options?: { beforeEnqueue?: () => () => void }) { return this.queueEngine.queueMessage(thread, payload, options); }
   queue(threadId: string, providerId?: string) { return this.queueEngine.queue(threadId, providerId); }
+  listedQueue(threadId: string, providerId?: string) { return this.queueEngine.listed(threadId, providerId); }
   editQueued(thread: Thread, queuedMessageId: string, payload: { input: PromptInput[]; expectedUpdatedAt: number }) { return this.queueEngine.editQueued(thread, queuedMessageId, payload); }
   cancelQueued(thread: Thread, queuedMessageId: string) { return this.queueEngine.cancelQueued(thread, queuedMessageId); }
   reorderQueued(thread: Thread, request: { queuedMessageId: string; previousQueuedMessageId: string | null; nextQueuedMessageId: string | null }) { return this.queueEngine.reorderQueued(thread, request); }
@@ -293,6 +337,6 @@ class CloudroomService {
   retryHermes(threadId: string) { return this.messaging.retryHermes(threadId); }
 
   // Delivery engine
-  start() { this.delivery.start(); }
+  start() { this.delivery.start(); this.gpuApprovals.reopen(); }
   stop() { this.delivery.stop(); this.children.reports.clear(); }
 }

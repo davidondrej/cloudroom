@@ -10,6 +10,7 @@ import {
   invokeMachineProvider,
   type PluginMachineProviderRecord,
 } from "../plugins/plugin-machine-provider-registry.js";
+import { endTerminals } from "../terminals/terminals.js";
 import {
   buildLifecycleProgressReporter,
   expireActiveMachineSessions,
@@ -107,6 +108,7 @@ class MachineTeardownTask {
       return;
     }
 
+    endTerminals(this.deps, { hostId: this.hostId }, "daemon-disconnect");
     expireActiveMachineSessions(this.deps, this.hostId);
     if (destroyEnvs) {
       markHostEnvironmentsDestroyed(this.deps.db, this.deps.hub, this.hostId);

@@ -1,6 +1,6 @@
 // Monthly & Yearly Wrapped (docs/scopes/wrapped.md): drawn on a canvas so the picture on screen is
 // the exact picture that is saved, copied and shared. Fixed brand colors, like the onboarding screens.
-// Monthly uses the 3-panel triptych; Yearly (Jan 1st) uses a 5-slide Swiss Annual Report story ending on Option 3.
+// Monthly uses the 3-panel triptych; Yearly (Jan 1st) is a 5-slide cut-paper story: each slide is a background picture with the numbers drawn on it.
 
 export interface WrappedTokens {
   written: number;
@@ -45,11 +45,13 @@ export interface WrappedCardState {
   tokensMode?: number;
   tokensHoverProgress?: number;
   tokensFlash?: number;
-  /** 0..4 for Yearly Wrapped multi-slide story (4 = final shareable Swiss Annual Report poster). */
+  /** 0..4 for the Yearly story (4 = the final card with every number). */
   slide?: number;
   /** Which metric the Yearly X/Y chart plots (0 = default primary: commits if available, else output tokens/agents). */
   chartMode?: number;
   chartHover?: boolean;
+  /** The cut-paper art behind the Yearly slide on screen. */
+  paper?: CanvasImageSource;
 }
 
 export const YEARLY_SLIDE_COUNT = 5;
@@ -129,7 +131,6 @@ export function wrappedTokenModes(tokens: WrappedTokens | null | undefined): Wra
 
 export interface YearlyChartMode {
   id: "commits" | "written" | "agents";
-  heading: string;
   unit: string;
   total: number;
   format: (value: number) => string;
@@ -147,7 +148,6 @@ export function wrappedYearlyChartModes(wrapped: Wrapped): YearlyChartMode[] {
   if (totalCommits > 0) {
     modes.push({
       id: "commits",
-      heading: "01 / MONTHLY COMMITS & OUTPUT",
       unit: totalCommits === 1 ? "commit" : "commits",
       total: totalCommits,
       format: (v) => (v >= 10_000 ? shortNumber(v) : count(v)),
@@ -157,7 +157,6 @@ export function wrappedYearlyChartModes(wrapped: Wrapped): YearlyChartMode[] {
   if (totalWritten > 0) {
     modes.push({
       id: "written",
-      heading: "01 / MONTHLY OUTPUT TOKENS",
       unit: "written",
       total: totalWritten,
       format: shortNumber,
@@ -167,7 +166,6 @@ export function wrappedYearlyChartModes(wrapped: Wrapped): YearlyChartMode[] {
   if (totalAgents > 0) {
     modes.push({
       id: "agents",
-      heading: "01 / MONTHLY AGENTS STARTED",
       unit: totalAgents === 1 ? "agent" : "agents",
       total: totalAgents,
       format: (v) => (v >= 10_000 ? shortNumber(v) : count(v)),
@@ -197,11 +195,11 @@ export function wrappedTokensHitRect(wrapped: Wrapped): { x: number; y: number; 
   return { x: PAD + 2 * (PANEL_W + GAP) + PAD, y: PAD + y - 24, width: INNER, height: 49 };
 }
 
-/** Hit box of the Yearly X/Y chart cell on the final Option 3 poster, so users can click to cycle Commits / Output / Agents. */
+/** The chart card on the last Yearly slide. */
+const CHART_CARD = { x: 606, y: 34, width: 480, height: 212 };
+/** Hit box of that card, so users can click to cycle Commits / Output / Agents. */
 export function wrappedYearlyChartHitRect(wrapped: Wrapped): { x: number; y: number; width: number; height: number } | null {
-  if (!isWrappedYear(wrapped.month) || wrappedYearlyChartModes(wrapped).length <= 1) return null;
-  const pad = 20, spineW = 376;
-  return { x: pad + spineW, y: pad, width: WRAPPED_CARD.width - 2 * pad - spineW, height: 310 };
+  return isWrappedYear(wrapped.month) && wrappedYearlyChartModes(wrapped).length > 1 ? CHART_CARD : null;
 }
 
 /** A day in the middle of `2026-10` (or mid-year for `2026`), in local time. */
@@ -237,7 +235,7 @@ function line(ctx: CanvasRenderingContext2D, value: string, x: number, y: number
   ctx.fillStyle = style.color;
   ctx.textAlign = style.center ? "center" : style.right ? "right" : "left";
   // Letter spacing also trails the last letter, which would pull right-aligned text off its edge.
-  ctx.fillText(value, style.right ? x + (style.spacing ?? 0) * size : x, y);
+  ctx.fillText(value, style.right ? x + (style.spacing ?? 0) * size : style.center ? x + ((style.spacing ?? 0) * size) / 2 : x, y);
   ctx.textAlign = "left";
 }
 
@@ -249,16 +247,6 @@ function wrap(ctx: CanvasRenderingContext2D, value: string, width: number): stri
     else lines.push(word);
   }
   return lines;
-}
-
-/** Rounds a raw maximum up to a clean 3-step axis ceiling (e.g. 536 → 600, 1420 → 1500, 72M → 75M). */
-function niceAxisMax(rawMax: number): number {
-  if (rawMax <= 0) return 3;
-  const step = rawMax / 3;
-  const mag = 10 ** Math.floor(Math.log10(step));
-  const norm = step / mag;
-  const niceStep = (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5 : norm <= 5 ? 5 : 10) * mag;
-  return niceStep * 3;
 }
 
 function drawStoryBars(ctx: CanvasRenderingContext2D, x: number, y: number, width: number, total: number, filled: number, color: string): void {
@@ -300,426 +288,254 @@ function yearlyTopModels(wrapped: Wrapped): WrappedTopModel[] {
   return wrapped.topModel ? [{ name: wrapped.topModel, share: 100 }] : [];
 }
 
+/** The rank when the website knows it, else the cloud share, else prompts: words before, the big number, words after. */
 function yearlyBrag(wrapped: Wrapped): [string, string, string] {
   const cloudShare = wrapped.agents > 0 ? Math.round((wrapped.cloud / wrapped.agents) * 100) : 0;
-  if (wrapped.top !== null) return [`Top ${wrapped.top}%`, "of Cloudroom users", `RANKED BY ${wrapped.month} AGENTS STARTED`];
-  if (cloudShare > 0) return [`${cloudShare}%`, "ran in the cloud", `${count(wrapped.cloud)} CLOUD AGENTS IN ${wrapped.month}`];
-  return [count(wrapped.prompts), "prompts sent", `ACROSS ${count(wrapped.agents)} AGENTS IN ${wrapped.month}`];
+  if (wrapped.top !== null) return ["You're in the", `Top ${wrapped.top}%`, "of Cloudroom users"];
+  if (cloudShare > 0) return ["Of your agents,", `${cloudShare}%`, "ran in the cloud"];
+  return ["You sent", count(wrapped.prompts), "prompts"];
 }
 
-function yearlySubagentNote(wrapped: Wrapped): string {
-  return wrapped.subagents === 1 ? "1 agent was started by another agent."
-    : wrapped.subagents > 1 ? `${count(wrapped.subagents)} agents were started by other agents.`
-    : wrapped.cloud > 0 ? `${count(wrapped.cloud)} agents ran in the cloud.`
-    : `You sent them ${count(wrapped.prompts)} prompts.`;
+const PAPER = "#FFFEF6";
+function measure(ctx: CanvasRenderingContext2D, value: string, size: number, weight: number, spacing: number): number {
+  ctx.font = `${weight} ${size}px ${SANS}`;
+  ctx.letterSpacing = `${spacing * size}px`;
+  return ctx.measureText(value).width;
 }
-
-function yearlyTokensReadout(tokens: WrappedTokens | null | undefined): string {
-  if (!tokens) return "";
-  const total = tokens.written + tokens.read + tokens.cached;
-  if (total <= 0) return "";
-  return tokens.written > 0
-    ? `${shortNumber(total)} TOKENS  ·  ${shortNumber(tokens.written)} WRITTEN`
-    : `${shortNumber(total)} TOKENS`;
+/** Canvas shadows ignore the canvas scale. */
+function shadow(ctx: CanvasRenderingContext2D, color: string, blur: number, x: number, y: number): void {
+  const { scale } = WRAPPED_CARD;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = blur * scale;
+  ctx.shadowOffsetX = x * scale;
+  ctx.shadowOffsetY = y * scale;
 }
-
-/** Draws the Swiss X/Y column chart used on both Slide 2 (full stage) and Slide 5 (Option 3 top-right cell). */
-function drawSwissXYChart(
-  ctx: CanvasRenderingContext2D,
-  mode: YearlyChartMode,
-  year: string,
-  rect: { x: number; y: number; w: number; h: number },
-  large: boolean,
-): void {
-  const shortYear = `'${year.slice(-2)}`;
-  const rawMax = Math.max(...mode.values.map((m) => m.value), 1);
-  const maxY = niceAxisMax(rawMax);
-  const tickCount = 3;
-  const labelW = large ? 54 : 40;
-  const cx = rect.x + labelW;
-  const cy = rect.y;
-  const cw = rect.w - labelW - 6;
-  const ch = rect.h;
-
-  for (let i = 0; i <= tickCount; i += 1) {
-    const val = (maxY * i) / tickCount;
-    const y = cy + ch - (i / tickCount) * ch;
-    ctx.strokeStyle = i === 0 ? INK : "rgba(10,10,10,0.16)";
-    ctx.lineWidth = i === 0 ? 1.5 : 1;
-    ctx.beginPath();
-    ctx.moveTo(cx, y + 0.5);
-    ctx.lineTo(cx + cw, y + 0.5);
-    ctx.stroke();
-    line(ctx, mode.format(Math.round(val)), cx - 10, y + 3.5, {
-      size: large ? 11.5 : 10,
-      weight: 600,
-      color: "#524E45",
-      mono: true,
-      right: true,
-    });
-  }
-
-  const n = mode.values.length;
-  const peakVal = Math.max(...mode.values.map((m) => m.value));
-  let peakIdx = -1;
-  for (let i = mode.values.length - 1; i >= 0; i -= 1) {
-    if (mode.values[i]!.value === peakVal && peakVal > 0) { peakIdx = i; break; }
-  }
-  const slotW = cw / Math.max(n, 1);
-  const barW = Math.min(large ? 96 : 72, Math.max(14, slotW * 0.56));
-  const compactLabels = n > 6;
-
-  mode.values.forEach((m, i) => {
-    const center = cx + slotW * (i + 0.5);
-    const bh = m.value > 0 ? Math.max(3, (m.value / maxY) * ch) : 0;
-    const by = cy + ch - bh;
-    const isPeak = i === peakIdx;
-
-    if (bh > 0) {
-      ctx.fillStyle = isPeak ? LIME : INK;
-      ctx.fillRect(center - barW / 2, by, barW, bh);
-      if (isPeak) {
-        ctx.strokeStyle = INK;
-        ctx.lineWidth = 2;
-        ctx.strokeRect(center - barW / 2 + 1, by + 1, barW - 2, Math.max(1, bh - 2));
-      }
-      if (!compactLabels || isPeak || large) {
-        line(ctx, mode.format(m.value), center, by - (large ? 10 : 8), {
-          size: large ? 13 : compactLabels ? 10 : 12,
-          weight: 800,
-          color: INK,
-          mono: true,
-          center: true,
-          fit: slotW - 4,
-        });
-      }
-    }
-
-    const xLabel = compactLabels ? m.label : `${m.label} ${shortYear}`;
-    line(ctx, xLabel, center, cy + ch + (large ? 28 : 22), {
-      size: large ? 12 : compactLabels ? 9.5 : 11,
-      weight: 700,
-      color: isPeak ? INK : "#3B3831",
-      mono: true,
-      spacing: compactLabels ? 0.04 : 0.1,
-      center: true,
-      fit: slotW - 2,
-    });
-  });
-}
-
-/** Draws one of the 5 slides of the Yearly Swiss Annual Report story (slide 4 = Option 3 shareable poster). */
-function drawYearlyCard(
-  ctx: CanvasRenderingContext2D,
-  wrapped: Wrapped,
-  cloud: CanvasImageSource,
-  state?: WrappedCardState,
-): void {
-  const { width, height } = WRAPPED_CARD;
-  const PAD_OUT = 20;
-  const INNER_W = width - 2 * PAD_OUT;
-  const INNER_H = height - 2 * PAD_OUT;
-  const slide = Math.max(0, Math.min(YEARLY_SUMMARY_SLIDE, state?.slide ?? YEARLY_SUMMARY_SLIDE));
-  const chartModes = wrappedYearlyChartModes(wrapped);
-  const modeIdx = chartModes.length > 0 ? ((state?.chartMode ?? 0) % chartModes.length + chartModes.length) % chartModes.length : 0;
-  const activeChart = chartModes[modeIdx] ?? null;
-  const topList = yearlyTopModels(wrapped);
-  const [bragBig, bragSmall, bragSub] = yearlyBrag(wrapped);
-  const tokensText = yearlyTokensReadout(wrapped.tokens);
-  const timed = wrapped.hours > 0;
-  const streak = wrappedStreak(wrapped.days);
-
-  ctx.fillStyle = "#111111";
-  ctx.fillRect(0, 0, width, height);
-
-  // Slide 0 — Full-Bleed Electric Lime Agents Reveal
-  if (slide === 0) {
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(PAD_OUT, PAD_OUT, INNER_W, INNER_H);
-    ctx.clip();
-    ctx.fillStyle = LIME;
-    ctx.fillRect(PAD_OUT, PAD_OUT, INNER_W, INNER_H);
-    drawStoryBars(ctx, PAD_OUT + 40, PAD_OUT + 28, INNER_W - 80, YEARLY_SLIDE_COUNT, 1, INK);
-    line(ctx, `ANNUAL REPORT · ${wrapped.month}`, PAD_OUT + 40, PAD_OUT + 68, { size: 12, weight: 700, color: INK, mono: true, spacing: 0.22 });
-    line(ctx, "You started", PAD_OUT + 40, PAD_OUT + 158, { size: 34, weight: 700, color: INK, spacing: -0.03 });
-    line(ctx, count(wrapped.agents), PAD_OUT + 30, PAD_OUT + 324, { size: 184, weight: 800, color: INK, spacing: -0.065, fit: INNER_W - 260 });
-    line(ctx, `agents in ${wrapped.month}.`, PAD_OUT + 40, PAD_OUT + 382, { size: 36, weight: 700, color: INK, spacing: -0.03 });
-
-    const note = yearlySubagentNote(wrapped);
-    ctx.fillStyle = INK;
-    ctx.fillRect(PAD_OUT + 40, PAD_OUT + INNER_H - 102, 460, 56);
-    line(ctx, note, PAD_OUT + 62, PAD_OUT + INNER_H - 67, { size: 18, weight: 600, color: LIME, fit: 416 });
-
-    ctx.translate(PAD_OUT + INNER_W - 140, PAD_OUT + INNER_H - 120);
-    ctx.rotate((-14 * Math.PI) / 180);
-    ctx.drawImage(cloud, -175, -175, 350, 350);
-    ctx.restore();
-    return;
-  }
-
-  // Slide 1 — Full-Bleed Swiss Warm Cream Monthly X/Y Output Chart
-  if (slide === 1) {
-    ctx.fillStyle = CREAM;
-    ctx.fillRect(PAD_OUT, PAD_OUT, INNER_W, INNER_H);
-    drawStoryBars(ctx, PAD_OUT + 40, PAD_OUT + 28, INNER_W - 80, YEARLY_SLIDE_COUNT, 2, INK);
-    line(ctx, activeChart ? activeChart.heading : "01 / MONTHLY OUTPUT", PAD_OUT + 40, PAD_OUT + 68, { size: 12, weight: 700, color: INK, mono: true, spacing: 0.2 });
-
-    if (activeChart) {
-      line(ctx, `${activeChart.format(activeChart.total)} ${activeChart.unit}`, PAD_OUT + 40, PAD_OUT + 130, {
-        size: 58,
-        weight: 800,
-        color: INK,
-        spacing: -0.05,
-        fit: 560,
-      });
-      if (tokensText) {
-        line(ctx, tokensText, PAD_OUT + INNER_W - 40, PAD_OUT + 122, { size: 13, weight: 700, color: "#4E4B43", mono: true, spacing: 0.1, right: true });
-      }
-      ctx.fillStyle = INK;
-      ctx.fillRect(PAD_OUT + 40, PAD_OUT + 154, INNER_W - 80, 2);
-      drawSwissXYChart(ctx, activeChart, wrapped.month, {
-        x: PAD_OUT + 40,
-        y: PAD_OUT + 200,
-        w: INNER_W - 80,
-        h: 310,
-      }, true);
-    } else {
-      line(ctx, `${count(wrapped.agents)} agents`, PAD_OUT + 40, PAD_OUT + 240, { size: 84, weight: 800, color: INK, spacing: -0.06 });
-      line(ctx, `Your ${wrapped.month} output in Cloudroom.`, PAD_OUT + 40, PAD_OUT + 292, { size: 24, weight: 600, color: "#4E4B43" });
-    }
-    return;
-  }
-
-  // Slide 2 — Full-Bleed Swiss Top 3 Models Podium
-  if (slide === 2) {
-    ctx.fillStyle = CREAM;
-    ctx.fillRect(PAD_OUT, PAD_OUT, INNER_W, INNER_H);
-    drawStoryBars(ctx, PAD_OUT + 40, PAD_OUT + 28, INNER_W - 80, YEARLY_SLIDE_COUNT, 3, INK);
-    line(ctx, "02 / TOP 3 MODELS", PAD_OUT + 40, PAD_OUT + 68, { size: 12, weight: 700, color: INK, mono: true, spacing: 0.2 });
-    line(ctx, topList[0] ? `${topList[0].name} led your year.` : "Your model lineup.", PAD_OUT + 40, PAD_OUT + 124, {
-      size: 46,
-      weight: 800,
-      color: INK,
-      spacing: -0.045,
-      fit: INNER_W - 80,
-    });
-    ctx.fillStyle = INK;
-    ctx.fillRect(PAD_OUT + 40, PAD_OUT + 148, INNER_W - 80, 2.5);
-
-    const rowW = INNER_W - 80;
-    topList.forEach((m, i) => {
-      const y = PAD_OUT + 218 + i * 94;
-      line(ctx, `#${i + 1}`, PAD_OUT + 40, y, { size: 22, weight: 800, color: INK, mono: true });
-      line(ctx, m.name, PAD_OUT + 96, y, { size: 34, weight: i === 0 ? 800 : 650, color: INK, spacing: -0.035, fit: rowW - 180 });
-      line(ctx, `${m.share}%`, PAD_OUT + 40 + rowW, y, { size: 26, weight: 800, color: INK, mono: true, right: true });
-      ctx.fillStyle = "rgba(10,10,10,0.12)";
-      ctx.fillRect(PAD_OUT + 40, y + 18, rowW, 14);
-      ctx.fillStyle = i === 0 ? INK : i === 1 ? "#423F37" : "#8B8576";
-      ctx.fillRect(PAD_OUT + 40, y + 18, (rowW * m.share) / 100, 14);
-      if (i === 0) {
-        ctx.fillStyle = LIME;
-        ctx.fillRect(PAD_OUT + 44, y + 21, 18, 8);
-      }
-    });
-
-    ctx.fillStyle = INK;
-    ctx.fillRect(PAD_OUT + 40, PAD_OUT + INNER_H - 86, rowW, 2);
-    const specs: [string, string][] = [
-      ["TOP HARNESS", wrapped.topHarness ?? "—"],
-      ["TOP SKILL", wrapped.topSkill ? `/${wrapped.topSkill}` : "—"],
-      ["PEAK HOUR", wrapped.peakHour !== null ? hourName(wrapped.peakHour) : "—"],
-    ];
-    specs.forEach(([lbl, val], idx) => {
-      const sx = PAD_OUT + 40 + idx * (rowW / 3);
-      line(ctx, lbl, sx, PAD_OUT + INNER_H - 58, { size: 10.5, weight: 700, color: "#524E45", mono: true, spacing: 0.14 });
-      line(ctx, val, sx, PAD_OUT + INNER_H - 30, { size: 22, weight: 800, color: INK, spacing: -0.025, fit: rowW / 3 - 24 });
-    });
-    return;
-  }
-
-  // Slide 3 — Full-Bleed Swiss Split: Rhythm & Standing Reveal
-  if (slide === 3) {
-    const half = Math.round(INNER_W * 0.5);
-    ctx.fillStyle = INK;
-    ctx.fillRect(PAD_OUT, PAD_OUT, half, INNER_H);
-    ctx.fillStyle = LIME;
-    ctx.fillRect(PAD_OUT + half, PAD_OUT, INNER_W - half, INNER_H);
-    drawStoryBars(ctx, PAD_OUT + 40, PAD_OUT + 28, INNER_W - 80, YEARLY_SLIDE_COUNT, 4, CREAM);
-
-    line(ctx, "03 / RHYTHM", PAD_OUT + 40, PAD_OUT + 78, { size: 12, weight: 700, color: GRAY, mono: true, spacing: 0.2 });
-    line(ctx, String(streak), PAD_OUT + 34, PAD_OUT + 236, { size: 132, weight: 800, color: LIME, spacing: -0.065, fit: half - 76 });
-    line(ctx, "DAY LONGEST STREAK", PAD_OUT + 40, PAD_OUT + 272, { size: 13, weight: 700, color: CREAM, mono: true, spacing: 0.16 });
-    ctx.fillStyle = "#2A2A2A";
-    ctx.fillRect(PAD_OUT + 40, PAD_OUT + 314, half - 80, 1.5);
-    line(ctx, count(timed ? wrapped.hours : wrapped.prompts), PAD_OUT + 34, PAD_OUT + 454, { size: 112, weight: 800, color: CREAM, spacing: -0.06, fit: half - 76 });
-    line(ctx, timed ? "HOURS IN CLOUDROOM" : "PROMPTS SENT", PAD_OUT + 40, PAD_OUT + 490, { size: 13, weight: 700, color: GRAY, mono: true, spacing: 0.16 });
-
-    const rx = PAD_OUT + half + 40;
-    const rw = INNER_W - half - 80;
-    line(ctx, "04 / STANDING", rx, PAD_OUT + 78, { size: 12, weight: 700, color: INK, mono: true, spacing: 0.2 });
-    line(ctx, bragBig, rx - 4, PAD_OUT + 296, { size: 126, weight: 800, color: INK, spacing: -0.065, fit: rw });
-    line(ctx, bragSmall, rx, PAD_OUT + 348, { size: 28, weight: 700, color: INK, spacing: -0.03 });
-    ctx.fillStyle = INK;
-    ctx.fillRect(rx, PAD_OUT + 392, rw, 2);
-    line(ctx, bragSub, rx, PAD_OUT + 424, { size: 12, weight: 700, color: INK, mono: true, spacing: 0.12, fit: rw });
-    return;
-  }
-
-  // Slide 4 — Option 3: Swiss Annual Report Poster (The 16:9 Shareable Card)
-  const SPINE_W = 376;
-  const SHEET_X = PAD_OUT + SPINE_W;
-  const SHEET_W = INNER_W - SPINE_W;
-  const TOP_H = 310;
-
-  // Left Full-Height Electric Lime Spine
+const SHADE = "rgba(38,48,0,0.35)";
+/** Draws with a soft paper shadow. */
+function raised(ctx: CanvasRenderingContext2D, blur: number, down: number, draw: () => void): void {
   ctx.save();
-  ctx.beginPath();
-  ctx.rect(PAD_OUT, PAD_OUT, SPINE_W, INNER_H);
-  ctx.clip();
-  ctx.fillStyle = LIME;
-  ctx.fillRect(PAD_OUT, PAD_OUT, SPINE_W, INNER_H);
-
-  drawStoryBars(ctx, PAD_OUT + 26, PAD_OUT + 22, SPINE_W - 52, YEARLY_SLIDE_COUNT, YEARLY_SLIDE_COUNT, INK);
-  line(ctx, `ANNUAL REPORT · ${wrapped.month}`, PAD_OUT + 26, PAD_OUT + 54, { size: 11, weight: 600, color: INK, mono: true, spacing: 0.2 });
-
-  line(ctx, "You started", PAD_OUT + 26, PAD_OUT + 120, { size: 25, weight: 700, color: INK, spacing: -0.03 });
-  line(ctx, count(wrapped.agents), PAD_OUT + 20, PAD_OUT + 220, { size: 108, weight: 800, color: INK, spacing: -0.065, fit: SPINE_W - 44 });
-  line(ctx, `agents in ${wrapped.month}.`, PAD_OUT + 26, PAD_OUT + 272, { size: 25, weight: 700, color: INK, spacing: -0.03 });
-
-  ctx.fillStyle = INK;
-  ctx.fillRect(PAD_OUT + 26, PAD_OUT + 298, SPINE_W - 52, 2);
-
-  line(ctx, String(streak), PAD_OUT + 24, PAD_OUT + 362, { size: 54, weight: 800, color: INK, spacing: -0.06, fit: 145 });
-  line(ctx, "DAY STREAK", PAD_OUT + 26, PAD_OUT + 382, { size: 10.5, weight: 700, color: INK, mono: true, spacing: 0.14 });
-
-  line(ctx, count(timed ? wrapped.hours : wrapped.prompts), PAD_OUT + 190, PAD_OUT + 362, { size: 54, weight: 800, color: INK, spacing: -0.06, fit: 158 });
-  line(ctx, timed ? "HOURS IN APP" : "PROMPTS", PAD_OUT + 192, PAD_OUT + 382, { size: 10.5, weight: 700, color: INK, mono: true, spacing: 0.14 });
-
-  const note = yearlySubagentNote(wrapped);
-  ctx.font = `600 14px ${SANS}`;
-  ctx.letterSpacing = "0px";
-  const noteLines = wrap(ctx, note, 198 - 26);
-  const boxH = 24 + noteLines.length * 19;
-  ctx.fillStyle = INK;
-  ctx.fillRect(PAD_OUT + 26, PAD_OUT + INNER_H - 26 - boxH, 198, boxH);
-  noteLines.forEach((t, r) => line(ctx, t, PAD_OUT + 39, PAD_OUT + INNER_H - 26 - boxH + 26 + r * 19, { size: 14, weight: 500, color: LIME }));
-
-  ctx.translate(PAD_OUT + SPINE_W + 52 - 102, PAD_OUT + INNER_H + 28 - 102);
-  ctx.rotate((-14 * Math.PI) / 180);
-  ctx.drawImage(cloud, -102, -102, 204, 204);
+  shadow(ctx, SHADE, blur, 0, down);
+  draw();
   ctx.restore();
-
-  // Right Swiss Print Sheet (Warm Cream + 2.5px Black Dividers)
-  ctx.fillStyle = CREAM;
-  ctx.fillRect(SHEET_X, PAD_OUT, SHEET_W, INNER_H);
-
-  const SPLIT_X = SHEET_X + Math.round(SHEET_W * 0.54);
-  ctx.fillStyle = INK;
-  ctx.fillRect(SHEET_X, PAD_OUT, 2.5, INNER_H);
-  ctx.fillRect(SHEET_X, PAD_OUT + TOP_H, SHEET_W, 2.5);
-  ctx.fillRect(SPLIT_X, PAD_OUT + TOP_H, 2.5, INNER_H - TOP_H);
-
-  // Top-Right Cell — Monthly Commits & Output X/Y Column Chart
-  const tx = SHEET_X + 28;
-  const tw = SHEET_W - 56;
-  if (state?.chartHover && chartModes.length > 1) {
-    ctx.fillStyle = "rgba(10,10,10,0.035)";
-    ctx.fillRect(SHEET_X + 2.5, PAD_OUT, SHEET_W - 2.5, TOP_H);
-  }
-  line(ctx, activeChart ? activeChart.heading : "01 / MONTHLY COMMITS & OUTPUT", tx, PAD_OUT + 36, {
-    size: 11,
-    weight: 700,
-    color: INK,
-    mono: true,
-    spacing: 0.16,
-  });
-  if (state?.chartHover && chartModes.length > 1) {
-    line(ctx, "CLICK TO SWITCH ↻", tx + tw, PAD_OUT + 36, { size: 9.5, weight: 700, color: "#524E45", mono: true, spacing: 0.1, right: true });
-  }
-  if (activeChart) {
-    line(ctx, `${activeChart.format(activeChart.total)} ${activeChart.unit}`, tx, PAD_OUT + 74, {
-      size: 34,
-      weight: 800,
-      color: INK,
-      spacing: -0.045,
-      fit: 310,
-    });
-    if (tokensText) {
-      line(ctx, tokensText, tx + tw, PAD_OUT + 70, {
-        size: 11,
-        weight: 600,
-        color: "#524E45",
-        mono: true,
-        spacing: 0.08,
-        right: true,
-        fit: tw - 320,
-      });
-    }
-    drawSwissXYChart(ctx, activeChart, wrapped.month, {
-      x: tx,
-      y: PAD_OUT + 104,
-      w: tw,
-      h: 160,
-    }, false);
-  }
-
-  // Bottom-Left Cell — Top 3 Models + Specs
-  const blX = SHEET_X + 28;
-  const blY = PAD_OUT + TOP_H;
-  const blW = SPLIT_X - SHEET_X - 54;
-  line(ctx, "02 / TOP 3 MODELS", blX, blY + 34, { size: 11, weight: 700, color: INK, mono: true, spacing: 0.16 });
-
-  topList.forEach((m, i) => {
-    const y = blY + 68 + i * 50;
-    line(ctx, `#${i + 1}`, blX, y, { size: 13, weight: 800, color: INK, mono: true });
-    line(ctx, m.name, blX + 28, y, { size: 19, weight: i === 0 ? 800 : 650, color: INK, spacing: -0.03, fit: blW - 84 });
-    line(ctx, `${m.share}%`, blX + blW, y, { size: 13.5, weight: 700, color: INK, mono: true, right: true });
-    ctx.fillStyle = "rgba(10,10,10,0.12)";
-    ctx.fillRect(blX, y + 10, blW, 8);
-    ctx.fillStyle = i === 0 ? INK : i === 1 ? "#423F37" : "#8B8576";
-    ctx.fillRect(blX, y + 10, (blW * m.share) / 100, 8);
-    if (i === 0) {
-      ctx.fillStyle = LIME;
-      ctx.fillRect(blX + 2, y + 12, 10, 4);
-    }
-  });
-
-  ctx.fillStyle = "rgba(10,10,10,0.22)";
-  ctx.fillRect(blX, PAD_OUT + INNER_H - 46, blW, 1);
-  const specLine = [
-    wrapped.topHarness?.toUpperCase(),
-    wrapped.topSkill ? `/${wrapped.topSkill.toUpperCase()}` : null,
-    wrapped.peakHour !== null ? hourName(wrapped.peakHour) : null,
-  ].filter(Boolean).join("  ·  ");
-  if (specLine) {
-    line(ctx, specLine, blX, PAD_OUT + INNER_H - 22, {
-      size: 10,
-      weight: 600,
-      color: "#4B4840",
-      mono: true,
-      spacing: 0.08,
-      fit: blW,
-    });
-  }
-
-  // Bottom-Right Cell — Brag Box + Wordmark Stamp
-  const brX = SPLIT_X + 24;
-  const brW = SHEET_X + SHEET_W - SPLIT_X - 48;
-  line(ctx, "03 / STANDING", brX, blY + 34, { size: 11, weight: 700, color: INK, mono: true, spacing: 0.16 });
-
-  const boxY = blY + 52;
-  const boxH2 = 148;
-  ctx.fillStyle = INK;
-  ctx.fillRect(brX, boxY, brW, boxH2);
-  line(ctx, bragBig, brX + 18, boxY + 74, { size: 58, weight: 800, color: LIME, spacing: -0.06, fit: brW - 34 });
-  line(ctx, bragSmall, brX + 20, boxY + 104, { size: 15, weight: 500, color: CREAM });
-  line(ctx, bragSub, brX + 20, boxY + 130, { size: 9.5, weight: 600, color: GRAY, mono: true, spacing: 0.1, fit: brW - 36 });
-
-  drawWordmark(ctx, cloud, brX, PAD_OUT + INNER_H - 22, brX + brW, INK);
 }
 
-/** Draws the card for one month (triptych) or full year (Option 3 Swiss Annual Report story). Load fonts and cloud image first. */
+/** The mascot as a sticker standing on (x, y): a soft shadow, then a white rim from shadows all around it. */
+function sticker(ctx: CanvasRenderingContext2D, cloud: CanvasImageSource, x: number, y: number, width: number): void {
+  const k = width / 205, mascot = () => ctx.drawImage(cloud, -114 * k, -182 * k, 227 * k, 227 * k);
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(0.02);
+  shadow(ctx, "rgba(38,48,0,0.5)", 20 * k, 0, 9 * k);
+  mascot();
+  for (let turn = 0; turn < 32; turn += 1) {
+    shadow(ctx, PAPER, 0, Math.cos((turn * Math.PI) / 16) * 8.4 * k, Math.sin((turn * Math.PI) / 16) * 8.4 * k);
+    mascot();
+  }
+  ctx.restore();
+}
+
+/** A black strip centered on x, with one or more "number words" pairs. */
+function plaque(ctx: CanvasRenderingContext2D, x: number, y: number, parts: [string, string][]): void {
+  if (parts.length === 0) return;
+  const widths = parts.map(([big, rest]) => [measure(ctx, big, 21, 800, -0.02) + 9, measure(ctx, rest, 16, 600, -0.01)] as const);
+  const width = widths.reduce((sum, [a, b]) => sum + a + b, 36 + 24 * (parts.length - 1)), fit = Math.min(1, 720 / width);
+  ctx.save();
+  ctx.translate(x - (width * fit) / 2, y);
+  ctx.scale(fit, fit);
+  raised(ctx, 14, 6, () => { ctx.fillStyle = INK; ctx.fillRect(0, 0, width, 42); });
+  let at = 18;
+  parts.forEach(([big, rest], i) => {
+    if (i > 0) { ctx.fillStyle = "#55554c"; ctx.fillRect(at - 13, 12, 1.5, 18); }
+    line(ctx, big, at, 28.5, { size: 21, weight: 800, color: LIME, spacing: -0.02 });
+    line(ctx, rest, at + widths[i]![0], 27.5, { size: 16, weight: 600, color: CREAM, spacing: -0.01 });
+    at += widths[i]![0] + widths[i]![1] + 24;
+  });
+  ctx.restore();
+}
+
+function yearlyMark(ctx: CanvasRenderingContext2D, cloud: CanvasImageSource, right: number, y: number): void {
+  const style = { size: 13, weight: 650, color: INK, spacing: -0.01 }, left = right - measure(ctx, "cloudroom.dev/wrapped", 13, 650, -0.01);
+  line(ctx, "cloudroom.dev/wrapped", left, y, style);
+  ctx.fillStyle = LIME;
+  ctx.fillRect(left - 25, y - 14, 18, 18);
+  ctx.drawImage(cloud, left - 24, y - 13, 16, 16);
+}
+
+/** "You started 24,453 agents in 2026." The last line starts after the comma, so the two never touch. */
+function yearlyAgents(ctx: CanvasRenderingContext2D, wrapped: Wrapped, box: { size: number; fit: number; small: number; base: number; left?: number }): { left: number; right: number; top: number } {
+  const label = count(wrapped.agents), full = measure(ctx, label, box.size, 850, -0.058);
+  const size = box.size * Math.min(1, box.fit / full), wide = full * (size / box.size), left = box.left ?? 556 - wide / 2, top = box.base - size * 0.727;
+  const small = { size: box.small, weight: 800, color: INK, spacing: -0.04 }, tail = `agents in ${wrapped.month}.`, comma = label.lastIndexOf(",");
+  raised(ctx, 7, 3, () => {
+    line(ctx, "You started", box.left === undefined ? Math.max(316, Math.min(left + 14, 332)) : left + 8, top - 20, small);
+    line(ctx, label, left, box.base, { size, weight: 850, color: INK, spacing: -0.058 });
+    const y = box.base + box.small * 1.33;
+    if (comma >= 0) line(ctx, tail, left + measure(ctx, label.slice(0, comma + 1), size, 850, -0.058) + 18, y, small);
+    else if (box.left === undefined) line(ctx, tail, 562, y, { ...small, center: true });
+    else line(ctx, tail, left + 8, y, small);
+  });
+  return { left, right: left + wide, top };
+}
+
+function yearlyNote(wrapped: Wrapped): [string, string] {
+  if (wrapped.subagents > 0) return [count(wrapped.subagents), wrapped.subagents === 1 ? "was started by another agent." : "were started by other agents."];
+  if (wrapped.cloud > 0) return [count(wrapped.cloud), "ran in the cloud."];
+  // Not the prompts: without a rank or cloud agents, the last slide already shows them.
+  const active = wrapped.days.filter((day) => day > 0).length;
+  return [count(active), active === 1 ? "active day." : "active days."];
+}
+const yearlyTokens = (wrapped: Wrapped) => wrapped.tokens ? wrapped.tokens.written + wrapped.tokens.read + wrapped.tokens.cached : 0;
+const monthTitle = (label: string) => label[0] + label.slice(1).toLowerCase();
+
+/** One month's bar standing on `base`: the best month is white or lime paper with a black edge. */
+function yearlyBar(ctx: CanvasRenderingContext2D, x: number, y: number, width: number, height: number, best: string | null, edge: number): void {
+  ctx.fillStyle = best ?? INK;
+  ctx.fillRect(x, y, width, height);
+  if (!best) return;
+  ctx.strokeStyle = INK;
+  ctx.lineWidth = edge;
+  ctx.strokeRect(x + edge / 2, y + edge / 2, width - edge, height - edge);
+}
+
+/** Draws one of the 5 slides of the Yearly story (David, 2027-01-01) on its cut-paper picture. */
+function drawYearlyCard(ctx: CanvasRenderingContext2D, wrapped: Wrapped, cloud: CanvasImageSource, state?: WrappedCardState): void {
+  const { width, height } = WRAPPED_CARD;
+  const slide = Math.max(0, Math.min(YEARLY_SUMMARY_SLIDE, state?.slide ?? YEARLY_SUMMARY_SLIDE));
+  if (state?.paper) ctx.drawImage(state.paper, 0, 0, width, height);
+  const chartModes = wrappedYearlyChartModes(wrapped), chart = chartModes[(state?.chartMode ?? 0) % Math.max(1, chartModes.length)];
+  const bars = chart?.values ?? [], most = Math.max(1, ...bars.map((bar) => bar.value)), best = bars.findLastIndex((bar) => bar.value === most);
+  const models = yearlyTopModels(wrapped), streak = wrappedStreak(wrapped.days), tokens = yearlyTokens(wrapped);
+  const days = streak === 1 ? "day in a row" : "days in a row", [time, timeUnit] = wrapped.hours > 0 ? [wrapped.hours, wrapped.hours === 1 ? "hour" : "hours"] : [wrapped.prompts, "prompts"];
+  const [bragLead, bragBig, bragSmall] = yearlyBrag(wrapped);
+
+  // Slide 0 — Agents
+  if (slide === 0) {
+    const { left, right, top } = yearlyAgents(ctx, wrapped, { size: 188, fit: 604, small: 42, base: 448 });
+    sticker(ctx, cloud, Math.max(Math.max(316, Math.min(left + 14, 332)) + 350, right - 164), top + 1, 205);
+    plaque(ctx, 560, 566, [yearlyNote(wrapped)]);
+    return;
+  }
+
+  // Slide 1 — Months
+  if (slide === 1) {
+    const [lead, unit] = chart?.id === "commits" ? ["You shipped", `${chart.unit}.`] : chart?.id === "written" ? ["Your agents wrote", "tokens."] : ["You started", "agents."];
+    const total = chart ? chart.format(chart.total) : count(wrapped.agents), small = { size: 42, weight: 800, color: INK, spacing: -0.04 };
+    raised(ctx, 7, 3, () => {
+      line(ctx, lead, 196, 136, small);
+      line(ctx, total, 190, 222, { size: 96, weight: 850, color: INK, spacing: -0.058 });
+      line(ctx, unit, 212 + measure(ctx, total, 96, 850, -0.058), 222, small);
+    });
+    const slot = Math.min(770 / 4, 730 / bars.length), start = 560 - (slot * bars.length) / 2, barW = Math.min(132, slot * 0.68), wide = barW > 80;
+    bars.forEach((bar, i) => {
+      // True to scale from zero, so a month with nothing has no bar. What doesn't fit inside a bar stands on top of it.
+      const tall = (bar.value / most) * (wide ? 233 : 183), x = start + slot * (i + 0.5), top = 543 - tall, white = i === best;
+      const named = tall > 40, inside = wide && tall > 90;
+      if (bar.value > 0) {
+        raised(ctx, 12, 5, () => yearlyBar(ctx, x - barW / 2, top, barW, tall, white ? PAPER : null, 7));
+        line(ctx, chart!.format(bar.value), x, inside ? top + 44 : named ? top - 11 : top - 35, { size: wide ? 27 : 20, weight: 850, color: inside && !white ? LIME : INK, spacing: -0.04, center: true, fit: inside ? barW - 20 : slot - 6 });
+      }
+      line(ctx, monthTitle(bar.label), x, named ? 522 : top - 11, { size: wide ? 20 : 14, weight: 750, color: named && !white ? CREAM : INK, spacing: -0.01, center: true, fit: barW - 14 });
+      if (white) sticker(ctx, cloud, x, inside ? top + 1 : top - 34, inside ? 108 : 84);
+    });
+    plaque(ctx, 560, 568, tokens > 0 ? [...(wrapped.tokens!.written > 0 ? [[shortNumber(wrapped.tokens!.written), "tokens written"] as [string, string]] : []), [shortNumber(tokens), "tokens in total"]] : [[count(wrapped.prompts), "prompts sent"]]);
+    yearlyMark(ctx, cloud, 1092, 612);
+    return;
+  }
+
+  // Slide 2 — Models, on a podium
+  if (slide === 2) {
+    raised(ctx, 7, 3, () => {
+      line(ctx, models[0]?.name ?? `Your ${wrapped.month}`, 560, 118, { size: 60, weight: 850, color: INK, spacing: -0.052, center: true, fit: 600 });
+      line(ctx, models[0] ? "led your year." : "in Cloudroom.", 560, 162, { size: 36, weight: 800, color: INK, spacing: -0.04, center: true });
+    });
+    models.forEach((model, i) => {
+      const x = [560, 340, 780][i]!, top = [304, 350, 382][i]!;
+      raised(ctx, 16, 6, () => yearlyBar(ctx, x - 109, top, 218, 543 - top, i === 0 ? null : PAPER, 7));
+      line(ctx, `${model.share}%`, x, top + (i ? 74 : 86), { size: i ? 50 : 64, weight: 850, color: i ? INK : LIME, spacing: -0.055, center: true });
+      line(ctx, model.name, x, top + (i ? 104 : 118), { size: 20, weight: 700, color: i ? INK : CREAM, spacing: -0.02, center: true, fit: 184 });
+      sticker(ctx, cloud, x, top + 1, [140, 104, 92][i]!);
+    });
+    if (models[0]) {
+      ctx.beginPath();
+      [[554, 216], [550, 188], [564, 200], [574, 181], [584, 200], [598, 188], [594, 216]].forEach(([x, y]) => ctx.lineTo(x!, y!));
+      ctx.closePath();
+      ctx.fillStyle = LIME;
+      ctx.fill();
+      ctx.strokeStyle = INK;
+      ctx.lineWidth = 4;
+      ctx.lineJoin = "round";
+      ctx.stroke();
+    }
+    const specs: [string | null, string][] = [[wrapped.topHarness, "top harness"], [wrapped.topSkill && `/${wrapped.topSkill}`, "top skill"], [wrapped.peakHour === null ? null : hourName(wrapped.peakHour), "peak hour"]];
+    plaque(ctx, 560, 568, specs.filter((spec): spec is [string, string] => Boolean(spec[0])));
+    yearlyMark(ctx, cloud, 1092, 612);
+    return;
+  }
+
+  // Slide 3 — Streak and rank
+  if (slide === 3) {
+    line(ctx, "You showed up", 338, 281, { size: 29, weight: 800, color: CREAM, spacing: -0.035, center: true });
+    line(ctx, String(streak), 288, 414, { size: 164, weight: 850, color: LIME, spacing: -0.06, center: true, fit: 380 });
+    line(ctx, `${days}.`, 288, 456, { size: 32, weight: 800, color: CREAM, spacing: -0.035, center: true });
+    raised(ctx, 7, 3, () => {
+      line(ctx, bragLead, 672, 296, { size: 29, weight: 800, color: INK, spacing: -0.035, fit: 176 });
+      line(ctx, bragBig, 832, 412, { size: 116, weight: 850, color: INK, spacing: -0.06, center: true, fit: 440 });
+      line(ctx, `${bragSmall}.`, 832, 466, { size: 28, weight: 800, color: INK, spacing: -0.035, center: true });
+    });
+    sticker(ctx, cloud, 921, 327, 122);
+    plaque(ctx, 288, 540, [[count(time), `${timeUnit} in Cloudroom`]]);
+    plaque(ctx, 832, 540, [[count(wrapped.agents), `agents in ${wrapped.month}`]]);
+    yearlyMark(ctx, cloud, 1092, 612);
+    return;
+  }
+
+  // Slide 4 — Every number on one card
+  const { top } = yearlyAgents(ctx, wrapped, { size: 158, fit: 432, small: 34, base: 392, left: 32 });
+  sticker(ctx, cloud, 372, top + 1, 150);
+  plaque(ctx, 236, 568, [yearlyNote(wrapped)]);
+  const card = (x: number, y: number, w: number, h: number, fill: string) => raised(ctx, 16, 6, () => { ctx.fillStyle = fill; ctx.fillRect(x, y, w, h); });
+  const { x, y, width: cardW } = CHART_CARD, right = x + cardW;
+
+  card(x, y, cardW, CHART_CARD.height, PAPER);
+  if (chart) {
+    const total = chart.format(chart.total), hover = state?.chartHover && chartModes.length > 1;
+    line(ctx, total, x + 20, 80, { size: 38, weight: 850, color: INK, spacing: -0.05 });
+    line(ctx, chart.id === "written" ? "tokens written" : chart.unit, x + 28 + measure(ctx, total, 38, 850, -0.05), 80, { size: 19, weight: 700, color: INK, spacing: -0.02 });
+    if (hover || tokens > 0) line(ctx, hover ? "Click to switch ↻" : `${shortNumber(tokens)} tokens`, right - 20, 79, { size: 17, weight: 650, color: "#4f5a24", spacing: -0.01, right: true });
+    const slot = (cardW - 40) / bars.length, barW = Math.min(82, slot * 0.72);
+    bars.forEach((bar, i) => {
+      const tall = (bar.value / most) * 88, center = x + 20 + slot * (i + 0.5);
+      if (bar.value > 0) {
+        yearlyBar(ctx, center - barW / 2, 216 - Math.max(4, tall), barW, Math.max(4, tall), i === best ? LIME : null, 3.5);
+        line(ctx, chart.format(bar.value), center, 210 - Math.max(4, tall), { size: 14, weight: 800, color: INK, spacing: -0.02, center: true, fit: slot - 3 });
+      }
+      line(ctx, monthTitle(bar.label), center, 234, { size: 13, weight: 700, color: INK, center: true });
+    });
+  }
+
+  card(x, 262, cardW, 158, PAPER);
+  line(ctx, "Top models", x + 20, 291, { size: 17, weight: 800, color: INK, spacing: -0.02 });
+  models.forEach((model, i) => {
+    const rowY = 316 + i * 36, barW = (190 * model.share) / 100;
+    line(ctx, model.name, x + 20, rowY + 5, { size: 18, weight: i ? 650 : 800, color: INK, spacing: -0.025, fit: 180 });
+    ctx.fillStyle = "#E9E2CD";
+    ctx.fillRect(x + 212, rowY - 7, 190, 13);
+    yearlyBar(ctx, x + 212, rowY - 7, barW, 13, i ? null : LIME, 2.5);
+    line(ctx, `${model.share}%`, right - 20, rowY + 5.5, { size: 18, weight: 800, color: INK, spacing: -0.02, right: true });
+  });
+
+  const stat = (left: number, w: number, big: string, small: string, dark = false) => {
+    card(left, 436, w, 116, dark ? INK : PAPER);
+    line(ctx, big, left + w / 2, 503, { size: 52, weight: 850, color: dark ? LIME : INK, spacing: -0.055, center: true, fit: w - 24 });
+    line(ctx, small, left + w / 2, 530, { size: 15, weight: 700, color: dark ? CREAM : INK, spacing: -0.01, center: true });
+  };
+  stat(x, 122, String(streak), days);
+  stat(x + 136, 122, count(time), timeUnit);
+  stat(x + 272, 208, bragBig, bragSmall, true);
+  yearlyMark(ctx, cloud, right, 594);
+}
+
+/** Draws the card for one month (triptych) or one slide of a full year. Load fonts and cloud image first. */
 export function drawWrappedCard(
   canvas: HTMLCanvasElement,
   wrapped: Wrapped,

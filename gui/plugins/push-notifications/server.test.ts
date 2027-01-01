@@ -138,6 +138,7 @@ describe("push-notifications server", () => {
             id: expect.any(String),
             title: "Release",
             body: "Ship to staging or production?",
+            kind: "question",
             threadId: thread.id,
             channels: ["web", "desktop"],
           },

@@ -16,6 +16,9 @@ export const stateSchema = z.object({
   recheck_ms: z.number().int().positive(),
   // How often coming back to the app may check for invites before the next poll.
   focus_ms: z.number().int().positive().default(10 * 60_000),
+  // How long the lock keeps the website's `shareable` answer for a thread (#5545). Older websites send none:
+  // they can't answer, so the button shows as before.
+  shareable_ms: z.number().int().positive().optional(),
 });
 export type SharesState = z.infer<typeof stateSchema>;
 export type Invite = SharesState["invites"][number];

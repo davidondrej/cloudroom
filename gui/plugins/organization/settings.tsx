@@ -61,7 +61,7 @@ function Leave({ name, busy, leave }: { name: string; busy: boolean; leave: () =
   );
 }
 
-function Section({ title, count, action, children }: { title: ReactNode; count?: number; action?: ReactNode; children: ReactNode }) {
+export function Section({ title, count, action, children }: { title: ReactNode; count?: number; action?: ReactNode; children: ReactNode }) {
   return (
     <section className="flex min-w-0 flex-col gap-2">
       <header className="flex h-7 items-center gap-2">
@@ -157,7 +157,7 @@ const same = (repo: string) => (each: string) => each.toLowerCase() === repo.toL
 type Github = { login: string | null; repos: string[]; pushed?: Record<string, number> };
 /** The account's GitHub repos: the picker's list, GitHub's casing for a saved repo, and a reload once GitHub is connected. */
 type GithubRepos = { list: Github | null; named: (repo: string) => string; reload: () => void };
-const ago = (time: number) => {
+export const ago = (time: number) => {
   const minutes = Math.max(1, Math.round((Date.now() - time) / 60_000));
   return minutes < 60 ? `${minutes}m ago` : minutes < 1440 ? `${Math.round(minutes / 60)}h ago` : `${Math.round(minutes / 1440)}d ago`;
 };
@@ -332,7 +332,7 @@ function Permissions({ org, busy, change }: { org: Org; busy: boolean; change: C
       <ul className="divide-y divide-border">
         {pick("Who edits the system prompt", "Who can change the team and repo system prompts.", org.rules_editors, [["admins", "Admins"], ["everyone", "Everyone"]], (rulesEditors) => save({ rulesEditors }))}
         {pick("What members see", "Which teammates' Cloud threads members can open. Only threads in team repos count.", org.member_view, [["shared", "What owners share"], ["all", "Everything"], ["none", "Nothing"]], (memberView) => save({ memberView }))}
-        {pick("What admins see", "Which teammates' Cloud threads admins can open. Everything includes locked threads.", org.admin_view ? "all" : "same", [["same", "Same as members"], ["all", "Everything"]], (view) => save({ adminView: view === "all" }))}
+        {pick("What admins see", "Which teammates' Cloud threads admins can open. Everything includes hidden threads.", org.admin_view ? "all" : "same", [["same", "Same as members"], ["all", "Everything"]], (view) => save({ adminView: view === "all" }))}
       </ul>
     </Section>
   );
@@ -370,7 +370,7 @@ function SharingNote() {
           <li>Start a Cloud thread in a team repo. <mark className={mark}>Jev</mark> reads its first messages.</li>
           <li>Jev <mark className={mark}>shares it</mark> with your team, or keeps it private.</li>
         </ol>
-        <p className="mt-3.5 text-xs text-[#5a5a5a]">The lock button always wins. Local threads are never shared.</p>
+        <p className="mt-3.5 text-xs text-[#5a5a5a]">Hiding or showing a thread yourself always wins. Local threads are never shared.</p>
       </aside>
     </div>
   );

@@ -228,4 +228,35 @@ describe("index.html pre-paint script", () => {
     expect(dropped).toEqual(["cloudroom-assets"]);
     vi.unstubAllGlobals();
   });
+
+  it("catches failed asset script and stylesheet tags in capture phase", async () => {
+    let reloaded = Promise.withResolvers<void>();
+    const reload = vi.fn(() => reloaded.resolve());
+    vi.stubGlobal("location", { ...window.location, reload });
+    vi.stubGlobal("caches", undefined);
+    sessionStorage.clear();
+    runInlineScripts();
+
+    // Deferred module script failure still recovers after DOMContentLoaded while #root is empty.
+    document.dispatchEvent(new Event("DOMContentLoaded"));
+    const script = document.createElement("script");
+    script.src = `${window.location.origin}/assets/index-test.js`;
+    document.head.appendChild(script);
+    script.dispatchEvent(new Event("error", { bubbles: false }));
+    await reloaded.promise;
+    expect(reload).toHaveBeenCalledTimes(1);
+
+    // Failed main stylesheet recovers even after React mounted into #root.
+    sessionStorage.clear();
+    document.getElementById("root")!.append(document.createElement("div"));
+    reloaded = Promise.withResolvers<void>();
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = `${window.location.origin}/assets/index-test.css`;
+    document.head.appendChild(link);
+    link.dispatchEvent(new Event("error", { bubbles: false }));
+    await reloaded.promise;
+    expect(reload).toHaveBeenCalledTimes(2);
+    vi.unstubAllGlobals();
+  });
 });

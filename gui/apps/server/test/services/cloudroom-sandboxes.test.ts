@@ -6,16 +6,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
+import { macClis } from "../../src/services/cloudroom/clis.js";
 import { CloudroomError } from "../../src/services/cloudroom/client.js";
 import { capabilitiesSchema, mergeKnownHarnessModels } from "../../src/services/cloudroom/protocol.js";
-import { binding, command, saveStatus } from "../../src/services/cloudroom/store.js";
+import { binding, command, projectCopyProgress, saveProjectCopyProgress, saveStatus } from "../../src/services/cloudroom/store.js";
+import { cloudroomSystemPrompt } from "../../src/services/threads/custom-instructions.js";
 import { projectRecord } from "../../src/services/cloudroom/events.js";
 import { CloudChildren } from "../../src/services/cloudroom/children.js";
+import { CloudDelivery } from "../../src/services/cloudroom/delivery.js";
 import { setCopyLogins } from "../../src/services/cloudroom/sync.js";
 import { HELPER_NOT_STARTED } from "../../src/services/cloudroom/status-previews.js";
 import { macSkills, SandboxDirectory } from "../../src/services/cloudroom/sandboxes.js";
 import { copyRunning } from "../../src/services/cloudroom/project-copy.js";
-import { createTestAppHarness } from "../helpers/test-app.js";
+import { createTestAppHarness, withTestHarness } from "../helpers/test-app.js";
 import {
   reportQueuedCommandSuccess,
   waitForQueuedCommand,
@@ -23,7 +26,7 @@ import {
 import { DIRECTOR_PLUGIN_ID, PERSONAL_PROJECT_ID, turnScope } from "@cloudroom/domain";
 import { seedEnvironment, seedEvent, seedHostSession, seedProjectWithSource, seedThread, seedThreadRuntimeState, seedTurnStarted } from "../helpers/seed.js";
 import { setPluginAgentContributions } from "../../src/services/plugins/plugin-agent-contributions.js";
-import { cloudroomCommands, cloudroomThreads, createThread, getThread, setProjectGitRemoteUrlIfMissing, threads } from "@cloudroom/db";
+import { cloudroomCommands, cloudroomThreads, createRemoteProject, createThread, getThread, setProjectGitRemoteUrlIfMissing, threads } from "@cloudroom/db";
 import { eq } from "drizzle-orm";
 
 // The Cursor key check runs this computer's Cursor CLI, which rejects the tests' fake keys.
@@ -39,6 +42,49 @@ const waitFor = async (check: () => boolean, label: string, ms = 5_000) => {
   for (let i = 0; i < ms / 25 && !check(); i++) await new Promise(resolve => setTimeout(resolve, 25));
   if (!check()) throw new Error(`timed out: ${label}`);
 };
+
+it.skipIf(process.platform === "win32").each(["usr/local/bin", ".local/bin"])("installs hf with uv in %s (#5868)", async (bin) => {
+  const home = await mkdtemp(join(tmpdir(), "hf-setup-"));
+  const local = join(home, ".local/bin");
+  try {
+    await writeFile(join(home, "hf"), "#!/bin/sh\n", { mode: 0o755 });
+    vi.stubEnv("PATH", home);
+    const script = macClis().find(cli => cli.name === "hf")!.install;
+    await mkdir(local, { recursive: true });
+    await mkdir(join(home, "usr/local/bin"), { recursive: true });
+    await writeFile(join(home, bin, "uv"), '#!/bin/sh\necho "$*"\n/bin/cp "$0" "$HOME/.local/bin/hf"\n', { mode: 0o755 });
+    const env = { HOME: home, PATH: `${home}/usr/local/bin:${local}` };
+    expect(execFileSync("/bin/bash", ["-c", script], { env, encoding: "utf8" })).toBe("tool install -q huggingface_hub\n");
+  } finally { vi.unstubAllEnvs(); await rm(home, { recursive: true, force: true }); }
+});
+
+it("accepts Core harness IDs for Cloud spawns and rejects unknown providers (#3601)", async () => {
+  const harness = await createTestAppHarness();
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+  const service = cloudroom(harness.deps);
+  const website = createServer((_req, res) => res.end("{}"));
+  const delivery = vi.spyOn(CloudDelivery.prototype, "deliver").mockResolvedValue(undefined);
+  const spawn = (providerId: string) => harness.app.request("/api/v1/threads", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      origin: "cli", executionTarget: "cloud", projectId: project.id, requestId: "cloud-spawn",
+      providerId, model: "gemini-4-neon", environment: { type: "project-default" },
+      input: [{ type: "text", text: "Hello", mentions: [] }],
+    }),
+  });
+  try {
+    await service.configure(null, { id: "11111111-1111-4111-8111-111111111111", email: "sandbox@example.com" }, undefined, await listen(website), "a".repeat(64));
+    const created = await spawn("antigravity");
+    expect(created.status, await created.clone().text()).toBe(201);
+    const thread = await created.json();
+    expect(thread.providerId).toBe("acp-antigravity");
+    expect(await (await spawn("acp-antigravity")).json()).toMatchObject({ id: thread.id });
+    const refused = await spawn("local-only");
+    expect(refused.status).toBe(400);
+    expect(await refused.json()).toMatchObject({ code: "cloudroom_unsupported", message: expect.stringContaining("local-only") });
+  } finally { service.stop(); delivery.mockRestore(); website.close(); await harness.cleanup(); }
+});
 
 it("gives each cloud thread its own sandbox, wakes it only for work, and archives it through the website", async () => {
   const harness = await createTestAppHarness();
@@ -967,7 +1013,9 @@ it("sends a new thread's first message before its project copy starts, so a slow
 // killed branch switch ends as failed. A failed check or status write holds the first message until a retry marks it,
 // and one that keeps failing fails the start. A Personal child's folder comes from its session.
 it.each([
-  ["existing checkout", null], ["fresh clone", null], ["existing checkout", "index.lock"], ["existing checkout", "terminated"],
+  ["existing checkout", "plain missing base"], ["existing checkout", "detached missing base"], ["fresh clone", "remote base"], ["fresh clone", "tag missing base"], ["existing checkout", "deleted missing base"],
+  ["fresh clone", "missing base"], ["existing checkout", "missing base"], ["existing checkout", "leftover missing base"], ["fresh clone", "no remote"], ["existing checkout", "remote base"],
+  ["existing checkout", null], ["fresh clone", null], ["fresh clone", "room base"], ["existing checkout", "index.lock"], ["existing checkout", "terminated"],
   ["existing checkout", "checkout probe"], ["personal child", "checkout probe"], ["existing checkout", "status write"], ["existing checkout", "status write x3"],
   ["existing checkout", "agent branch"], ["existing checkout", "leftover branch"], ["existing checkout", "leftover tag"], ["child", null], ["child", "agent branch"], ["child", "leftover env"], ["fresh clone", "clone 504"], ["existing checkout", "branch dropped"], ["existing checkout", "workspace slow"], ["child", "workspace late"],
 ] as const)("`room-cli files wait` reads a new thread's %s as copying until its branch and files are ready (#816, fault: %s)", async (kind, fault) => {
@@ -979,7 +1027,17 @@ it.each([
   for (let i = 0; i < 20; i++) await writeFile(join(root, "seed", `file${i}.txt`), `${i}\n`);
   git(join(root, "seed"), "add", "-A"); git(join(root, "seed"), "commit", "-q", "-m", "Base");
   git(root, "clone", "-q", "--bare", "seed", origin);
-  if (kind !== "fresh clone") git(root, "clone", "-q", origin, folder);
+  if (fault === "plain missing base") await writeFile(join(folder, "local.txt"), "local");
+  else if (kind !== "fresh clone") git(root, "clone", "-q", origin, folder);
+  if (fault === "detached missing base") git(folder, "checkout", "-q", "--detach");
+  const missingBase = fault?.endsWith("missing base") || fault === "no remote";
+  const baseBranch = missingBase ? "unpublished" : fault === "room base" ? "room/other-1234" : fault === "leftover tag" || fault === "remote base" ? "origin/main" : undefined;
+  if (fault === "tag missing base") git(origin, "tag", "unpublished");
+  if (fault === "deleted missing base") git(folder, "checkout", "-qb", "unpublished");
+  if (fault === "room base") {
+    git(join(root, "seed"), "commit", "-q", "--allow-empty", "-m", "Other thread");
+    git(join(root, "seed"), "push", "-q", origin, `HEAD:refs/heads/${baseBranch}`);
+  }
   // A Cloud child in a sandbox of its own gets its parent's code, committed here, once its copy lands.
   const source = join(root, "parent");
   if (kind === "child") { git(root, "clone", "-q", origin, source); await writeFile(join(source, "file0.txt"), "parent\n"); git(source, "commit", "-qam", "Parent work"); }
@@ -1001,7 +1059,8 @@ it.each([
   const project = kind === "personal child" ? { id: PERSONAL_PROJECT_ID } : own;
   const parent = kind.endsWith("child") ? createThread(harness.deps.db, harness.deps.hub, { executionTarget: "cloud", projectId: project.id, providerId: "codex", status: "idle" }) : null;
   if (parent) harness.deps.db.insert(cloudroomThreads).values({ threadId: parent.id, coreUrl: `sandbox:${parent.id}`, sessionId: kind === "child" ? "cr_parent" : null, startRequestId: "parent", model: "test-model", reasoning: "medium" }).run();
-  setProjectGitRemoteUrlIfMissing(harness.db, harness.deps.hub, project.id, "https://github.com/example/project");
+  if (fault === "no remote") await writeFile(join(mac, "local.txt"), "local");
+  else setProjectGitRemoteUrlIfMissing(harness.db, harness.deps.hub, project.id, "https://github.com/example/project");
   const service = cloudroom(harness.deps);
   const marker = () => readFile(`${folder}.cloudroom-files`, "utf8").catch(() => null);
   const checkout = () => ({ branch: spawnSync("git", ["symbolic-ref", "--short", "HEAD"], { cwd: folder, encoding: "utf8" }).stdout.trim(), status: spawnSync("git", ["status", "--porcelain"], { cwd: folder, encoding: "utf8" }).stdout.trim() });
@@ -1015,12 +1074,12 @@ it.each([
     // A child's code is uploaded raw, in pieces.
     if (req.url?.startsWith("/v1/vm/run/raw?")) {
       const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(chunk);
-      const result = spawnSync("/bin/bash", ["-c", new URL(req.url, "http://core").searchParams.get("command")!], { input: Buffer.concat(chunks) });
+      const result = spawnSync("/bin/bash", ["-c", new URL(req.url, "http://core").searchParams.get("command")!], { cwd: root, input: Buffer.concat(chunks) });
       return json({ code: result.status, stdout: result.stdout.toString("hex"), stderr: result.stderr.toString("hex"), truncated: false });
     }
     // Branch setup's workspace read outlasts the client's own deadline once, shortened below (#2023).
     if (req.url === "/v1/sessions/cr_one/workspace" && fault?.startsWith("workspace") && await marker() === "copying" && faults-- > 0) await new Promise(resolve => setTimeout(resolve, 3_000));
-    if (req.url === "/v1/sessions/cr_one/workspace") return fault === "checkout probe" && faults-- > 0 ? json({ error: "busy" }, 500) : json({ path: folder, branch: null, head: checkout().branch ? "head" : null });
+    if (req.url === "/v1/sessions/cr_one/workspace") return fault === "checkout probe" && faults-- > 0 ? json({ error: "busy" }, 500) : json({ path: folder, branch: null, head: fault === "detached missing base" || checkout().branch ? "head" : null });
     const input = await body(req);
     if (req.url?.split("?")[0] === "/v1/vm/run") {
       // Core runs it in bash; the "GitHub" clone comes from a local repository. The thread's branch setup is slow.
@@ -1078,7 +1137,8 @@ it.each([
   if (fault === "workspace late") vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms?: number, ...args: unknown[]) => later(run, ms === 9 * 60_000 ? 8_000 : ms, ...args)) as typeof setTimeout);
   try {
     await service.configure(null, { id: "11111111-1111-4111-8111-111111111111", email: "sandbox@example.com" }, undefined, websiteUrl, "a".repeat(64));
-    const created = await harness.app.request("/api/v1/threads", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ ...(fault === "leftover tag" ? { baseBranch: "origin/main" } : {}), executionTarget: "cloud", requestId: "files-ready", title: "Files ready", projectId: project.id, parentThreadId: parent?.id, providerId: "codex", origin: "app", model: "test-model", reasoningLevel: "medium", environment: { type: "project-default" }, input: [{ type: "text", text: "test", mentions: [] }] }) });
+    const localParent = fault === "room base" ? createThread(harness.deps.db, harness.deps.hub, { executionTarget: "local", projectId: project.id, providerId: "codex", status: "idle" }) : null;
+    const created = await harness.app.request("/api/v1/threads", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ baseBranch, executionTarget: "cloud", requestId: "files-ready", title: "Files ready", projectId: project.id, parentThreadId: localParent?.id ?? parent?.id, providerId: "codex", origin: "app", model: "test-model", reasoningLevel: "medium", environment: { type: "project-default" }, input: [{ type: "text", text: "test", mentions: [] }] }) });
     expect(created.status, await created.clone().text()).toBe(201);
     if (fault === "status write x3") {
       const thread = (await created.json()) as { id: string };
@@ -1088,7 +1148,8 @@ it.each([
     }
     await waitFor(() => atFirstPrompt !== undefined, "first message");
     // The agent's first `room-cli files wait` must wait: with no status, a folder with files reads as nothing running.
-    expect(atFirstPrompt).toBe("copying");
+    if (fault === "plain missing base" || fault === "detached missing base") expect(atFirstPrompt).toMatch(/^(copying|failed: )/);
+    else expect(atFirstPrompt).toBe("copying");
     if (fault === "workspace late") {
       for (let i = 0; i < 400 && !(await marker())?.startsWith("failed"); i++) await new Promise(resolve => later(resolve, 25));
       // It fails at once, as main does, and nothing changes the branch or the marker after the deadline.
@@ -1097,12 +1158,28 @@ it.each([
       return;
     }
     await waitFor(() => atDone !== undefined, "ready or failed", 15_000);
+    if (missingBase) {
+      expect(atDone!.marker).toMatch(/^failed: .*base branch unpublished/);
+      return;
+    }
     if (fault === "index.lock" || fault === "terminated") expect(atDone).toMatchObject({ marker: expect.stringMatching(fault === "index.lock" ? /^failed: Cloudroom could not switch the folder to the thread's branch room\/.*, so it is still on main\. Git said: .*index\.lock/s : /^failed: .*Git said: exit code null$/), branch: "main" });
     // The child's parent has no folder, so its code (none) ends as failed, after the branch.
     // The agent's own branch keeps its commit; a child's code lands only on the thread's branch (#1377).
     else if (fault === "agent branch") expect({ ...atDone, log: git(folder, "log", "--format=%s", "feature") }).toEqual({ marker: kind === "child" ? expect.stringMatching(/^failed: The folder was already on the agent's own branch feature/) : "ready", branch: "feature", status: "", log: "Agent work\nBase" });
     else expect(atDone).toEqual({ marker: kind === "personal child" ? expect.stringMatching(/^failed: The source thread's code was not copied/) : "ready", branch: expect.stringMatching(/^room\//), status: "" });
+    if (fault === "room base") {
+      const { id } = await created.json() as { id: string };
+      expect(atDone!.branch).toBe(`room/files-ready-${id.slice(-4)}`);
+      expect(git(folder, "log", "-1", "--format=%s")).toBe("Other thread");
+      expect(git(folder, "rev-parse", `${baseBranch}@{upstream}`)).toBe(git(folder, "rev-parse", "HEAD"));
+    }
     if (kind === "child" && !fault) expect(git(folder, "log", "-1", "--format=%s")).toBe("Parent work");
+    if (fault === "remote base") {
+      git(join(root, "seed"), "commit", "-q", "--allow-empty", "-m", "Newer");
+      git(join(root, "seed"), "push", "-q", origin, "main");
+      git(folder, "fetch", "-q");
+      expect(git(folder, "log", "-1", "--format=%s", "origin/main")).toBe("Newer");
+    }
     if (fault?.startsWith("leftover")) {
       // A refused switch renames the old branch, as main's child landing does; a refreshed one keeps it.
       expect({ old: git(folder, "branch", "--list", leftover), branch: checkout().branch, head: git(folder, "log", "-1", "--format=%s"), env: await readFile(join(folder, ".env"), "utf8").catch(() => null) }).toEqual(fault === "leftover env"
@@ -1185,6 +1262,116 @@ it("never switches the agent's own clone when a new thread's late `.env`-only co
   }
 }, 40_000);
 
+it.each([true, false])("clones the destination repo on a Cloud move (stale project label: %s, #6110)", async (stale) =>
+  withTestHarness(async ({ app, deps, db, hub }) => {
+    const from = createRemoteProject(db, hub, { name: "Old", gitRemoteUrl: "https://github.com/example/old" });
+    const to = createRemoteProject(db, hub, { name: "New", gitRemoteUrl: "https://github.com/example/new" });
+    const thread = createThread(db, hub, { projectId: from.id, providerId: "codex", executionTarget: "cloud", status: "idle" });
+    db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `sandbox:${thread.id}`, sessionId: "cr_old", startRequestId: "old", model: "test-model", reasoning: "medium" }).run();
+    const service = cloudroom(deps), listed = stale ? from : to;
+    const clones: string[] = [];
+    const core = createServer(async (req, res) => {
+      const input = await body(req);
+      res.writeHead(req.url === "/v1/sessions" ? 202 : 200, { "Content-Type": "application/json" });
+      const json = (value: unknown) => res.end(JSON.stringify(value));
+      if (req.url?.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code/Old", stop: true, resume: true, launch_settings: true, direct_workspaces: true, cloud_threads: true, harnesses: [{ id: "codex", model: "test-model" }] });
+      if (req.url === "/v1/sessions/cr_old") return json({ session: { session_id: "cr_old", harness: "codex", state: "idle", native_id: null, current_request: null, last_sequence: 0, queue: [], receipts: { start: { request_id: "old", command: "start", state: "completed", input: {}, workspace: { id: `bb_${from.id}`, path: "/code/Old" } } } } });
+      if (req.url === "/v1/sessions") return json({ session_id: "cr_new", receipt: { request_id: input.request_id, command: "start", state: "accepted", input: {} }, saving: {}, pending: false });
+      if (req.url === "/v1/sessions/cr_new/workspace") {
+        // Core publishes the new session before the app's project label reaches the website.
+        if (!clones.length) await service.sync.run();
+        return json({ path: "/code/New", head: null, branch: null });
+      }
+      if (req.url === `/v1/workspaces/bb_${to.id}`) return json({ id: `bb_${to.id}`, path: "/code/New" });
+      if (input.command?.includes("git clone")) clones.push(input.command);
+      json({ code: 0, stdout: "", stderr: "", truncated: false });
+    });
+    try {
+      const url = await listen(core);
+      vi.spyOn(service.sandboxes, "connection").mockResolvedValue({ url, token: "x".repeat(40) });
+      vi.spyOn(service.sandboxes, "account").mockResolvedValue({ website: url, userId: "test", token: "x".repeat(64) });
+      vi.spyOn(service.sandboxes, "followsThreads").mockResolvedValue(true);
+      vi.spyOn(service.sandboxes, "label").mockResolvedValue(true);
+      const now = new Date().toISOString();
+      const row = { thread: thread.id, session: "cr_new", project: listed.id, project_name: listed.name, repository: listed.gitRemoteUrl, title: null, state: "open" as const, sandbox: "awake", harness: "codex", model: "test-model", reasoning: "medium", parent: null, parent_state: null, loop: false, pinned_at: null, created_at: now, updated_at: now, woke_at: null };
+      vi.spyOn(service.sandboxes, "threads").mockResolvedValue({ threads: [row], next: now, more: false, recheck_ms: 60000, recheck_offline_ms: 60000 });
+      const moved = await app.request(`/api/v1/threads/${thread.id}/move`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ projectId: to.id }) });
+      expect(moved.status, await moved.clone().text()).toBe(200);
+      await waitFor(() => !copyRunning(thread.id), "project copy");
+      expect(clones).toEqual([expect.stringContaining(`'${to.gitRemoteUrl}' '/code/New.cloudroom-clone'`)]);
+    } finally { service.stop(); core.closeAllConnections(); core.close(); vi.restoreAllMocks(); }
+  }));
+
+it("keeps the moved project when sync runs while the project label is still in flight or lands mid-page (#6110)", () =>
+  withTestHarness(async ({ app, deps, db, hub }) => {
+    const from = createRemoteProject(db, hub, { name: "Old", gitRemoteUrl: "https://github.com/example/old" });
+    const to = createRemoteProject(db, hub, { name: "New", gitRemoteUrl: "https://github.com/example/new" });
+    const third = createRemoteProject(db, hub, { name: "Third", gitRemoteUrl: "https://github.com/example/third" });
+    const thread = createThread(db, hub, { projectId: from.id, providerId: "codex", executionTarget: "cloud", status: "idle" });
+    db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `sandbox:${thread.id}`, sessionId: "cr_old", startRequestId: "old", model: "test-model", reasoning: "medium" }).run();
+    const service = cloudroom(deps);
+    const clones: string[] = [];
+    let releaseLabel!: (value: boolean) => void;
+    let labelStarted!: () => void;
+    const labelInFlight = new Promise<void>((resolve) => { labelStarted = resolve; });
+    const labelGate = new Promise<boolean>((resolve) => { releaseLabel = resolve; });
+    let releasePage!: () => void;
+    let pageStarted!: () => void;
+    const pageInFlight = new Promise<void>((resolve) => { pageStarted = resolve; });
+    const pageGate = new Promise<void>((resolve) => { releasePage = resolve; });
+    const core = createServer(async (req, res) => {
+      const input = await body(req);
+      res.writeHead(req.url === "/v1/sessions" ? 202 : 200, { "Content-Type": "application/json" });
+      const json = (value: unknown) => res.end(JSON.stringify(value));
+      if (req.url?.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code/Old", stop: true, resume: true, launch_settings: true, direct_workspaces: true, cloud_threads: true, harnesses: [{ id: "codex", model: "test-model" }] });
+      if (req.url === "/v1/sessions/cr_old") return json({ session: { session_id: "cr_old", harness: "codex", state: "idle", native_id: null, current_request: null, last_sequence: 0, queue: [], receipts: { start: { request_id: "old", command: "start", state: "completed", input: {}, workspace: { id: `bb_${from.id}`, path: "/code/Old" } } } } });
+      if (req.url === "/v1/sessions") return json({ session_id: "cr_new", receipt: { request_id: input.request_id, command: "start", state: "accepted", input: {} }, saving: {}, pending: false });
+      if (req.url === "/v1/sessions/cr_new/workspace") {
+        // Sync runs once while the label is still in flight, then starts a second page that finishes after the label lands.
+        if (!clones.length) {
+          await labelInFlight;
+          await service.sync.run();
+        }
+        return json({ path: "/code/New", head: null, branch: null });
+      }
+      if (req.url === `/v1/workspaces/bb_${to.id}`) return json({ id: `bb_${to.id}`, path: "/code/New" });
+      if (input.command?.includes("git clone")) clones.push(input.command);
+      json({ code: 0, stdout: "", stderr: "", truncated: false });
+    });
+    try {
+      const url = await listen(core);
+      vi.spyOn(service.sandboxes, "connection").mockResolvedValue({ url, token: "x".repeat(40) });
+      vi.spyOn(service.sandboxes, "account").mockResolvedValue({ website: url, userId: "test", token: "x".repeat(64) });
+      vi.spyOn(service.sandboxes, "followsThreads").mockResolvedValue(true);
+      vi.spyOn(service.sandboxes, "label").mockImplementation(() => { labelStarted(); return labelGate; });
+      const now = new Date().toISOString();
+      const rowFor = (project: typeof from) => ({ thread: thread.id, session: "cr_new", project: project.id, project_name: project.name, repository: project.gitRemoteUrl, title: null, state: "open" as const, sandbox: "awake", harness: "codex", model: "test-model", reasoning: "medium", parent: null, parent_state: null, loop: false, pinned_at: null, created_at: now, updated_at: now, woke_at: null });
+      let calls = 0;
+      vi.spyOn(service.sandboxes, "threads").mockImplementation(async () => {
+        calls += 1;
+        if (calls === 2) { pageStarted(); await pageGate; }
+        return { threads: [rowFor(calls === 3 ? third : from)], next: now, more: false, recheck_ms: 60000, recheck_offline_ms: 60000 };
+      });
+      const moved = await app.request(`/api/v1/threads/${thread.id}/move`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ projectId: to.id }) });
+      expect(moved.status, await moved.clone().text()).toBe(200);
+      expect((await moved.json() as { thread: { projectId: string } }).thread.projectId).toBe(to.id);
+      expect(getThread(db, thread.id)?.projectId).toBe(to.id);
+      await waitFor(() => !copyRunning(thread.id), "project copy");
+      expect(clones).toEqual([expect.stringContaining(`'${to.gitRemoteUrl}' '/code/New.cloudroom-clone'`)]);
+      // Start a stale page before the label finishes, then finish the label before the page returns.
+      const midPageSync = service.sync.run();
+      await pageInFlight;
+      releaseLabel(true);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      releasePage();
+      await midPageSync;
+      expect(getThread(db, thread.id)?.projectId).toBe(to.id);
+      // A subsequent sync after the label landed applies a later remote project move.
+      await service.sync.run();
+      expect(getThread(db, thread.id)?.projectId).toBe(third.id);
+    } finally { releaseLabel(true); releasePage(); service.stop(); core.closeAllConnections(); core.close(); vi.restoreAllMocks(); }
+  }));
+
 // A move into a folder getting only `.env` files: only a checkout there before the copy gets the branch (#1370).
 it.each([[null, [".env copy"]], ["head", [".env copy", "branch"]], ["fails", [".env copy"]]] as const)("sets a moved thread's branch only on a checkout there before its `.env`-only copy (#1370, head: %s)", async (head, expected) => {
   const mac = await mkdtemp(join(tmpdir(), "cloudroom-move-env-"));
@@ -1202,9 +1389,12 @@ it.each([[null, [".env copy"]], ["head", [".env copy", "branch"]], ["fails", [".
   vi.spyOn(service.lifecycle, "restartSession").mockResolvedValue(false);
   vi.spyOn(service.transfers, "copyInto").mockImplementation((_, job, done) => void order.push(`${job.clone ? "clone" : ".env"} copy${done ? ", then branch" : ""}`));
   vi.spyOn(service.transfers, "ensureBranch").mockImplementation(async () => (order.push("branch"), null));
+  // The old project's copy was still being planned, so its "Preparing files" notice goes.
+  saveProjectCopyProgress(harness.deps.db, thread.id, { phase: "uploading", completed: 0, total: 0, planning: true });
   try {
     await service.lifecycle.moveProject(thread, project.id, async () => () => {});
     expect(order).toEqual(expected);
+    expect(projectCopyProgress(harness.deps.db, thread.id)).toEqual({ phase: "complete", completed: 0, total: 0 });
   } finally {
     vi.restoreAllMocks();
     await harness.cleanup();
@@ -1582,6 +1772,27 @@ it("a thread cut off mid-turn is archived when the website archived its sandbox,
   }
 }, 20_000);
 
+it("Stop clears an active thread when its VPS container is missing, but not when the VPS is offline (#5595)", async () => {
+  const harness = await createTestAppHarness();
+  const { db, hub } = harness.deps;
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+  const thread = createThread(db, hub, { executionTarget: "cloud", projectId: project.id, providerId: "codex", status: "active" });
+  db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `sandbox:${thread.id}`, sessionId: "cr_one", startRequestId: "start", turnId: "pending", model: "test-model", reasoning: "medium" }).run();
+  db.insert(cloudroomCommands).values({ id: "pending", threadId: thread.id, command: "prompt", input: JSON.stringify({ text: "Continue" }), createdAt: Date.now() }).run();
+  const connection = vi.spyOn(cloudroom(harness.deps).sandboxes, "connection");
+  const stop = () => harness.app.request(`/api/v1/threads/${thread.id}/stop?endProcesses=true`, { method: "POST" });
+  const state = () => [getThread(db, thread.id)?.status, binding(db, thread.id)?.queuePaused, command(db, "pending")?.state];
+  try {
+    connection.mockRejectedValue(new CloudroomError("Offline", 422, "vps_offline"));
+    expect((await stop()).status).toBe(503);
+    expect(state()).toEqual(["active", false, "sending"]);
+    connection.mockRejectedValue(new CloudroomError("Container missing", null, "vps_missing"));
+    expect((await stop()).status).toBe(200);
+    expect(state()).toEqual(["idle", true, "cancelled"]);
+  } finally { connection.mockRestore(); await harness.cleanup(); }
+});
+
 it("a message to a stopped thread is saved first, then resumes it once its restoring sandbox wakes (#534)", async () => {
   const harness = await createTestAppHarness();
   const { host } = seedHostSession(harness.deps);
@@ -1711,6 +1922,55 @@ it("a saved message that meets a sandbox already gone (404) wakes it again inste
   }
 }, 20_000);
 
+it("a message sent while the sandbox's server restarts waits and goes out by itself, never fails (2026-12-30)", async () => {
+  const harness = await createTestAppHarness();
+  const { project } = seedProjectWithSource(harness.deps, { hostId: seedHostSession(harness.deps).host.id });
+  const service = cloudroom(harness.deps);
+  let restarting = true, prompts = 0, dead = 0, coreUrl = "";
+  const serve = (answer: (url: string, input: Record<string, unknown>) => [number, unknown]) => listen(createServer(async (req, res) => {
+    const [status, value] = answer(req.url!, await body(req));
+    res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value));
+  }));
+  coreUrl = await serve((url, input) => {
+    if (restarting) { dead++; return [404, "No running sandbox at this address."]; }
+    if (!url.endsWith("/prompts")) return [404, {}];
+    prompts++;
+    return [202, { session_id: "cr_0", receipt: { request_id: input.request_id, command: "prompt", input, state: "accepted" }, saving: {} }];
+  });
+  // The website still lists the thread awake at its old address, yet refuses to wake it: its server restarts.
+  const websiteUrl = await serve((url, input) => {
+    if (url === "/api/desktop/logins") return [200, { claude: false, codex: false, pi: false, github: false }];
+    const live = { thread: input.thread, origin: coreUrl, token: "t".repeat(64) };
+    if (input.action === "awake") return [200, { sandboxes: [{ ...live, thread: thread.id }], recheck_ms: 1 }];
+    if (input.action === "wake" && restarting) return [429, { error: "The server running this thread is restarting. It continues in a few minutes.", code: "sandbox_restarting" }];
+    return [200, { ...live, state: "awake", generation: 1, issue: null }];
+  });
+  const thread = createThread(harness.deps.db, harness.deps.hub, { executionTarget: "cloud", projectId: project.id, providerId: "codex", status: "idle" });
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    await service.configure(null, { id: "11111111-1111-4111-8111-111111111111", email: "sandbox@example.com" }, undefined, websiteUrl, "a".repeat(64));
+    await writeFile(join(harness.deps.config.dataDir, "cloudroom-capability-cache.json"), JSON.stringify({ version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true, harnesses: [{ id: "codex", model: "test-model" }] }));
+    harness.deps.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `sandbox:${thread.id}`, sessionId: "cr_0", startRequestId: "start_0", model: "test-model", reasoning: "medium" }).run();
+    const sent = await harness.app.request(`/api/v1/threads/${thread.id}/send`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ requestId: "mid-restart", mode: "auto", input: [{ type: "text", text: "Continue", mentions: [] }] }) });
+    expect(sent.status, await sent.clone().text()).toBeLessThan(300);
+    const message = () => harness.deps.db.select().from(cloudroomCommands).all().find(row => row.id.endsWith("_mid-restart"))?.state;
+    // The open thread keeps looking its sandbox up, and each try after that meets the dead address.
+    const again = async () => {
+      vi.setSystemTime(Date.now() + 61_000);
+      await service.threadWorkspace(thread.id).catch(() => {});
+      await service.retryReconnect(thread.id).catch(() => {});
+    };
+    while (dead < 12) await again();
+    expect([message(), getThread(harness.deps.db, thread.id)?.status, service.threadStatus(thread.id)?.error]).toEqual(["sending", "active", null]);
+    restarting = false;
+    while (!prompts) await again();
+    expect([message(), prompts]).toEqual(["accepted", 1]);
+  } finally {
+    vi.useRealTimers();
+    service.stop();
+  }
+}, 20_000);
+
 it("a Teleport check whose cached sandbox address stopped answering wakes it again and checks once more; an archived old sandbox says why and stays archived (#1840, #4584)", async () => {
   const harness = await createTestAppHarness();
   const { host } = seedHostSession(harness.deps);
@@ -1781,6 +2041,19 @@ it("a Teleport check whose cached sandbox address stopped answering wakes it aga
   }
 }, 20_000);
 
+it("vm run asks for --thread only when no thread was given (#281)", () => withTestHarness(async ({ app, config, db, hub }) => {
+  const thread = createThread(db, hub, { executionTarget: "cloud", projectId: PERSONAL_PROJECT_ID, providerId: "codex", status: "idle" });
+  db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: "http://127.0.0.1:9840", sessionId: "cr_0", startRequestId: "start_0", model: "test-model", reasoning: "medium" }).run();
+  await writeFile(join(config.dataDir, "cloudroom.json"), JSON.stringify({ sandboxToken: "a".repeat(64) }), { mode: 0o600 });
+  const run = async (threadId?: string) => {
+    const response = await app.request("/api/v1/cloudroom/vm/run", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ command: "true", threadId }) });
+    expect(response.status).toBe(409);
+    return response.json();
+  };
+  expect(await run()).toMatchObject({ code: "cloudroom_vm_run", message: expect.stringContaining("Pass --thread") });
+  expect(await run(thread.id)).toMatchObject({ code: "cloudroom_vm_run", message: "This thread's Core is no longer connected." });
+}));
+
 it("vm run on a sandbox that slept at its cached address wakes it and runs once, and never sends a command that may have run again (#2958)", async () => {
   const harness = await createTestAppHarness();
   const { host } = seedHostSession(harness.deps);
@@ -1831,6 +2104,88 @@ it("vm run on a sandbox that slept at its cached address wakes it and runs once,
   } finally {
     service.stop();
     relay.close(); websiteServer.close();
+  }
+}, 20_000);
+
+// A full disk can stop setup or Core, so the normal clear (through Core) can't run: the website clears the disk before
+// setup and wakes it. An older website refuses the action (400), and the first error stays. Not cleared: Core answered
+// meanwhile. Its reply lost: it may have run, so it never goes again. Busy: it says so. A refused wake asks no more.
+it("clear-disk on a sandbox whose Core can't come up asks the website to clear it before setup (#4442)", async () => {
+  const harness = await createTestAppHarness();
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+  const service = cloudroom(harness.deps);
+  let reachable = false, dropped = false, refuse = false, website: "old" | "busy" | "clears" | "answered" | "lost" = "old", wakes = 0, clears = 0, runs = 0;
+  const core = createServer((req, res) => {
+    if (!reachable || dropped) { res.writeHead(502, { "Content-Type": "text/plain", "x-cloudroom-tunnel-error": "1" }); return void res.end(`cloudroom: ${dropped ? "tunnel reconnected mid-request" : "tunnel client aborted: Error: connect ECONNREFUSED 127.0.0.1:20042"}\n`); }
+    if (req.url?.split("?")[0] === "/v1/vm/run") runs++;
+    res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify({ code: 0, stdout: Buffer.from("123\n").toString("hex"), stderr: "", truncated: false }));
+  });
+  const coreUrl = await listen(core);
+  const awake = (thread: unknown) => ({ thread, state: "awake", generation: 2, issue: null, origin: coreUrl, token: "t".repeat(64) });
+  const websiteServer = createServer(async (req, res) => {
+    const input = await body(req);
+    const reply = (status: number, value: unknown) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
+    if (req.url === "/api/desktop/logins") return reply(200, { claude: false, codex: false, pi: false, github: false });
+    if (input.action === "awake") return reply(200, { sandboxes: [], recheck_ms: 60_000 });
+    if (input.action === "wake") { wakes++; return refuse ? reply(403, { error: "This account is not enabled." }) : reply(502, { error: "Could not write /etc/cloudroom/core.env in the sandbox." }); }
+    if (input.action === "clear_disk") {
+      clears++;
+      if (website === "old") return reply(400, { error: "Invalid sandbox request." });
+      if (website === "busy") return reply(409, { error: "This sandbox is busy with another operation. Try again in a few seconds.", code: "sandbox_claim_busy" });
+      reachable = true;
+      return reply(200, { ...awake(input.thread), cleared: website !== "answered", freed_bytes: website === "clears" ? 3e9 : null });
+    }
+    reply(200, { thread: input.thread, state: "asleep", generation: 1, issue: null });
+  });
+  const websiteUrl = await listen(websiteServer);
+  try {
+    await service.configure(null, { id: "11111111-1111-4111-8111-111111111111", email: "sandbox@example.com" }, undefined, websiteUrl, "a".repeat(64));
+    const thread = createThread(harness.deps.db, harness.deps.hub, { executionTarget: "cloud", projectId: project.id, providerId: "codex", status: "idle" });
+    harness.deps.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `sandbox:${thread.id}`, sessionId: "cr_0", startRequestId: "start_0", model: "test-model", reasoning: "medium" }).run();
+    const clear = async () => {
+      const response = await harness.app.request(`/api/v1/cloudroom/threads/${thread.id}/clear-disk`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+      return { status: response.status, body: await response.json() as { freedBytes?: number; message?: string }, wakes, clears, runs };
+    };
+    // An older website: the wake's own failure, not the website's 400.
+    const old = await clear();
+    expect(old).toMatchObject({ status: 503, wakes: 1, clears: 1, runs: 0 });
+    expect(old.body.message).not.toContain("Invalid sandbox request");
+    // Another wake holds it: it says so, and nothing else runs.
+    website = "busy";
+    const busy = await clear();
+    expect(busy).toMatchObject({ wakes: 1, clears: 2, runs: 0 });
+    expect(busy.body.message).toContain("busy with another operation");
+    // The wake is in its backoff now, so Core can't be reached: the website clears it, and nothing ran through Core.
+    website = "clears";
+    expect(await clear()).toMatchObject({ status: 200, body: { freedBytes: 3e9 }, wakes: 1, clears: 3, runs: 0 });
+    // Its Core answers at the address the website returned: the next clear runs there, with no wake.
+    expect(await clear()).toMatchObject({ status: 200, body: { freedBytes: 123 }, wakes: 1, clears: 3, runs: 1 });
+    // Core came up meanwhile and nothing was cleared: Core clears it, once.
+    [reachable, website] = [false, "answered"];
+    expect(await clear()).toMatchObject({ status: 200, body: { freedBytes: 123 }, clears: 4, runs: 2 });
+    // The website's clear went, but its reply was lost: never 0 bytes, never through Core again.
+    [reachable, website] = [false, "lost"];
+    const unknown = await clear();
+    expect(unknown).toMatchObject({ status: 503, clears: 5, runs: 2 });
+    expect(unknown.body.message).toContain("how much it freed is unknown");
+    // Its reply was lost after Core got it: it may have run, so the website never clears it a second time.
+    dropped = true;
+    const lost = await clear();
+    expect(lost).toMatchObject({ status: 503, clears: 5 });
+    expect(lost.body.message).toContain("The command may have run, so it was not sent again.");
+    // Refused: by the website (a 4xx) or here (another account's thread). Its own error, and nothing more is asked.
+    refuse = true;
+    const refused = await clear();
+    expect(refused).toMatchObject({ status: 503, wakes: lost.wakes + 1, clears: 5 });
+    expect(refused.body.message).toContain("This account is not enabled.");
+    harness.deps.db.update(cloudroomThreads).set({ accountId: "22222222-2222-4222-8222-222222222222" }).where(eq(cloudroomThreads.threadId, thread.id)).run();
+    const other = await clear();
+    expect(other).toMatchObject({ wakes: refused.wakes, clears: 5 });
+    expect(other.body.message).toContain("Sign in to the account that owns this thread.");
+  } finally {
+    service.stop();
+    core.close(); websiteServer.close();
   }
 }, 20_000);
 
@@ -2084,12 +2439,75 @@ it("recovers from Core 404 session not found on a pruned fresh sandbox by starti
     expect(starts).toHaveLength(1);
     expect(starts[0]!.workspace).toBeTruthy();
     // The rebuilt prompt is a sandbox's, with its virtual desktop (#3106).
-    expect(starts[0]!.system_prompt).toContain("read the `cloud-computer-use` skill");
+    expect(starts[0]!.system_prompt).toContain(cloudroomSystemPrompt(harness.db, "cloud"));
     expect(prompts[0]!.session).toBe(saved.sessionId);
     expect(prompts[0]!.text).toContain("Continue after prune");
     await waitFor(() => labelSwitches.some((l) => l.thread === thread.id && l.session === saved.sessionId), "website label switched to new session");
   } finally { service.stop(); coreServer.close(); websiteServer.close(); await harness.cleanup(); }
 });
+
+// The website or another computer started this thread, so this app has no saved first message with its `no_env` choice.
+it.each<[string, { keys: string[] | null; environment: string | null; allow_mac: boolean } | undefined, string[]]>([
+  ["a Cloud loop's pick without them", { keys: ["SENTRY_TOKEN"], environment: null, allow_mac: false }, ["app.js"]],
+  ["a named Cloud environment", { keys: null, environment: "cenv_isolated000001", allow_mac: false }, ["app.js"]],
+  ["a sandbox the website doesn't confirm", undefined, ["app.js"]],
+  ["a Cloud loop's pick with them", { keys: [".env"], environment: null, allow_mac: false }, [".env", "app.js"]],
+  ["every key", { keys: null, environment: null, allow_mac: true }, [".env", "app.js"]],
+])("a lost session's new project copy brings .env files only to a sandbox that may hold them (ADR 0342): %s", async (_, reach, expected) => {
+  const harness = await createTestAppHarness(), folder = await mkdtemp(join(tmpdir(), "cloudroom-recovered-copy-"));
+  await writeFile(join(folder, ".env"), "SECRET=1\n");
+  await writeFile(join(folder, "app.js"), "ok\n");
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id, path: folder });
+  const service = cloudroom(harness.deps);
+  // The files in each uploaded archive.
+  const uploaded: string[][] = [];
+  let session = "", coreUrl = "";
+  const coreServer = createServer(async (req, res) => {
+    const json = (value: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
+    const url = req.url!;
+    if (url === "/v1/health") return json({});
+    if (url === "/v1/ready") return json({ ready: true });
+    if (url.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true, harnesses: [{ id: "codex", model: "test-model" }] });
+    if (url === "/v1/sessions" && req.method === "GET") return json({ total: 0, sessions: [] });
+    if (url.startsWith("/v1/vm/run/raw")) {
+      const chunks: Buffer[] = []; for await (const chunk of req) chunks.push(chunk);
+      if (chunks.length) uploaded.push(execFileSync("tar", ["-tz"], { input: Buffer.concat(chunks) }).toString().split("\n").filter(Boolean).sort());
+      return json({ code: 0, stdout: "", stderr: "", truncated: false });
+    }
+    const input = await body(req);
+    if (url === "/v1/vm/run") return json({ code: 0, stdout: "", stderr: "", truncated: false });
+    const workspace = url.match(/^\/v1\/workspaces\/([^/]+)(\/alive)?$/);
+    if (workspace) return json({ id: workspace[1], path: "/code/project" });
+    if (url === "/v1/sessions") {
+      session = `cr_${input.request_id}`;
+      return json({ session_id: session, receipt: { request_id: input.request_id, command: "start", input, state: "accepted" }, saving: {} }, 202);
+    }
+    if (session && url === `/v1/sessions/${session}/prompts`) return json({ session_id: session, receipt: { request_id: input.request_id, command: "prompt", input, state: "accepted" }, saving: {} }, 202);
+    return json({ error: "session not found" }, 404);
+  });
+  const websiteServer = createServer(async (req, res) => {
+    const input = await body(req);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(req.url === "/api/desktop/logins" ? { claude: false, codex: false, pi: false, github: false }
+      : input.action === "awake" ? { sandboxes: [] }
+      : input.action === "wake" ? { thread: input.thread, state: "awake", generation: 1, issue: null, origin: coreUrl, token: "t".repeat(64), ...(reach ? { reach } : {}) }
+      : { ok: true }));
+  });
+  coreUrl = await listen(coreServer);
+  try {
+    await service.configure(null, { id: "11111111-1111-4111-8111-111111111111", email: "sandbox@example.com" }, undefined, await listen(websiteServer), "a".repeat(64));
+    const thread = createThread(harness.db, harness.hub, { executionTarget: "cloud", projectId: project.id, providerId: "codex", status: "idle" });
+    harness.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `sandbox:${thread.id}`, startRequestId: "old_req", sessionId: "cr_lost", model: "test-model", reasoning: "medium" }).run();
+    const sent = await harness.app.request(`/api/v1/threads/${thread.id}/send`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ requestId: "after-loss", mode: "auto", input: [{ type: "text", text: "continue", mentions: [] }] }) });
+    expect(sent.status).toBe(200);
+    await waitFor(() => uploaded.length > 0, "project copy uploaded", 15_000);
+    expect(uploaded).toEqual([expected]);
+  } finally {
+    service.stop(); coreServer.close(); websiteServer.close(); await harness.cleanup();
+    await rm(folder, { recursive: true, force: true });
+  }
+}, 30_000);
 
 it("keeps a running Cloud thread active across repeated stream 502s and bounds awake rechecks", async () => {
   const harness = await createTestAppHarness();
@@ -2267,7 +2685,7 @@ it("restores active status when a sandbox stream reconnects mid-turn after aslee
     const sessionMatch = req.url?.match(/^\/v1\/sessions\/([^/?]+)$/);
     if (req.method === "GET" && sessionMatch) {
       const sid = sessionMatch[1]!;
-      return json({ session: { session_id: sid, harness: "claude-code", state: sessionStates.get(sid) ?? "idle", native_id: null, current_request: "req_1", last_sequence: 5, queue: [], receipts: {} } });
+      return json({ session: { session_id: sid, harness: "claude-code", state: sessionStates.get(sid) ?? "idle", native_id: null, current_request: "req_1", last_sequence: 5, queue: sid === "cr_resuming" ? ["waits"] : [], receipts: {} } });
     }
     if (req.url?.includes("/stream?")) {
       res.writeHead(200, { "Content-Type": "text/event-stream" });
@@ -2302,19 +2720,99 @@ it("restores active status when a sandbox stream reconnects mid-turn after aslee
       { threadId: resumingThread.id, coreUrl: `sandbox:${resumingThread.id}`, startRequestId: "s2", sessionId: "cr_resuming", model: "claude-fable-5-2", reasoning: "xhigh", cursor: 5 },
     ]).run();
 
+    // Core took both messages before this app lost touch, and ran only the first since.
+    harness.deps.db.insert(cloudroomCommands).values(["ran", "waits"].map((id, at) => ({ id, threadId: resumingThread.id, command: "prompt" as const, input: JSON.stringify({ text: id }), state: "accepted", createdAt: at }))).run();
+    const known = () => service.listedQueue(resumingThread.id).filter((message) => !message.mayHaveRun).map((message) => message.id);
+
     // Website briefly reports neither awake: asleep() flips both to idle and flags needsStatusSync.
     await waitFor(() => getThread(harness.deps.db, runningThread.id)?.status === "idle" && getThread(harness.deps.db, resumingThread.id)?.status === "idle", "both marked idle while absent from awake list");
+    expect(known()).toEqual([]);
 
     // Both sandboxes reappear awake and reconnect mid-turn without emitting new state records.
     awakeList = [runningThread.id, resumingThread.id];
     await waitFor(() => getThread(harness.deps.db, runningThread.id)?.status === "active", "running thread restored to active on reconnect");
     await new Promise((resolve) => setTimeout(resolve, 400));
     expect(getThread(harness.deps.db, resumingThread.id)?.status).toBe("idle");
+    expect(known()).toEqual(["waits"]);
   } finally {
     for (const res of streams) res.end();
     service.stop(); coreServer.close(); websiteServer.close(); await harness.cleanup();
   }
 }, 15_000);
+
+it("uploads selected skills even when tar defaults to an unavailable device (#4944)", async () => {
+  const home = await mkdtemp(join(tmpdir(), "cloudroom-skills-tar-"));
+  const directory = new SandboxDirectory(async () => ({ website: "https://example.test", userId: "u", token: "test" }));
+  vi.stubEnv("HOME", home);
+  vi.stubEnv("USERPROFILE", home);
+  vi.stubEnv("TAPE", join(home, "missing", "tape"));
+  let uploaded: Buffer = Buffer.alloc(0);
+  vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+    if (Buffer.isBuffer(init.body)) uploaded = init.body;
+    return Response.json({ url: "https://example.test/config.tgz" });
+  });
+  try {
+    for (const name of ["included", "excluded"]) {
+      const path = join(home, ".agents/skills", name);
+      await mkdir(path, { recursive: true });
+      await writeFile(join(path, "SKILL.md"), name);
+    }
+    await directory.copyMacConfig(name => name === "included", true);
+    const files = execFileSync("tar", ["-tzf", "-"], { input: uploaded, encoding: "utf8" });
+    expect(files).toContain(".agents/skills/included/SKILL.md");
+    expect(files).not.toContain("excluded");
+  } finally {
+    directory.reset();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+it("backs off repeated skills upload timeouts unless files change or a sync is forced (#6214)", async () => {
+  const home = await mkdtemp(join(tmpdir(), "cloudroom-skills-retry-"));
+  const directory = new SandboxDirectory(async () => ({ website: "https://example.test", userId: "u", token: "test" }));
+  vi.stubEnv("HOME", home);
+  vi.stubEnv("USERPROFILE", home);
+  vi.useFakeTimers({ toFake: ["Date"] });
+  let puts = 0;
+  const upload = "https://example.test/config.tgz";
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (url === "https://example.test/api/desktop/config") return Response.json({ url: upload });
+    if (url !== upload || init.method !== "PUT") return Response.json({});
+    puts++;
+    if (puts === 4) return new Response();
+    vi.setSystemTime(Date.now() + 120_000);
+    throw new DOMException("Upload timed out", "TimeoutError");
+  });
+  try {
+    await mkdir(join(home, ".agents/skills/demo"), { recursive: true });
+    const skill = join(home, ".agents/skills/demo/SKILL.md");
+    await writeFile(skill, "demo");
+    const sync = (force = false) => directory.copyMacConfig(() => true, force);
+    const minutes = (n: number) => vi.setSystemTime(Date.now() + n * 60_000);
+    await expect(sync()).rejects.toMatchObject({ name: "TimeoutError" });
+    minutes(1);
+    await sync();
+    expect(puts).toBe(1);
+    minutes(1);
+    await expect(sync()).rejects.toMatchObject({ name: "TimeoutError" });
+    minutes(2);
+    await sync();
+    expect(puts).toBe(2);
+    await writeFile(skill, "changed");
+    minutes(1);
+    await expect(sync()).rejects.toMatchObject({ name: "TimeoutError" });
+    await sync(true);
+    expect(puts).toBe(4);
+  } finally {
+    directory.reset();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+    await rm(home, { recursive: true, force: true });
+  }
+});
 
 it("skips skills upload when another computer owns Cloud skills, stops retrying, exposes skillsOwnedBy, and transfers ownership cleanly on claim", async () => {
   const home = await mkdtemp(join(tmpdir(), "cloudroom-skills-owner-"));
@@ -2741,6 +3239,36 @@ it("Uncensored re-asks 10 minutes after a 'not eligible' answer, so bought credi
   } finally { nowSpy.mockRestore(); service.stop(); websiteServer.close(); await harness.cleanup(); }
 });
 
+it.each(["CLI", "desktop"])("rechecks a denied Uncensored turn when %s usage shows a top-up (#5309)", async (source) => {
+  let extra = 100, checks = 0;
+  const website = createServer(async (req, res) => {
+    const input = await body(req);
+    res.writeHead(200, { "Content-Type": "application/json" });
+    if (input.action === "mode") return res.end(JSON.stringify({ sandboxes: true, plan: "free" }));
+    if (input.action === "usage" || input.action === "usage_view")
+      return res.end(JSON.stringify({ plan: "free", credits: 0, credits_limit: 1000, extra_credits: extra }));
+    checks++;
+    res.end(JSON.stringify(extra >= 10_000 ? { eligible: true, accepted: true, token: "fake-token", expiresAt: Date.now() + 60_000,
+      models: [{ id: "test" }], baseUrl: "http://localhost" } : { eligible: false }));
+  });
+  const url = await listen(website);
+  const directory = new SandboxDirectory(async () => ({ website: url, userId: "u", token: "u".repeat(64) }));
+  const usage = () => source === "CLI" ? directory.usageView() : directory.refreshUsageNow();
+  const now = Date.now(), clock = vi.spyOn(Date, "now").mockReturnValue(now);
+  try {
+    await usage();
+    await expect(directory.uncensoredForTurn()).rejects.toMatchObject({ status: 403 });
+    clock.mockReturnValue(now + 30_000);
+    await usage();
+    await expect(directory.uncensoredForTurn()).rejects.toMatchObject({ status: 403 });
+    expect(checks).toBe(1);
+    extra += 10_000;
+    clock.mockReturnValue(now + 60_000);
+    await usage();
+    await expect(directory.uncensoredForTurn()).resolves.toMatchObject({ token: "fake-token" });
+  } finally { clock.mockRestore(); directory.reset(); website.close(); }
+});
+
 it("a spawn that lands on the account's own idle VPS skips a cached Cloud credits refusal, and its wake keeps the credits notice (#4424)", async () => {
   const account = "You used your Free plan's 1,000 Cloud Credits.";
   let vps: Record<string, unknown> = { connected: true, useForCloud: true, health: {}, busy: null };
@@ -2767,6 +3295,25 @@ it("a spawn that lands on the account's own idle VPS skips a cached Cloud credit
     expect([await directory.startRefusal(), await directory.startRefusal("vps")]).toEqual([account, null]);
   } finally { directory.reset(); vi.unstubAllEnvs(); website.closeAllConnections(); website.close(); await rm(dir, { recursive: true, force: true }); }
 }, 20_000);
+
+it("blocks Cloud spawns only until the rolling thread cap resets (#6132)", async () => {
+  const reset = Date.parse("2026-12-31T21:27:00Z");
+  const clock = vi.spyOn(Date, "now").mockReturnValue(reset - 60_000);
+  const versions = vi.spyOn(await import("../../src/services/cloudroom/harness-versions.js"), "macHarnessVersions").mockResolvedValue({});
+  const directory = new SandboxDirectory(async () => ({ website: "https://example.test", userId: "u", token: "test" }));
+  const error = "You started 5 new Cloud threads in the last hour. The next one can start at Dec 31, 21:27 UTC.";
+  vi.stubGlobal("fetch", async (_url: string, init: RequestInit) =>
+    JSON.parse(String(init.body)).action === "wake"
+      ? Response.json({ code: "cloud_thread_limit", error }, { status: 429 })
+      : Response.json({ sandboxes: true, plan: "free" }));
+  try {
+    await expect(directory.connection("thr_old", { id: "p", repository: null, folder: "/tmp" }, true)).rejects.toThrow(error);
+    clock.mockReturnValue(reset - 1);
+    expect(await directory.startRefusal("cloud")).toBe(error);
+    clock.mockReturnValue(reset);
+    expect(await directory.startRefusal("cloud")).toBeNull();
+  } finally { directory.reset(); clock.mockRestore(); versions.mockRestore(); vi.unstubAllGlobals(); }
+});
 
 it("caps new starts at a minute offline and keeps the deadline when an early retry finds a busy lock", async () => {
   const versions = vi.spyOn(await import("../../src/services/cloudroom/harness-versions.js"), "macHarnessVersions").mockResolvedValue({});

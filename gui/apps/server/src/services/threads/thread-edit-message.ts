@@ -34,7 +34,7 @@ import {
   getLastProviderThreadId,
   parseStoredTurnRequestEvent,
 } from "./thread-events.js";
-import { parseStoredEvent } from "./thread-data.js";
+import { parseStoredEvent, parseStoredEventPayload } from "./thread-data.js";
 import { hasQueuedMessagesBlockingEdit } from "./thread-queued-messages.js";
 import {
   buildExecutionOptions,
@@ -198,7 +198,7 @@ async function stopThreadBeforeMessageEdit(
 
 function getTurnCompletion(
   db: DbQueryConnection,
-  threadId: string,
+  thread: Thread,
   turnId: string,
 ): Extract<ThreadEvent, { type: "turn/completed" }> | null {
   const row = db
@@ -206,7 +206,7 @@ function getTurnCompletion(
     .from(events)
     .where(
       and(
-        eq(events.threadId, threadId),
+        eq(events.threadId, thread.id),
         eq(events.type, "turn/completed"),
         eq(events.turnId, turnId),
       ),
@@ -216,7 +216,14 @@ function getTurnCompletion(
     .get();
   if (!row) return null;
   const event = parseStoredEvent(row);
-  return event.type === "turn/completed" ? event : null;
+  if (event.type !== "turn/completed") return null;
+  if (thread.providerId === "claude-code" && !event.providerCheckpointId) {
+    const checkpoint = parseStoredEventPayload(row).importedClaudeCheckpointId;
+    if (typeof checkpoint === "string" && checkpoint.trim()) {
+      return { ...event, providerCheckpointId: checkpoint };
+    }
+  }
+  return event;
 }
 
 const CODEX_NATIVE_TURN_ID_PATTERN =
@@ -331,7 +338,7 @@ function resolveEditableTurnCandidate(
   const precedingCompletion =
     precedingTurnId === null
       ? null
-      : getTurnCompletion(db, thread.id, precedingTurnId);
+      : getTurnCompletion(db, thread, precedingTurnId);
   if (
     precedingTurnId !== null &&
     (precedingCompletion === null ||

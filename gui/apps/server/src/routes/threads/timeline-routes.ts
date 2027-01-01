@@ -27,6 +27,7 @@ import {
 } from "@cloudroom/server-contract";
 import { extractThreadContextWindowUsage } from "@cloudroom/thread-view";
 import { ApiError } from "../../errors.js";
+import { cloudroom, isCloudThread } from "../../services/cloudroom/commands.js";
 import { requirePublicThread } from "../../services/lib/entity-lookup.js";
 import {
   parseBoundedPositiveOptionalInteger,
@@ -238,6 +239,11 @@ export function registerThreadTimelineDataRoutes(
   deps: AppDeps,
 ): void {
   const endpoints = publicApiRoutes.threads;
+  // CLI log and output have no screen subscription to load an unopened Cloud thread (#2551).
+  async function loadCliHistory(id: string) {
+    const thread = requirePublicThread(deps.db, id);
+    if (isCloudThread(thread)) await cloudroom(deps).readMissingHistory(id);
+  }
   const timelineCache = createThreadTimelineCache();
   const latestRowsCache = createTimelineLatestRowsCache();
   const outlineCache = new OutlineLruCache(OUTLINE_LRU_CAPACITY);
@@ -304,7 +310,8 @@ export function registerThreadTimelineDataRoutes(
     });
   });
 
-  router.get(endpoints.timeline, (context, query) => {
+  router.get(endpoints.timeline, async (context, query) => {
+    if (context.req.header("user-agent") === "room-cli") await loadCliHistory(context.req.param("id"));
     const startEpoch = invalidationEpoch;
     const thread = requirePublicThread(deps.db, context.req.param("id"));
     const page = parseTimelinePageRequest(query);
@@ -502,7 +509,8 @@ export function registerThreadTimelineDataRoutes(
     );
   });
 
-  router.get(endpoints.output, (context) => {
+  router.get(endpoints.output, async (context) => {
+    if (context.req.header("user-agent") === "room-cli") await loadCliHistory(context.req.param("id"));
     const thread = requirePublicThread(deps.db, context.req.param("id"));
     // Unfinished streaming reply not yet reflected in last finished output (#2451).
     const partialOutput =
@@ -541,8 +549,9 @@ export function registerThreadTimelineDataRoutes(
     });
   });
 
-  router.get(endpoints.events, (context, query) => {
+  router.get(endpoints.events, async (context, query) => {
     const threadId = context.req.param("id");
+    if (context.req.header("user-agent") === "room-cli") await loadCliHistory(threadId);
     requirePublicThread(deps.db, threadId);
 
     const eventQuery = {

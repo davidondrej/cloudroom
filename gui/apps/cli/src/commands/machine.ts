@@ -794,6 +794,9 @@ function registerProviderCliSubcommands(
             provider: providerId,
             actionKind,
           });
+          if (!events.some((event) => event.type === "completed" && event.success)) {
+            process.exitCode = 1;
+          }
           if (outputJson(opts, events)) return;
           for (const event of events) console.log(JSON.stringify(event));
         },

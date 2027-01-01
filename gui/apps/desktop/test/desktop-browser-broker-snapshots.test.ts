@@ -73,7 +73,7 @@ describe("desktop browser broker snapshots", () => {
         return () => undefined;
       },
       profileSession: () => ({}) as Session,
-      destroyAll: () => undefined,
+      destroyAll: async () => undefined,
     };
     const broker = createDesktopBrowserBroker({
       manager: manager as DesktopBrowserViewManager,
