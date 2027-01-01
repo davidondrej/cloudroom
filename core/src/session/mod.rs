@@ -35,7 +35,7 @@ use std::{
     io,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -156,7 +156,7 @@ pub struct Session {
     #[serde(skip)]
     codex_auth_origin: Option<String>,
     #[serde(skip)]
-    codex_turn_account: Option<(String, String)>,
+    codex_turn_account: Option<(String, String, u64, u64)>,
     #[serde(default)]
     pub compacting: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -567,6 +567,8 @@ pub struct Manager {
     antigravity_models: catalog::CatalogSlot,
     claude_probes: catalog::ClaudeProbes,
     codex_auth: runtime::auth::CodexAuth,
+    codex_account_generation: AtomicU64,
+    codex_account_transition: AtomicU64,
     claude_auth: Arc<runtime::claude_auth::ClaudeAuth>,
     claude_login: runtime::claude_login::ClaudeLogin,
     cursor_auth: runtime::cursor_auth::CursorAuth,
@@ -609,6 +611,7 @@ enum CommandOrigin<'a> {
         pause: &'a str,
         binding: &'a str,
         digest: &'a str,
+        generation: u64,
     },
     RelatedMessage(Option<&'a str>),
     TellRevival {
@@ -786,6 +789,8 @@ impl Manager {
             antigravity_models: catalog::CatalogSlot::default(),
             claude_probes: catalog::ClaudeProbes::default(),
             codex_auth: runtime::auth::CodexAuth::default(),
+            codex_account_generation: AtomicU64::new(0),
+            codex_account_transition: AtomicU64::new(0),
             claude_auth: Arc::new(runtime::claude_auth::ClaudeAuth::default()),
             claude_login: runtime::claude_login::ClaudeLogin::default(),
             cursor_auth: runtime::cursor_auth::CursorAuth::default(),
@@ -2336,9 +2341,11 @@ impl Manager {
                             pause: verified,
                             binding,
                             digest,
+                            generation,
                         },
                         Some(pause),
                     ) if *verified == pause.as_str()
+                        && self.stable_codex_account_generation() == Some(*generation)
                         && session.codex_auth_origin.as_deref() == Some(*binding)
                         && local.journal.codex_auth_binding(binding).as_deref()
                             == Some(*digest)
@@ -2906,9 +2913,9 @@ impl Manager {
                 (input, reasoning, session.harness)
             };
             if harness == runtime::Kind::Codex {
-                // The existing private, cached account probe does not send conversation content.
-                // Never put the provider account identity in a public journal record.
-                let account = self.codex_turn_account().await;
+                // Compare the private selected login check with this exact native process.
+                // Missing or transitioning identity must not block an otherwise healthy turn.
+                let account = self.codex_turn_account(&handle).await;
                 let mut local = self.local.lock().unwrap();
                 let session = local.sessions.get_mut(&id).unwrap();
                 if !session
@@ -2919,7 +2926,8 @@ impl Manager {
                 {
                     return;
                 }
-                session.codex_turn_account = account.map(|account| (request.clone(), account));
+                session.codex_turn_account = account
+                    .map(|(digest, selected, native)| (request.clone(), digest, selected, native));
             }
             let input = prompt::with_sent_time(input, now_ms(), harness);
             let (input, notice) = prompt::with_notice(&self.config.state_dir, input);
@@ -3718,7 +3726,8 @@ impl Manager {
                 {
                     // Journal the hold before processing the terminal turn event. A crash or restart must
                     // not send the rest of the queue on the same rejected login. Existing Stops stay held.
-                    local.hold_codex_auth(id)?;
+                    let selected = self.stable_codex_account_generation();
+                    local.hold_codex_auth(id, selected, handle.codex_account_generation())?;
                 }
             }
             runtime::Event::ChildRequest(child) => {

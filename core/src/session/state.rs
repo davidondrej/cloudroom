@@ -316,7 +316,12 @@ impl Local {
     }
 
     /// Record authentication pause as an ordinary Stop, so an older executable also holds the queue.
-    pub(super) fn hold_codex_auth(&mut self, id: &str) -> Result<()> {
+    pub(super) fn hold_codex_auth(
+        &mut self,
+        id: &str,
+        selected_generation: Option<u64>,
+        native_generation: u64,
+    ) -> Result<()> {
         let session = &self.sessions[id];
         if session.codex_auth_pause.is_some() {
             return Ok(());
@@ -325,8 +330,13 @@ impl Local {
         let account_bound = session
             .codex_turn_account
             .as_ref()
-            .filter(|(turn, _)| Some(turn) == session.current_request.as_ref())
-            .is_some_and(|(_, account)| {
+            .filter(|(turn, _, selected, native)| {
+                Some(turn) == session.current_request.as_ref()
+                    && !session.switched_mid_turn
+                    && Some(*selected) == selected_generation
+                    && *native == native_generation
+            })
+            .is_some_and(|(_, account, _, _)| {
                 self.journal
                     .store_codex_auth_binding(&request, account)
                     .is_ok()

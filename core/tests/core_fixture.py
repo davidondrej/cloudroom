@@ -146,6 +146,8 @@ def codex():
                 if text in ("delay", "limit-delay") or text.startswith("delay "):
                     while not Path("release").exists():
                         time.sleep(.02)
+                if Path("native-account-update").exists():
+                    event("account/updated", email="native-only@example.invalid")
                 turn = str(uuid.uuid4())
                 if text == "limit-delay":
                     # Ends like Codex's plan limit, resetting in 2 minutes.
@@ -1244,6 +1246,33 @@ class RecoveryTests(unittest.TestCase):
         (self.repo / "auth-state").write_text("unauthorized")
         (self.repo / "release").touch()
         self.assert_auth_unbound("switching", "switch_pending", "delay switching")
+
+    def test_rejected_codex_login_switch_during_native_probe_is_unbound(self):
+        self.seed(); self.start(); self.ready()
+        (self.repo / "hold-native-read").touch()
+        self.prompt("probe_switch", "delay probe switch")
+        try:
+            self.wait(lambda: (self.repo / "native-read-started").exists(), "native private check in flight")
+            (self.repo / "auth-email").write_text("other@example.invalid")
+            self.service.request("POST", "/v1/accounts/codex/switched", {})
+        finally:
+            (self.repo / "release-native-read").touch()
+            (self.repo / "hold-native-read").unlink(missing_ok=True)
+        self.wait(lambda: self.turns() == ["delay probe switch"], "native turn after selected switch")
+        self.prompt("probe_pending", "pending")
+        (self.repo / "auth-state").write_text("unauthorized")
+        (self.repo / "release").touch()
+        self.assert_auth_unbound("probe_switch", "probe_pending", "delay probe switch")
+
+    def test_rejected_codex_login_native_update_during_turn_is_unbound(self):
+        self.seed(); self.start(); self.ready()
+        self.prompt("native_update", "delay native update")
+        self.wait(lambda: self.turns() == ["delay native update"], "native turn")
+        self.prompt("native_pending", "pending")
+        (self.repo / "native-account-update").touch()
+        (self.repo / "auth-state").write_text("unauthorized")
+        (self.repo / "release").touch()
+        self.assert_auth_unbound("native_update", "native_pending", "delay native update")
 
     def test_rejected_codex_login_holds_later_queued_work(self):
         self.seed(); self.start(); self.ready()

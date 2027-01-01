@@ -18,6 +18,19 @@ const REPORT_AGAIN_MS: u64 = 20 * 60 * 1000;
 const SAME_RESET_MS: u64 = 10 * 60 * 1000;
 const PLAN_FILE: &str = "plan-limits.json";
 
+/// Invalidate in-flight account observations without serializing unrelated running turns.
+struct CodexAccountTransition<'a>(&'a Manager);
+impl Drop for CodexAccountTransition<'_> {
+    fn drop(&mut self) {
+        self.0
+            .codex_account_generation
+            .fetch_add(1, Ordering::SeqCst);
+        self.0
+            .codex_account_transition
+            .fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// Plan limits, credits and their ends still to be sent to the website (the newest per harness, with a generation so
 /// an older one in flight never replaces it), what each harness last sent, until when each harness pays with extra
 /// credits (ms), and the login each hold belongs to. Saved in the state folder, so a restart keeps them (ADR 0292).
@@ -216,7 +229,16 @@ impl Manager {
         if !matches!(status.state, "connected" | "limited") {
             return;
         }
-        *self.codex_login.lock().unwrap() = status.email.clone();
+        {
+            let mut login = self.codex_login.lock().unwrap();
+            if login.is_some()
+                && login.as_deref().and_then(account_fingerprint)
+                    != status.email.as_deref().and_then(account_fingerprint)
+            {
+                self.codex_account_generation.fetch_add(1, Ordering::SeqCst);
+            }
+            *login = status.email.clone();
+        }
         let seen = std::mem::replace(&mut *self.codex_reported.lock().unwrap(), status.limit);
         if seen != status.limit {
             let mut plan = self.plan.lock().unwrap();
@@ -299,22 +321,54 @@ impl Manager {
 
     /// A new Codex login: the old account's limits and credits no longer apply, here or on the website.
     fn codex_login_changed(&self) {
+        self.codex_account_generation.fetch_add(1, Ordering::SeqCst);
         self.invalidate_catalog(runtime::Kind::Codex);
         *self.codex_reported.lock().unwrap() = None;
         self.clear_plan("codex", true);
         self.clear_plan("pi", true);
     }
 
-    /// A private account probe, cached by CodexAuth; failure leaves account identity unknown.
-    pub(super) async fn codex_turn_account(&self) -> Option<String> {
-        let status =
-            tokio::time::timeout(Duration::from_secs(5), self.codex_auth.status(&self.config))
-                .await
-                .ok()?;
-        if !matches!(status.state, "connected" | "limited") {
+    fn begin_codex_account_transition(&self) -> CodexAccountTransition<'_> {
+        self.codex_account_transition.fetch_add(1, Ordering::SeqCst);
+        self.codex_account_generation.fetch_add(1, Ordering::SeqCst);
+        CodexAccountTransition(self)
+    }
+
+    pub(super) fn stable_codex_account_generation(&self) -> Option<u64> {
+        let generation = self.codex_account_generation.load(Ordering::SeqCst);
+        if self.codex_account_transition.load(Ordering::SeqCst) != 0
+            || self.codex_account_generation.load(Ordering::SeqCst) != generation
+        {
             return None;
         }
-        account_fingerprint(status.email.as_deref()?)
+        Some(generation)
+    }
+
+    /// A cached, verified selected login and this particular running Codex process must agree.
+    /// Transitions invalidate the observation through terminal rejection, not just during the probes.
+    pub(super) async fn codex_turn_account(
+        &self,
+        handle: &runtime::Handle,
+    ) -> Option<(String, u64, u64)> {
+        let selected_generation = self.stable_codex_account_generation()?;
+        let native_generation = handle.codex_account_generation();
+        let (status, native) = tokio::join!(
+            tokio::time::timeout(Duration::from_secs(5), self.codex_auth.status(&self.config)),
+            handle.codex_native_account(),
+        );
+        let status = status.ok()?;
+        if !matches!(status.state, "connected" | "limited")
+            || self.stable_codex_account_generation() != Some(selected_generation)
+            || handle.codex_account_generation() != native_generation
+        {
+            return None;
+        }
+        let selected = account_fingerprint(status.email.as_deref()?)?;
+        let native = account_fingerprint(&native?)?;
+        if selected != native {
+            return None;
+        }
+        Some((selected, selected_generation, native_generation))
     }
 
     /// Only a user's single-session Resume may clear a rejected Codex login's pause. A fresh probe
@@ -350,9 +404,17 @@ impl Manager {
                 "Cannot identify the rejected Codex subscription. Its queue remains paused.",
             ));
         };
+        let generation = self
+            .stable_codex_account_generation()
+            .ok_or(Error::Conflict(
+                "Codex login is changing; verify the same subscription again.",
+            ))?;
         self.codex_auth
             .with_verified(&self.config, |status| {
-                if status.state != "connected" || status.limit.is_some_and(|(credits, _)| credits) {
+                if self.stable_codex_account_generation() != Some(generation)
+                    || status.state != "connected"
+                    || status.limit.is_some_and(|(credits, _)| credits)
+                {
                     return Err(Error::Conflict(runtime::auth::LOGIN_REJECTED));
                 }
                 let account = status.email.as_deref().and_then(account_fingerprint);
@@ -372,6 +434,7 @@ impl Manager {
                         pause: &pause,
                         binding: &binding,
                         digest: &expected_account,
+                        generation,
                     },
                 )?;
                 self.local
@@ -386,6 +449,7 @@ impl Manager {
 
     /// Verify a login installed outside the core, then continue quota-stopped work.
     pub async fn codex_switched(self: &Arc<Self>) -> (runtime::auth::Status, Vec<String>) {
+        let _transition = self.begin_codex_account_transition();
         self.invalidate_catalog(runtime::Kind::Codex);
         let status = self.codex_auth.verify(&self.config).await;
         let continued = if status.state == "connected" {
@@ -836,6 +900,7 @@ impl Manager {
 
     pub async fn codex_login(&self, request: String) -> Result<runtime::auth::Status> {
         self.check_codex_login()?;
+        let _transition = self.begin_codex_account_transition();
         Ok(self.codex_auth.login(&self.config, request).await)
     }
 
@@ -844,6 +909,7 @@ impl Manager {
         credentials: Value,
     ) -> Result<runtime::auth::Status> {
         self.check_codex_login()?;
+        let _transition = self.begin_codex_account_transition();
         let status = self
             .codex_auth
             .import(&self.config, &self.storage, credentials)
