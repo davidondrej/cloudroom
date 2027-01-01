@@ -4,7 +4,9 @@
 
 Open [App](https://app.bapx.in/) and sign in on bapx.in. Use **Create account**
 to check availability: creating an account still requires an invitation from
-your operator. Keep invitation links private. Signed-in members can use
+your operator. If signup is paused or temporarily unavailable, use **Check
+availability again** to refresh the current status without requesting a code.
+Keep invitation links private. Signed-in members can use
 **Account** and **Help** in the header. Help searches the published guides
 and links to the relevant section. Creating an identity or accepting a team
 invitation does not provision hosting or start billing.
