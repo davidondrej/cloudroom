@@ -18,7 +18,16 @@ and applies the stable installer's Dovecot 2.4 direct-home substitution.
 No Hestia panel, HTTP/web, SQL, FTP, DNS, POP3 or anti-virus daemon is added.
 Python is used only as an operator-side strict manifest validator/config
 materializer and PID1 supervisor, not an SMTP or IMAP implementation or a
-first-party web runtime. Exim and Dovecot handle the actual mail protocols.
+first-party web runtime. Exim and Dovecot handle the actual mail protocols. SMTP children only queue under
+no-new-privileges; the root supervisor starts one bounded native Exim queue
+run at a time so local delivery can drop to the ordinary mailbox owner
+without privilege regain. Retry timing remains native Exim policy. Restrict the
+native Exim executable to root and the private daemon group because the stock
+mail group is shared by mailbox owners. Tenant users cannot run Exim admin or
+sendmail commands. The supervisor is a trusted container-root operator process,
+not a tenant shell or network API; no privileged container or host maintenance
+identity is granted. See the [native queue-only option](https://www.exim.org/exim-html-current/doc/html/spec_html/ch-main_configuration.html)
+and [one-shot queue command](https://www.exim.org/exim-html-current/doc/html/spec_html/ch-the_exim_command_line.html).
 The package is intentionally a local-only **stage** (private .test identities,
 SMTP 2525 STARTTLS and IMAPS 2993 on the container's loopback). It cannot send
 outside the stage or receive public mail. No ingress, no Docker socket, no

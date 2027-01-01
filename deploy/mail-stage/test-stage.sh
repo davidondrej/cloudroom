@@ -108,7 +108,12 @@ def check_stage_tls():
     print("PASS: plaintext DATA and unauthenticated local From denied")
 original_phase1=phase1
 def phase1():
-    wait_ready(); check_stage_tls(); original_phase1()
+    wait_ready(); check_stage_tls()
+    for user in OWNER.values():
+        for command in ("/usr/sbin/exim4","/usr/sbin/sendmail"):
+            require(run("runuser","-u",user,"--","test","-x",command,check=False).returncode!=0,"tenant could execute native administration binary")
+    print("PASS: tenant native mail administration executable denied")
+    original_phase1()
 def qlogs(qid):
     path=Path("/var/spool/bapx-mail/logs/mainlog")
     return [x for x in path.read_text(errors="replace").splitlines() if qid in x.split()]

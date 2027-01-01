@@ -134,6 +134,9 @@ def guard():
     quota,period=(cg/"cpu.max").read_text().split()
     require(quota.isdigit() and int(quota)<=int(period), "CPU cap required")
     require(re.search(r"(?m)^NoNewPrivs:\s+1$",Path("/proc/self/status").read_text()), "no-new-privileges required")
+    binary=Path(EXIM).stat()
+    require(binary.st_uid==0 and binary.st_gid==grp.getgrnam("Debian-exim").gr_gid
+            and stat.S_IMODE(binary.st_mode)==0o4750,"private Exim executable mode required")
     require(not Path("/usr/local/hestia").exists(), "full panel prohibited")
     for name,wanted in PROVENANCE.items():
         data=(SOURCE/name).read_bytes()
@@ -197,7 +200,11 @@ def prepare_state(raw,topology,capacity,total):
             for sub in ("cur","new","tmp"):
                 directory(home/sub,0o700,usr,"mail",create=fresh)
     if fresh:
-        for p in marks: put(p,marker)
+        for p in marks:
+            put(p,marker)
+            fd=os.open(p.parent,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW)
+            try: os.fsync(fd)
+            finally: os.close(fd)
 
 def materialize(raw):
     directory(RUNTIME,0o751,group="mail")
@@ -256,6 +263,9 @@ smtp_accept_max = 16
 smtp_accept_max_per_host = 8
 smtp_receive_timeout = 30s
 message_size_limit = 2M
+# With no-new-privileges, SMTP children must only queue. The root PID1
+# invokes native queue runs; Exim drops to each mailbox's ordinary uid.
+queue_only = true
 disable_ipv6 = true
 spool_directory = /var/spool/bapx-mail/spool
 log_file_path = /var/spool/bapx-mail/logs/%slog
@@ -387,6 +397,9 @@ def serve():
     configure(raw)
     directory(Path("/run/dovecot"),0o755)
     children=[]
+    queue_job=None
+    next_queue=time.monotonic()
+    queue_started=0.0
     stopping=False
     def stop(*_):
         nonlocal stopping
@@ -395,12 +408,27 @@ def serve():
     signal.signal(signal.SIGINT, stop)
     try:
         children.append(subprocess.Popen(["dovecot","-F","-c",DOVECONF]))
-        children.append(subprocess.Popen([EXIM,"-bdf","-q15m"]))
+        children.append(subprocess.Popen([EXIM,"-bdf"]))
         print("private mail stage started",flush=True)
         while not stopping:
             require(all(c.poll() is None for c in children),"native daemon exited")
+            now=time.monotonic()
+            if queue_job is not None:
+                if queue_job.poll() is not None:
+                    require(queue_job.returncode==0,"native queue runner failed")
+                    queue_job=None
+                    next_queue=now+3
+                else:
+                    require(now-queue_started<=25,"native queue runner timed out")
+            if queue_job is None and now>=next_queue:
+                # Single native queue run, already effective root, so native
+                # local_delivery can drop to the owner without setuid regain.
+                # Never force retries or launch a second concurrent runner.
+                queue_job=subprocess.Popen([EXIM,"-q"])
+                queue_started=now
             time.sleep(.5)
     finally:
+        if queue_job is not None: children.append(queue_job)
         for c in children:
             if c.poll() is None: c.terminate()
         for c in children:
