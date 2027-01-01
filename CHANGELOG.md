@@ -5,6 +5,8 @@ See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified 
 ## Unreleased
 Earlier local-only and free plan entries are historical; they do not describe the planned paid-only Agency hosting launch.
 
+- Defer a remote child's self-archive report until its owed parent result settles, including terminal refusal; preserve retry, restart and visible-sibling safeguards. Real remote-parent acceptance is still pending.
+
 - Bound the signup availability check and offer an in-page retry when registration is closed or unavailable. Keep email-code signup and its external delivery/activation gated; account creation does not include hosting or start billing.
 
 - Pin the private hosting provider contract to the reviewed Hestia 1.10.11 source and quota overlay; require independently verified runtime provenance, without enabling managed hosting or changing the production provider installation.
