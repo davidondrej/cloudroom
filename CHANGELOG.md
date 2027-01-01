@@ -5,6 +5,8 @@ See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified 
 ## Unreleased
 Earlier local-only and free plan entries are historical; they do not describe the planned paid-only Agency hosting launch.
 
+- Keep remaining prompts paused after a matched Codex login rejection, including across restart and archive/restore; generic Resume cannot release an unverified billing-workspace queue. Inspect, cancel or explicitly reissue in a new session. Real-account acceptance remains pending.
+
 - Prepare a private Hestia-derived mail-only staging package with independently bounded persistent state and no public ingress. Existing-VPS acceptance, external email, public mail routing and account activation remain pending.
 
 - Defer a remote child's self-archive report until its owed parent result settles, including terminal refusal; preserve retry, restart and visible-sibling safeguards. Real remote-parent acceptance is still pending.
