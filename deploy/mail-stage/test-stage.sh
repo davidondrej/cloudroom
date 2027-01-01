@@ -28,6 +28,24 @@ test "$(git -C "$qa" rev-parse HEAD)" = 790a0af86aa4172312fd24756667863f3e477cda
 docker build --build-context "hestia=$hestia" --tag "$image" deploy/mail-stage
 export BAPX_MAIL_IMAGE_ID="$(docker image inspect "$image" --format '{{.Id}}')"
 docker image inspect "$BAPX_MAIL_IMAGE_ID" --format 'STAGE image id={{.Id}} bytes={{.Size}}'
+
+# Deterministic lifecycle guard: a reaped child PID must never be signaled
+# (it may belong to a different process group by the time shutdown runs).
+docker run --rm --network none --entrypoint python3 "$BAPX_MAIL_IMAGE_ID" -B -c '
+import sys
+sys.path.insert(0,"/opt/bapx-mail")
+import stage
+def unexpected(*_): raise AssertionError("reaped process group signal attempted")
+stage.os.killpg=unexpected
+class Reaped:
+    pid=999
+    def __init__(self,status): self.returncode=status
+    def wait(self,*a,**kw): raise AssertionError("reaped child wait attempted")
+for status in (0,1,-15): stage.terminate_group(Reaped(status))
+stage.terminate_group(None)
+print("PASS: already reaped native child is never signaled or waited")
+'
+
 docker run --rm --network none --entrypoint dpkg-query "$BAPX_MAIL_IMAGE_ID" \
   -W -f='${Package} ${Version}\n' exim4-daemon-heavy dovecot-core dovecot-imapd
 docker run --rm --network none --entrypoint sh "$BAPX_MAIL_IMAGE_ID" -ec \

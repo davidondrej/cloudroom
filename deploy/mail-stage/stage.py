@@ -409,7 +409,7 @@ def acquire_state_locks():
 
 def terminate_group(child,timeout=3):
     """Stop only a dedicated child process group, including native descendants."""
-    if child is None: return
+    if child is None or child.returncode is not None: return
     try: os.killpg(child.pid,signal.SIGTERM)
     except ProcessLookupError: pass
     try: child.wait(timeout=timeout)
