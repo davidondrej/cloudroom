@@ -17,7 +17,7 @@ const homePlans = `<div data-price-route="all" class="credential-bapx-pricing">
     <div><strong>bapX Pro</strong><span>₹2,000/month</span><small>Coming soon. 10 sites, 5 people and 25 GB shared workspace. Included mailbox allowance pending.</small></div>
     <div><strong>bapX Max</strong><span>₹5,000/month</span><small>Coming soon. 25 sites, 10 people, 62.5 GB shared workspace and 5 planned 1 GB business mailboxes.</small></div>
     <p>Paid checkout is not open.</p></div><div data-price-route="codex" hidden></div>`;
-const pricing = `5 February 2027 (IST). Paid checkout is not open yet. There is no free bapX hosting plan or trial. Use your own supported agent plan or API key. ₹100/month per GB. Each additional mailbox costs ₹100/month.
+const pricing = `5 February 2027 (IST). Paid checkout is not open yet. There is no free bapX hosting plan or trial. Use your own authorized, supported agent plan or API key. Your AI provider’s own charges remain separate; no separate bapX AI-credit subscription or additional generation-service subscription is required for the planned launch. Rendering and compute allowances remain pending before paid checkout opens. ₹100/month per GB. Each additional mailbox costs ₹100/month.
     <section class="download-grid" aria-label="bapX plans">
     <article class="download-card"><h2>Smart</h2><p>Coming soon</p><p>₹500/month</p><p>1 website · 3 people</p><p>5 GB shared workspace</p><p>1 mailbox with 1 GB</p></article>
     <article class="download-card"><h2>Pro</h2><p>Coming soon</p><p>₹2,000/month</p><p>10 websites · 5 people</p><p>25 GB shared workspace, including 5 GB bonus</p><p>Included mailbox allowance pending</p></article>
@@ -128,6 +128,10 @@ test("checkout CLI verifies a loopback image and fails on release drift", async 
     ["extra Pricing plan", "bapx.in/pricing/", [200, pricing.replace("</section>", '<article class="download-card"><h2>Trial</h2></article></section>')], /expected only Smart, Pro and Max/],
     ["incorrect Pricing copy", "www.bapx.in/pricing/", [200, pricing.replace("₹500/month", "₹700/month")], /Smart missing ₹500\/month/],
     ["incorrect mailbox allowance", "www.bapx.in/", [200, homepage.replace("1 planned 1 GB business mailbox", "1 planned 2 GB business mailbox")], /Smart missing 1 planned 1 GB business mailbox/],
+    ["missing authorized provider marker", "bapx.in/pricing/", [200, pricing.replace("Use your own authorized, supported agent plan or API key", "Use your own supported agent plan or API key")], /missing Use your own authorized/],
+    ["obsolete separate rendering charge copy", "bapx.in/pricing/", [200, pricing.replace("Rendering and compute allowances remain pending before paid checkout opens", "Rendering charges, where applicable, are separate")], /missing Rendering and compute allowances remain pending/],
+    ["required extra subscription copy", "bapx.in/pricing/", [200, pricing.replace("no separate bapX AI-credit subscription or additional generation-service subscription is required for the planned launch", "A separate bapX AI-credit subscription is required")], /missing no separate bapX AI-credit subscription/],
+    ["missing existing provider billing marker", "bapx.in/pricing/", [200, pricing.replace("Your AI provider’s own charges remain separate", "Provider charges not stated")], /missing Your AI provider/],
     ["checkout opening copy", "bapx.in/pricing/", [200, pricing.replace("Paid checkout is not open yet", "Paid checkout is now open")], /missing Paid checkout is not open yet/],
     ["wrong launch date", "www.bapx.in/", [200, homepage.replace("5 February 2027 (IST)", "1 January 2027 (IST)")], /missing 5 February 2027/],
     ["legacy free account label", "bapx.in/signup/", [200, signup + '<button>Create free account</button>'], /obsolete Free plan/],
