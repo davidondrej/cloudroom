@@ -100,11 +100,13 @@ impl Session {
                     receipt.command == "close"
                         && matches!(receipt.state.as_str(), "unknown" | "unknown_after_restart")
                 })
-            && self.receipts.values().all(|receipt| {
-                matches!(
-                    receipt.state.as_str(),
-                    "completed" | "interrupted" | "failed" | "unknown" | "unknown_after_restart"
-                )
+            && self.receipts.iter().all(|(request, receipt)| {
+                // Other unknown receipts can still be settled by finish_receipt_with.
+                self.close_request.as_ref() == Some(request)
+                    || matches!(
+                        receipt.state.as_str(),
+                        "completed" | "interrupted" | "failed" | "unknown_after_restart"
+                    )
             })
     }
 
@@ -601,6 +603,11 @@ mod tests {
         restarted.state = SessionState::Failed;
         restarted.receipts.get_mut("close").unwrap().state = "unknown_after_restart".into();
         assert!(restarted.cleaned_lost_close());
+        restarted.receipts.insert(
+            "old_prompt".into(),
+            receipt("old_prompt", "prompt", "unknown_after_restart"),
+        );
+        assert!(restarted.cleaned_lost_close());
 
         let mut queued = closed.clone();
         queued.queue.push("saved-prompt".into());
@@ -618,7 +625,14 @@ mod tests {
             .receipts
             .insert("start".into(), receipt("start", "start", "accepted"));
 
+        let mut uncertain = closed.clone();
+        uncertain.receipts.insert(
+            "other_prompt".into(),
+            receipt("other_prompt", "prompt", "unknown"),
+        );
+
         for (name, blocked) in [
+            ("unresolved unknown prompt", uncertain),
             ("paused auth queue", queued),
             ("pending close", pending),
             ("missing close receipt", missing),
