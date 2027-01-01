@@ -76,6 +76,40 @@ impl Session {
             )
     }
 
+    /// A failed close remains in the journal, even when native cleanup succeeded.
+    /// Only a terminal, uncertain close on a dead session with no saved work
+    /// may stop holding the sandbox. Never clear receipts or resume the session.
+    fn cleaned_lost_close(&self) -> bool {
+        matches!(self.state, SessionState::Failed | SessionState::ProcessLost)
+            && self.handle.is_none()
+            && self.harness_pid.is_none()
+            && !self.releasing
+            && self.current_request.is_none()
+            && self.current_turn.is_none()
+            && self.queue.is_empty()
+            && !self.compacting
+            && self.compact_request.is_none()
+            && self.rewind_request.is_none()
+            && self.continuing.is_none()
+            && !self.interrupt_pending()
+            && self
+                .close_request
+                .as_ref()
+                .and_then(|request| self.receipts.get(request))
+                .is_some_and(|receipt| {
+                    receipt.command == "close"
+                        && matches!(receipt.state.as_str(), "unknown" | "unknown_after_restart")
+                })
+            && self.receipts.iter().all(|(request, receipt)| {
+                // Other unknown receipts can still be settled by finish_receipt_with.
+                self.close_request.as_ref() == Some(request)
+                    || matches!(
+                        receipt.state.as_str(),
+                        "completed" | "interrupted" | "failed" | "unknown_after_restart"
+                    )
+            })
+    }
+
     /// Processes beyond the harness's count at launch: background jobs such as downloads, builds, or dev servers.
     /// Or a background Bash task Claude lists, which the count misses once a launch process (an MCP server) exits.
     pub(super) fn has_background_jobs(&self) -> bool {
@@ -252,7 +286,7 @@ impl Manager {
                 s.busy()
                     || s.compacting
                     || s.rewind_request.is_some()
-                    || s.close_request.is_some()
+                    || (s.close_request.is_some() && !s.cleaned_lost_close())
                     || s.interrupt_pending()
             });
         if let Some(session) = busy {
@@ -549,6 +583,135 @@ fn repo_targets(local: &Local) -> Vec<crate::workspace::repo_sync::Target> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_cleaned_terminal_close_without_saved_work_can_drain() {
+        let receipt = |id: &str, command: &str, state: &str| -> Receipt {
+            serde_json::from_value(json!({
+                "request_id": id, "command": command, "input": {}, "state": state,
+            }))
+            .unwrap()
+        };
+        let closed = Session {
+            state: SessionState::ProcessLost,
+            close_request: Some("close".into()),
+            receipts: [("close".into(), receipt("close", "close", "unknown"))].into(),
+            ..Default::default()
+        };
+        assert!(closed.cleaned_lost_close());
+        let mut restarted = closed.clone();
+        restarted.state = SessionState::Failed;
+        restarted.receipts.get_mut("close").unwrap().state = "unknown_after_restart".into();
+        assert!(restarted.cleaned_lost_close());
+        restarted.receipts.insert(
+            "old_prompt".into(),
+            receipt("old_prompt", "prompt", "unknown_after_restart"),
+        );
+        assert!(restarted.cleaned_lost_close());
+
+        let mut queued = closed.clone();
+        queued.queue.push("saved-prompt".into());
+        queued.queue_paused = true;
+        queued.codex_auth_pause = Some("auth-hold".into());
+        let mut pending = closed.clone();
+        pending.receipts.get_mut("close").unwrap().state = "accepted".into();
+        let mut missing = closed.clone();
+        missing.receipts.clear();
+        let mut stop = closed.clone();
+        stop.receipts
+            .insert("stop".into(), receipt("stop", "stop", "delivered"));
+        let mut other = closed.clone();
+        other
+            .receipts
+            .insert("start".into(), receipt("start", "start", "accepted"));
+
+        let mut uncertain = closed.clone();
+        uncertain.receipts.insert(
+            "other_prompt".into(),
+            receipt("other_prompt", "prompt", "unknown"),
+        );
+
+        for (name, blocked) in [
+            ("unresolved unknown prompt", uncertain),
+            ("paused auth queue", queued),
+            ("pending close", pending),
+            ("missing close receipt", missing),
+            ("pending stop", stop),
+            ("pending other receipt", other),
+            (
+                "unconfirmed process",
+                Session {
+                    harness_pid: Some(42),
+                    ..closed.clone()
+                },
+            ),
+            (
+                "release underway",
+                Session {
+                    releasing: true,
+                    ..closed.clone()
+                },
+            ),
+            (
+                "current request",
+                Session {
+                    current_request: Some("prompt".into()),
+                    ..closed.clone()
+                },
+            ),
+            (
+                "current native turn",
+                Session {
+                    current_turn: Some("turn".into()),
+                    ..closed.clone()
+                },
+            ),
+            (
+                "active compaction",
+                Session {
+                    compacting: true,
+                    ..closed.clone()
+                },
+            ),
+            (
+                "saved compaction request",
+                Session {
+                    compact_request: Some("compact".into()),
+                    ..closed.clone()
+                },
+            ),
+            (
+                "rewind",
+                Session {
+                    rewind_request: Some("rewind".into()),
+                    ..closed.clone()
+                },
+            ),
+            (
+                "continuation",
+                Session {
+                    continuing: Some("replacement".into()),
+                    ..closed.clone()
+                },
+            ),
+            (
+                "idle state",
+                Session {
+                    state: SessionState::Idle,
+                    ..closed.clone()
+                },
+            ),
+            (
+                "active state",
+                Session {
+                    state: SessionState::Running,
+                    ..closed.clone()
+                },
+            ),
+        ] {
+            assert!(!blocked.cleaned_lost_close(), "{name}");
+        }
+    }
 
     #[test]
     fn a_listed_bash_task_is_trusted_for_an_hour() {
