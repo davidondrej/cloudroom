@@ -205,14 +205,14 @@ export function publicPages() {
     </article>
   </section>
   <section class="download-next download-card">
-    <div><h2>Workspace storage and add-ons</h2><p>Your shared workspace holds project and website files, media uploads, and saved exports. Rendering charges, where applicable, are separate.</p><p>Additional shared workspace storage costs ₹100/month per GB. Each additional mailbox costs ₹100/month and has its own login and separate 1 GB of mail storage.</p>
+    <div><h2>Workspace storage and add-ons</h2><p>Your shared workspace holds project and website files, media uploads, and saved exports. Rendering and compute allowances remain pending before paid checkout opens.</p><p>Additional shared workspace storage costs ₹100/month per GB. Each additional mailbox costs ₹100/month and has its own login and separate 1 GB of mail storage.</p>
     <p>Paid checkout is not open yet. Hosted-site email is planned for eligible sites on verified domains and is separate from account verification email. There is no free bapX hosting plan or trial.</p></div>
   </section>
   <section class="download-next download-card">
     <div><h2>Custom Enterprise</h2><p>Discuss a dedicated VM or deployment on your own server.</p></div>
     <div class="download-next-links"><a href="mailto:${contact}?subject=bapX%20Enterprise%20inquiry">Contact sales</a></div>
   </section>
-  <p>Use your own supported agent plan or API key. Third-party model providers may charge separately. <a href="https://docs.bapx.in/release-notes/#pending">Check release and signup status</a>.</p>
+  <p>Use your own authorized, supported agent plan or API key. Your AI provider’s own charges remain separate; no separate bapX AI-credit subscription or additional generation-service subscription is required for the planned launch. <a href="https://docs.bapx.in/release-notes/#pending">Check release and signup status</a>.</p>
   <div class="download-next-links"><a href="${webApp}">Open your web account</a></div>
 </main>`,
     }),
