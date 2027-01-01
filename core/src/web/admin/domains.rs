@@ -147,6 +147,10 @@ mod tests {
     };
     use tokio::net::UdpSocket;
 
+    fn dmarc_txt() -> RData {
+        RData::TXT(TXT::try_from("v=DMARC1; p=none".to_string()).unwrap())
+    }
+
     #[test]
     fn wrong_owner_and_alias_cannot_be_direct_observations() {
         let owner = Name::from_ascii("_dmarc.bapx.in.").unwrap();
@@ -154,7 +158,7 @@ mod tests {
             Record::from_rdata(
                 Name::from_ascii(name).unwrap(),
                 300,
-                RData::TXT(TXT::new(vec!["v=DMARC1; p=none".to_string()])),
+                dmarc_txt(),
             )
         };
         let exact = txt("_DMARC.BAPX.IN.");
@@ -237,7 +241,7 @@ mod tests {
                         reply.answers.push(Record::from_rdata(
                             Name::from_ascii("_DMARC.BAPX.IN.").unwrap(),
                             300,
-                            RData::TXT(TXT::new(vec!["v=DMARC1; p=none".to_string()])),
+                            dmarc_txt(),
                         ));
                     }
                     RecordType::A => reply.answers.push(Record::from_rdata(
