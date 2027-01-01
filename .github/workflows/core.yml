@@ -22,6 +22,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && '2' || '1' }}
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
@@ -59,6 +60,35 @@ jobs:
           python3 tests/pi_http.py
           python3 tests/workspaces.py
           python3 tests/sync_e2e.py
+      - name: Verify actual Core rollback when session snapshot format changes
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          git cat-file -e "$BASE_SHA^{commit}" || git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          version_pattern='s/^const SNAPSHOT_VERSION: u32 = \([0-9][0-9]*\);$/\1/p'
+          previous="$(git show "$BASE_SHA:core/src/session/state.rs" | sed -n "$version_pattern")"
+          current="$(sed -n "$version_pattern" src/session/state.rs)"
+          test -n "$previous" && test -n "$current"
+          if [ "$previous" = "$current" ]; then
+            echo "Session snapshot format unchanged; no extra Core build."
+            exit 0
+          fi
+          echo "Testing isolated rollback from snapshot $current to $previous and back."
+          target="$PWD/target"
+          old="$RUNNER_TEMP/bapx-core-previous-src"
+          candidate="$RUNNER_TEMP/bapx-core-candidate"
+          previous_core="$RUNNER_TEMP/bapx-core-previous"
+          cp "$target/debug/cloudroom" "$candidate"
+          git worktree add --detach "$old" "$BASE_SHA"
+          trap 'cp "$candidate" "$target/debug/cloudroom"; git worktree remove "$old"' EXIT
+          cargo build --locked --manifest-path "$old/core/Cargo.toml" --target-dir "$target"
+          cp "$target/debug/cloudroom" "$previous_core"
+          cp "$candidate" "$target/debug/cloudroom"
+          BAPX_PREVIOUS_CORE="$previous_core" CLOUDROOM_BIN="$candidate" \
+            python3 tests/core_fixture.py \
+              RecoveryTests.test_rejected_codex_login_holds_later_queued_work \
+              RecoveryTests.test_rejected_codex_old_reader_explicit_resume_does_not_replay
       - name: Disposable SSH preview checks
         run: sudo python3 tests/previews_ssh.py --disposable
       - name: Disposable PostgreSQL checks

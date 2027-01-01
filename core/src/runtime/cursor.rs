@@ -936,6 +936,7 @@ impl Adapter for Protocol {
                         request,
                         status: status.into(),
                         error,
+                        codex_login_rejected: false,
                         text: state.last_text.clone(),
                     });
                 }

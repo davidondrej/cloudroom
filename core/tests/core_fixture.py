@@ -28,6 +28,7 @@ def codex():
     path.parent.mkdir(exist_ok=True)
     path.write_text('{"fixture":"start"}\n')
     children, turn, slow_exit, goal = {}, "", False, None
+    native_active = False
     login_cancelled = threading.Event()
 
     def finish_login(login_id):
@@ -52,9 +53,16 @@ def codex():
             method, params, result = message["method"], message.get("params", {}), {}
             if method == 'account/read':
                 mode = Path('auth-state').read_text() if Path('auth-state').exists() else 'ready'
-                result = {'account': None if mode == 'missing' else {'type': 'chatgpt', 'email': 'fixture@example.invalid', 'planType': 'plus'}, 'requiresOpenaiAuth': True}
+                email = Path('auth-email').read_text() if Path('auth-email').exists() else 'fixture@example.invalid'
+                if native_active and Path('native-auth-email').exists():
+                    email = Path('native-auth-email').read_text()
+                if native_active:
+                    Path('native-account-read').touch()
+                result = {'account': None if mode == 'missing' else {'type': 'chatgpt', 'email': email, 'planType': 'plus'}, 'requiresOpenaiAuth': True}
             elif method == 'account/rateLimits/read':
                 mode = Path('auth-state').read_text() if Path('auth-state').exists() else 'ready'
+                if native_active:
+                    Path('native-rate-limit-read').touch()
                 if mode in ('offline', 'unauthorized'):
                     send({'id': message['id'], 'error': {'code': -1, 'message': '401 Unauthorized' if mode == 'unauthorized' else 'Network unavailable'}})
                     continue
@@ -81,6 +89,7 @@ def codex():
                     {"model": "basic", "supportedReasoningEfforts": [{"reasoningEffort": "high"}]},
                 ], "nextCursor": None}
             elif method == "thread/start":
+                native_active = True
                 if params["model"] == "start-fails":
                     send({"id": message["id"], "error": {"code": -32602, "message": "model start-fails is unavailable\nsign in again"}})
                     continue
@@ -89,6 +98,7 @@ def codex():
                 slow_exit = params["model"] == "slow-exit"
                 result = {"thread": {"id": native, "path": str(path)}, "model": params["model"]}
             elif method == "thread/resume":
+                native_active = True
                 if Path("hold-resume").exists():
                     Path("resume-ready").touch()
                     Path(params['threadId']+'.resume-ready').touch()
@@ -129,9 +139,27 @@ def codex():
                 if text == "no-reply":
                     Path("no-reply").touch()
                     continue
+                if text == "delay archive rejected login":
+                    # A real accepted native turn, blocked before its terminal event. The archive
+                    # can queue an interrupt, but this fixture cannot read it until the release.
+                    turn = str(uuid.uuid4())
+                    send({"id": message["id"], "result": {"turn": {"id": turn}}})
+                    event("turn/started", turn={"id": turn, "status": "inProgress"})
+                    Path("archive-native-started").touch()
+                    while not Path("release").exists():
+                        time.sleep(.02)
+                    if Path("auth-state").read_text() == "unauthorized":
+                        refused = {"message": "fixture login rejected", "codexErrorInfo": "unauthorized"}
+                        event("error", turnId=turn, error=refused, willRetry=False)
+                        event("turn/completed", turn={"id": turn, "status": "failed", "error": refused})
+                    else:
+                        event("turn/completed", turn={"id": turn, "status": "completed"})
+                    continue
                 if text in ("delay", "limit-delay") or text.startswith("delay "):
                     while not Path("release").exists():
                         time.sleep(.02)
+                if Path("native-account-update").exists():
+                    event("account/updated", authMode="chatgpt", planType="plus")
                 turn = str(uuid.uuid4())
                 if text == "limit-delay":
                     # Ends like Codex's plan limit, resetting in 2 minutes.
@@ -142,6 +170,14 @@ def codex():
                     event("turn/completed", turn={"id": turn, "status": "failed", "error": {"message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"}})
                     continue
                 reply = {"id": message["id"], "result": {"turn": {"id": turn}}}
+                if Path('auth-state').exists() and Path('auth-state').read_text() == 'unauthorized':
+                    # The fixture refuses a refresh exactly as Codex does; no real account or network is used.
+                    refused = {"message": "Your access token could not be refreshed because your refresh token was already used.", "codexErrorInfo": "unauthorized"}
+                    send(reply)
+                    event("turn/started", turn={"id": turn, "status": "inProgress"})
+                    event("error", turnId=turn, error=refused, willRetry=False)
+                    event("turn/completed", turn={"id": turn, "status": "failed", "error": refused})
+                    continue
                 if text == "reply-first":
                     send(reply)
                     time.sleep(.05)
@@ -1185,6 +1221,336 @@ class RecoveryTests(unittest.TestCase):
         self.service.stop(crash=True); self.env["CLOUDROOM_PREVIOUS_EXIT"] = "137"; self.start(); self.ready()
         self.wait(lambda: child()["receipts"]["task_kid"]["state"] == "unknown_after_restart", "cut child turn")
         self.assertNotIn("error", child()["receipts"]["task_kid"])
+
+    def assert_auth_unbound(self, first, queued, text):
+        self.wait(lambda: self.status()["receipts"][first]["state"] == "failed", "rejected provider login")
+        self.wait(lambda: self.status()["state"] == "idle" and not self.status().get("current_request"), "rejected turn settled")
+        state = self.status()
+        self.assertEqual((state["queue_paused"], state["queue"], self.turns()), (True, [queued], [text]))
+        self.assertFalse(state["receipts"][state["codex_auth_pause"]]["input"]["account_bound"],
+                         "unproved native account must not bind the rejected queue")
+        self.assertEqual(list(self.state.glob("codex_auth_pause_*.account")), [])
+        self.assertFalse((self.repo / "native-account-read").exists())
+        self.assertFalse((self.repo / "native-rate-limit-read").exists())
+        self.assertNotIn("native-only@example.invalid", json.dumps(state))
+        for record in self.state.glob("*.record"):
+            self.assertNotIn("native-only@example.invalid", record.read_text())
+        self.assertNotIn("native-only@example.invalid", (self.root / "service.log").read_text())
+
+    def test_rejected_codex_login_different_native_account_is_unbound(self):
+        self.seed(); self.start(); self.ready()
+        (self.repo / "native-auth-email").write_text("native-only@example.invalid")
+        self.prompt("mismatch", "delay mismatch")
+        self.wait(lambda: self.turns() == ["delay mismatch"], "native start")
+        self.prompt("mismatch_pending", "pending")
+        (self.repo / "auth-state").write_text("unauthorized")
+        (self.repo / "release").touch()
+        self.assert_auth_unbound("mismatch", "mismatch_pending", "delay mismatch")
+        (self.repo / "auth-state").write_text("ready")
+        self.service.request("POST", "/v1/sessions/cr_seed/resume", {"request_id": "mismatch_resume"}, 409)
+        self.assertEqual(self.turns(), ["delay mismatch"])
+
+    def test_rejected_codex_login_switch_during_turn_is_unbound(self):
+        self.seed(); self.start(); self.ready()
+        self.prompt("switching", "delay switching")
+        self.wait(lambda: self.turns() == ["delay switching"], "native start")
+        self.prompt("switch_pending", "pending")
+        (self.repo / "auth-email").write_text("other@example.invalid")
+        self.service.request("POST", "/v1/accounts/codex/switched", {})
+        (self.repo / "auth-state").write_text("unauthorized")
+        (self.repo / "release").touch()
+        self.assert_auth_unbound("switching", "switch_pending", "delay switching")
+
+    def test_rejected_codex_login_native_update_during_turn_is_unbound(self):
+        self.seed(); self.start(); self.ready()
+        self.prompt("native_update", "delay native update")
+        self.wait(lambda: self.turns() == ["delay native update"], "native turn")
+        self.prompt("native_pending", "pending")
+        (self.repo / "native-account-update").touch()
+        (self.repo / "auth-state").write_text("unauthorized")
+        (self.repo / "release").touch()
+        self.assert_auth_unbound("native_update", "native_pending", "delay native update")
+
+    def test_rejected_codex_login_during_archive_remains_held_after_restore(self):
+        self.seed(); self.start(); self.ready()
+        login = self.repo / "auth-state"
+        before = self.service.request("GET", "/v1/accounts/codex")
+        self.assertEqual((before["state"], before["email"], before["plan"]),
+                         ("connected", "fixture@example.invalid", "plus"))
+        self.prompt("archive_first", "delay archive rejected login")
+        self.wait(lambda: (self.repo / "archive-native-started").exists(), "accepted fake native turn blocked on release")
+        self.wait(lambda: self.status()["current_request"] == "archive_first"
+                  and self.status().get("current_turn"), "matching accepted native turn")
+        self.assertEqual(self.turns(), ["delay archive rejected login"])
+        self.prompt("archive_second", "must stay queued")
+        self.prompt("archive_third", "also stays queued")
+        original_queue = ["archive_second", "archive_third"]
+        self.assertEqual(self.status()["queue"], original_queue)
+        self.service.request("POST", "/v1/sessions/cr_seed/archive",
+                             {"request_id": "archive_during_turn", "archived": True})
+        # The fake provider cannot finish or read the queued interrupt before the release file exists.
+        # Observe the actual archived same-session current request before letting rejection arrive.
+        self.assertFalse((self.repo / "release").exists())
+        self.wait(lambda: self.status()["archived"]
+                  and self.status()["current_request"] == "archive_first",
+                  "archive landed while matching native turn is still blocked")
+        self.assertEqual(self.status()["queue"], original_queue)
+        login.write_text("unauthorized")
+        (self.repo / "release").touch()
+        self.wait(lambda: self.status()["receipts"]["archive_first"]["state"] == "failed",
+                  "archived native rejection settled")
+        self.wait(lambda: not self.status().get("current_request")
+                  and self.status()["state"] in ("idle", "sleeping", "suspended"),
+                  "archived session stopped")
+        held = self.status()
+        self.assertTrue(held["archived"])
+        self.assertTrue(held["codex_auth_pause"].startswith("codex_auth_pause_"))
+        self.assertFalse(held["receipts"][held["codex_auth_pause"]]["input"]["account_bound"])
+        self.assertEqual((held["queue_paused"], held["queue"], self.turns()),
+                         (True, original_queue, ["delay archive rejected login"]))
+
+        self.service.request("POST", "/v1/sessions/cr_seed/archive",
+                             {"request_id": "restore_after_rejection", "archived": False})
+        self.assertFalse(self.status()["archived"])
+        login.write_text("ready")
+        same = self.service.request("POST", "/v1/accounts/codex/switched", {})
+        self.assertEqual((same["account"]["state"], same["account"]["email"], same["account"]["plan"]),
+                         (before["state"], before["email"], before["plan"]))
+        self.assertNotIn("cr_seed", same["continued"])
+        response = self.service.request("POST", "/v1/sessions/cr_seed/resume",
+                                        {"request_id": "restore_same_login"}, 409)
+        self.assertIn("billing workspace cannot be verified", response["error"])
+        email = self.repo / "auth-email"
+        email.write_text("different@example.invalid")
+        changed = self.service.request("POST", "/v1/accounts/codex/switched", {})
+        self.assertEqual(changed["account"]["email"], "different@example.invalid")
+        self.assertNotIn("cr_seed", changed["continued"])
+        response = self.service.request("POST", "/v1/sessions/cr_seed/resume",
+                                        {"request_id": "restore_other_login"}, 409)
+        self.assertIn("billing workspace cannot be verified", response["error"])
+        self.assertEqual((self.status()["queue_paused"], self.status()["queue"], self.turns()),
+                         (True, original_queue, ["delay archive rejected login"]))
+        self.assertEqual(self.status()["receipts"]["archive_first"]["state"], "failed")
+        self.assertEqual(list(self.state.glob("codex_auth_pause_*.account")), [])
+
+    def test_rejected_codex_login_holds_later_queued_work(self):
+        self.seed(); self.start(); self.ready()
+        login = self.repo / "auth-state"
+        before = self.service.request("GET", "/v1/accounts/codex")
+        self.assertEqual((before["state"], before["email"], before["plan"]),
+                         ("connected", "fixture@example.invalid", "plus"))
+        self.prompt("auth_first", "delay auth first")
+        self.wait(lambda: self.status()["current_request"] == "auth_first", "first auth turn running")
+        self.wait(lambda: self.turns() == ["delay auth first"], "fake provider received first turn")
+        self.prompt("auth_second", "auth second")
+        self.prompt("auth_third", "auth third")
+        original_queue = ["auth_second", "auth_third"]
+        self.assertEqual(self.status()["queue"], original_queue)
+        login.write_text("unauthorized")
+        (self.repo / "release").touch()
+        self.wait(lambda: self.status()["receipts"]["auth_first"]["state"] == "failed", "auth rejection")
+        self.wait(lambda: self.status()["state"] == "idle" and not self.status().get("current_request"), "auth queue settles")
+        state = self.status()
+        self.assertEqual((state["queue_paused"], state["queue"], self.turns()),
+                         (True, original_queue, ["delay auth first"]))
+        self.assertIn("billing workspace cannot be verified", state["receipts"]["auth_first"]["error"])
+        self.assertIn("Remaining prompts stay paused", state["receipts"]["auth_first"]["error"])
+        self.assertTrue(state["codex_auth_pause"].startswith("codex_auth_pause_"))
+        self.assertFalse(state["receipts"][state["codex_auth_pause"]]["input"]["account_bound"])
+        self.assertEqual(list(self.state.glob("codex_auth_pause_*.account")), [])
+        self.assertFalse((self.repo / "native-account-read").exists())
+        self.assertFalse((self.repo / "native-rate-limit-read").exists())
+
+        # Candidate -> exact previous Core -> candidate. Both readers preserve the ordinary durable Stop.
+        self.service.stop()
+        snapshot = self.state / "snapshot.json"
+        candidate_version = json.loads(snapshot.read_text())["version"]
+        if previous := os.environ.get("BAPX_PREVIOUS_CORE"):
+            import core_e2e
+            candidate = core_e2e.BINARY
+            try:
+                core_e2e.BINARY = Path(previous)
+                self.start(); self.ready()
+                old = self.status()
+                self.assertEqual((old["queue_paused"], old["queue"], self.turns()),
+                                 (True, original_queue, ["delay auth first"]))
+                self.service.stop()
+                self.assertNotEqual(json.loads(snapshot.read_text())["version"], candidate_version)
+            finally:
+                core_e2e.BINARY = candidate
+        self.start(); self.ready()
+        self.assertEqual((self.status()["queue_paused"], self.status()["queue"], self.turns()),
+                         (True, original_queue, ["delay auth first"]))
+        self.assertTrue(self.status()["codex_auth_pause"])
+        if os.environ.get("BAPX_PREVIOUS_CORE"):
+            print("bapX rejected-login rollback: candidate -> previous -> candidate journal replay verified", flush=True)
+
+        def denied_resume(key):
+            response = self.service.request("POST", "/v1/sessions/cr_seed/resume", {"request_id": key}, 409)
+            self.assertIn("billing workspace cannot be verified", response["error"])
+            self.assertIn("Remaining prompts stay paused", response["error"])
+            self.assertEqual((self.status()["queue_paused"], self.status()["queue"], self.turns()),
+                             (True, original_queue, ["delay auth first"]))
+
+        denied_resume("dead_login")
+        login.write_text("ready")
+        email = self.repo / "auth-email"
+        email.write_text("another@example.invalid")
+        denied_resume("different_email")
+        email.unlink()
+        same = self.service.request("POST", "/v1/accounts/codex/switched", {})
+        self.assertEqual((same["account"]["state"], same["account"]["email"], same["account"]["plan"]),
+                         (before["state"], before["email"], before["plan"]))
+        self.assertNotIn("cr_seed", same["continued"])
+        # Same displayed email and plan are not proof of the original billing workspace.
+        denied_resume("same_email_plan")
+        self.service.stop(); self.start(); self.ready()
+        denied_resume("same_email_plan_after_restart")
+        self.service.request("POST", "/v1/sessions/cr_seed/stop", {"request_id": "user_stop"}, 202)
+        self.assertEqual(self.status()["codex_auth_pause"], "user_stop")
+        denied_resume("user_stop_stays_held")
+        self.service.request("POST", "/v1/sessions/cr_seed/resume",
+                             {"request_id": "keep_held", "keep_paused": True}, 202)
+        self.assertEqual((self.status()["queue_paused"], self.status()["queue"], self.turns()),
+                         (True, original_queue, ["delay auth first"]))
+
+        self.service.request("POST", "/v1/sessions",
+                             {"request_id": "sibling", "harness": "codex", "model": "fixture"}, 202)
+        sibling = lambda: self.service.session("cr_sibling")
+        self.wait(lambda: sibling()["state"] == "idle", "separate Codex session")
+        self.service.request("POST", "/v1/sessions/cr_sibling/prompts",
+                             {"request_id": "sibling_running", "text": "hold-turn"}, 202)
+        self.wait(lambda: sibling()["state"] == "running", "sibling turn")
+        self.service.request("POST", "/v1/sessions/cr_sibling/prompts",
+                             {"request_id": "sibling_queued", "text": "untouched"}, 202)
+        self.service.request("POST", "/v1/sessions/cr_sibling/archive",
+                             {"request_id": "sibling_archive", "archived": True})
+        self.wait(lambda: sibling()["archived"] and sibling()["queue_paused"]
+                  and sibling()["state"] in ("idle", "sleeping") and not sibling().get("current_request"),
+                  "archived sibling")
+        sibling_before = (sibling()["native_id"], sibling()["queue"],
+                          sibling()["receipts"]["sibling_queued"]["state"])
+
+        # Cancel is an explicit user action, not an automatic consequence of a rejected login.
+        self.service.request("POST", "/v1/sessions/cr_seed/cancel",
+                             {"request_id": "cancel_held", "target_request_id": "auth_second"}, 202)
+        self.assertEqual(self.status()["queue"], ["auth_third"])
+        self.assertTrue(self.status()["queue_paused"])
+        self.assertIn("auth_second", self.status()["receipts"])
+        self.assertEqual(self.status()["receipts"]["cancel_held"]["state"], "completed")
+        self.assertEqual(self.status()["receipts"]["auth_first"]["state"], "failed")
+        self.assertEqual(self.status()["native_id"], self.native)
+
+        # Reissuing is a new, explicitly submitted prompt in a separate session under the chosen login.
+        self.service.request("POST", "/v1/sessions",
+                             {"request_id": "reissue", "harness": "codex", "model": "fixture"}, 202)
+        reissue = lambda: self.service.session("cr_reissue")
+        self.wait(lambda: reissue()["state"] == "idle", "new explicit session")
+        self.service.request("POST", "/v1/sessions/cr_reissue/prompts",
+                             {"request_id": "manual_reissue", "text": "auth second"}, 202)
+        self.wait(lambda: reissue()["receipts"]["manual_reissue"]["state"] == "completed",
+                  "explicit new prompt completed")
+        self.service.stop(); self.start(); self.ready()
+        self.assertEqual((self.status()["queue_paused"], self.status()["queue"], self.turns()),
+                         (True, ["auth_third"], ["delay auth first"]))
+        self.assertEqual(self.status()["receipts"]["auth_first"]["state"], "failed")
+        self.assertIn("auth_second", self.status()["receipts"])
+        self.assertTrue(sibling()["archived"])
+        self.assertEqual((sibling()["native_id"], sibling()["queue"],
+                          sibling()["receipts"]["sibling_queued"]["state"]), sibling_before)
+        self.assertEqual(list(self.state.glob("codex_auth_pause_*.account")), [])
+        self.assertFalse((self.repo / "native-account-read").exists())
+        self.assertFalse((self.repo / "native-rate-limit-read").exists())
+
+    def test_rejected_codex_legacy_email_binding_cannot_authorize_resume(self):
+        # Even a prior candidate's synthetic bound receipt and sidecar confer no authority.
+        pause = "codex_auth_pause_5_123"
+        pending = {"request_id": "legacy_queued", "command": "prompt", "state": "accepted",
+                   "input": {"text": "hold legacy queue"}}
+        stop = {"request_id": pause, "command": "stop", "state": "completed",
+                "input": {"codex_auth_pause": True, "account_bound": True}}
+        self.seed([("receipt", pending), ("receipt", {**stop, "state": "accepted"}), ("receipt", stop)])
+        sidecar = self.state / f"{pause}.account"
+        from hashlib import sha256
+        legacy_digest = sha256(b"fixture@example.invalid").hexdigest()
+        sidecar.write_text(legacy_digest)
+        sidecar.chmod(0o600)
+        self.start(); self.ready()
+        self.assertEqual((self.status()["queue_paused"], self.status()["queue"]),
+                         (True, ["legacy_queued"]))
+        response = self.service.request("POST", "/v1/sessions/cr_seed/resume",
+                                        {"request_id": "legacy_binding_resume"}, 409)
+        self.assertIn("billing workspace cannot be verified", response["error"])
+        self.assertEqual((self.status()["queue_paused"], self.status()["queue"], self.turns()),
+                         (True, ["legacy_queued"], []))
+        self.assertEqual(sidecar.read_text(), legacy_digest)
+
+    def test_rejected_codex_without_prior_verified_identity_stays_held(self):
+        self.seed(); self.start(); self.ready()
+        email = self.repo / "auth-email"
+        email.write_text("")
+        self.prompt("unknown_first", "delay unknown")
+        self.wait(lambda: self.status()["current_request"] == "unknown_first", "unknown account turn")
+        self.wait(lambda: self.turns() == ["delay unknown"], "fake provider received unknown-account turn")
+        self.prompt("unknown_second", "must stay queued")
+        (self.repo / "auth-state").write_text("unauthorized")
+        (self.repo / "release").touch()
+        self.wait(lambda: self.status()["state"] == "idle" and self.status()["queue_paused"],
+                  "held without identity")
+        self.assertEqual(self.status()["queue"], ["unknown_second"])
+        self.assertEqual(list(self.state.glob("codex_auth_pause_*.account")), [])
+        email.unlink()
+        (self.repo / "auth-state").write_text("ready")
+        self.service.request("POST", "/v1/sessions/cr_seed/resume", {"request_id": "unknown_resume"}, 409)
+        self.assertEqual((self.status()["queue_paused"], self.status()["queue"], self.turns()),
+                         (True, ["unknown_second"], ["delay unknown"]))
+
+    @unittest.skipUnless(os.environ.get("BAPX_PREVIOUS_CORE"), "requires previous Core executable")
+    def test_rejected_codex_old_reader_explicit_resume_does_not_replay(self):
+        self.seed(); self.start(); self.ready()
+        self.prompt("old_first", "delay old auth")
+        self.wait(lambda: self.status()["current_request"] == "old_first", "old auth turn")
+        self.wait(lambda: self.turns() == ["delay old auth"], "fake provider received old-reader turn")
+        self.prompt("old_pending", "old pending")
+        (self.repo / "auth-state").write_text("unauthorized")
+        (self.repo / "release").touch()
+        self.wait(lambda: self.status()["queue_paused"] and self.status()["state"] == "idle",
+                  "candidate holds queue")
+        self.assertEqual(self.status()["queue"], ["old_pending"])
+        auth_receipt = self.status()["codex_auth_pause"]
+        self.service.stop()
+        import core_e2e
+        candidate = core_e2e.BINARY
+        try:
+            core_e2e.BINARY = Path(os.environ["BAPX_PREVIOUS_CORE"])
+            self.start(); self.ready()
+            self.assertEqual((self.status()["queue_paused"], self.status()["queue"], self.turns()),
+                             (True, ["old_pending"], ["delay old auth"]))
+            # The old binary can manually release an ordinary Stop. This is rollback behavior,
+            # not a guarantee that the old binary verifies the original workspace.
+            (self.repo / "auth-state").write_text("ready")
+            self.service.request("POST", "/v1/sessions/cr_seed/resume",
+                                 {"request_id": "legacy_resume"}, 202)
+            self.wait(lambda: self.status()["receipts"]["old_pending"]["state"] == "completed",
+                      "legacy explicit resume completed old queue")
+            self.assertEqual(self.turns(), ["delay old auth", "old pending"])
+            self.service.stop()
+        finally:
+            core_e2e.BINARY = candidate
+        self.start(); self.ready()
+        self.assertEqual((self.status()["queue_paused"], self.status()["queue"], self.turns()),
+                         (False, [], ["delay old auth", "old pending"]))
+        self.assertNotIn("codex_auth_pause", self.status())
+        self.assertEqual(self.status()["receipts"]["old_pending"]["state"], "completed")
+        self.assertEqual(self.status()["receipts"]["old_first"]["state"], "failed")
+        self.assertEqual(self.status()["native_id"], self.native)
+        # A stale original authentication receipt cannot be supplied as a new Stop.
+        self.service.request("POST", "/v1/sessions/cr_seed/stop",
+                             {"request_id": auth_receipt}, 409)
+        self.service.request("POST", "/v1/sessions/cr_seed/resume",
+                             {"request_id": "legacy_resume"}, 202)
+        self.assertEqual(self.turns(), ["delay old auth", "old pending"])
+        print("bapX rollback explicit legacy Resume: original IDs completed once, no replay", flush=True)
 
     def test_manual_stop_keeps_queue_paused_across_restart_until_resume(self):
         self.seed(); self.start(); self.ready()

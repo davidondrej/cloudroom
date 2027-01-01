@@ -323,6 +323,7 @@ fn redacted(message: &str) -> String {
 }
 /// Codex refused the saved login (401 or similar), as opposed to having none.
 pub const LOGIN_REJECTED: &str = "Your Codex login is missing or expired. Sign in again.";
+pub const LOGIN_QUEUE_HELD: &str = "Codex rejected the login. The original billing workspace cannot be verified. Remaining prompts stay paused. Inspect, cancel, or reissue in a new session.";
 /// A failed check goes to Core's local log with Codex's own words, so we can see why Cloud refused a login.
 /// Only a new error is logged, so a long outage's retries don't fill the log.
 fn failure(error: io::Error) -> Status {

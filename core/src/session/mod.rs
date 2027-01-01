@@ -149,6 +149,10 @@ pub struct Session {
     /// `tell` lifts it. A user's Stop while paused makes it the user's until a resume.
     #[serde(default)]
     pub agent_paused: bool,
+    /// A rejected Codex login keeps the queue paused because its original billing workspace is unverified.
+    /// The latest Stop receipt identifies the hold, including a later Stop by the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_auth_pause: Option<String>,
     #[serde(default)]
     pub compacting: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2285,6 +2289,12 @@ impl Manager {
         let (receipt, next) = {
             let mut local = self.local.lock().unwrap();
             let session = local.sessions.get(id).ok_or(Error::NotFound)?;
+            // Only the native Codex authentication event may create a provider-authentication Stop.
+            if request.starts_with(state::CODEX_AUTH_PAUSE)
+                || input.get("codex_auth_pause").is_some()
+            {
+                return Err(Error::Conflict("reserved authentication pause receipt"));
+            }
             if let CommandOrigin::TellRevival { tell, origin } = &origin {
                 // The website has already authorized relayed tells. A local parent
                 // must still own the child now, not merely when it sent the tell.
@@ -2308,6 +2318,12 @@ impl Manager {
             }
             if let Some(receipt) = Self::retry(session, &request, command, &input)? {
                 return Ok(receipt);
+            }
+            if command == "resume"
+                && input["keep_paused"] != true
+                && session.codex_auth_pause.is_some()
+            {
+                return Err(Error::Conflict(runtime::auth::LOGIN_QUEUE_HELD));
             }
             // Revalidate local related messages as they are accepted (#1296).
             if let CommandOrigin::RelatedMessage(Some(sender)) = origin
@@ -3802,6 +3818,7 @@ impl Manager {
                 request,
                 status,
                 mut error,
+                codex_login_rejected,
                 text,
             } => {
                 // Only a loop that will fire may promise a resume time.
@@ -3816,6 +3833,14 @@ impl Manager {
                     }
                 }
                 if local.sessions[id].current_request.as_deref() == Some(&request) {
+                    if codex_login_rejected
+                        && status == "failed"
+                        && local.sessions[id].harness == runtime::Kind::Codex
+                    {
+                        // Archive may be restored later. Persist the hold even while archived, before
+                        // settling this same-process, same-request rejected turn.
+                        local.hold_codex_auth(id)?;
+                    }
                     let session = &local.sessions[id];
                     let checkpoint = session
                         .current_turn

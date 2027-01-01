@@ -685,9 +685,17 @@ impl Adapter for Protocol {
                     let said = error.as_deref().unwrap_or("usage limit reached");
                     error = Some(super::plan_limit_error("Codex", resets, said));
                 }
-                events.extend(state.finished(
+                // Carry rejection only on this request's accepted terminal event, not a separate signal
+                // that could arrive after a compaction or an obsolete duplicate has advanced the queue.
+                let rejected = params["turn"]["status"] == "failed"
+                    && params["turn"]["error"]["codexErrorInfo"] == "unauthorized";
+                if rejected {
+                    error = Some(super::auth::LOGIN_QUEUE_HELD.to_owned());
+                }
+                events.extend(state.finished_with_codex_rejection(
                     params["turn"]["status"].as_str().unwrap_or("unknown"),
                     error,
+                    rejected,
                 ));
             }
             _ => {}
@@ -893,6 +901,111 @@ mod tests {
         assert!(ended("cyberPolicy"));
         assert!(ended("misalignmentPolicyViolation"));
         assert!(!ended("serverOverloaded"));
+    }
+
+    #[test]
+    fn rejected_login_belongs_only_to_an_accepted_matching_native_turn() {
+        let profile = HarnessConfig {
+            binary: "codex".into(),
+            home: "/nonexistent".into(),
+            model: "fixture".into(),
+            provider: None,
+        };
+        let mut codex = Protocol::new(&profile, None, None);
+        codex.root = Some("root".into());
+        let frame = |thread: &str, turn: &str, info: &str, message: &str| {
+            json!({"method":"turn/completed","params":{"threadId":thread,"turn":{
+                "id":turn,"status":"failed","error":{"message":message,"codexErrorInfo":info}}}})
+        };
+        let unmatched = |events: &[Event]| {
+            assert!(!events.iter().any(|event| matches!(
+                event,
+                Event::Finished { .. } | Event::Authentication { .. }
+            )));
+        };
+        let mut current = Progress {
+            native_turn: Some("turn-current".into()),
+            request: Some("request-current".into()),
+            ..Default::default()
+        };
+        for value in [
+            frame("root", "turn-stale", "unauthorized", "old turn"),
+            frame("child", "turn-current", "unauthorized", "other thread"),
+        ] {
+            let events = codex
+                .receive(&value, value.to_string(), &mut current)
+                .unwrap();
+            unmatched(&events);
+            assert!(!current.finished);
+        }
+        let value = frame("root", "turn-current", "unauthorized", "rejected");
+        let events = codex
+            .receive(&value, value.to_string(), &mut current)
+            .unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::Finished { request, status, error, codex_login_rejected: true, .. }
+                if request == "request-current"
+                    && status == "failed"
+                    && error.as_deref() == Some(super::super::auth::LOGIN_QUEUE_HELD)
+        )));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, Event::Authentication { .. }))
+        );
+        assert!(current.finished);
+        unmatched(
+            &codex
+                .receive(&value, value.to_string(), &mut current)
+                .unwrap(),
+        );
+
+        let mut missing_request = Progress {
+            native_turn: Some("turn-current".into()),
+            ..Default::default()
+        };
+        unmatched(
+            &codex
+                .receive(&value, value.to_string(), &mut missing_request)
+                .unwrap(),
+        );
+
+        // A compaction terminal event with no prompt request may settle the compaction,
+        // not mark whichever queued prompt the manager may advance next as rejected.
+        codex.compaction = Some((17, Some("compact-turn".into())));
+        let mut compact = Progress {
+            native_turn: Some("compact-turn".into()),
+            ..Default::default()
+        };
+        let value = frame("root", "compact-turn", "unauthorized", "compaction refused");
+        let events = codex
+            .receive(&value, value.to_string(), &mut compact)
+            .unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event, Event::Compacted { status } if status == "failed"
+        )));
+        unmatched(&events);
+
+        // Matching error text from some other failure is not a provider authentication rejection.
+        let mut later = Progress {
+            native_turn: Some("turn-later".into()),
+            request: Some("request-later".into()),
+            ..Default::default()
+        };
+        let value = frame(
+            "root",
+            "turn-later",
+            "serverOverloaded",
+            super::super::auth::LOGIN_QUEUE_HELD,
+        );
+        let events = codex
+            .receive(&value, value.to_string(), &mut later)
+            .unwrap();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            Event::Finished { request, codex_login_rejected: false, .. } if request == "request-later"
+        )));
     }
 
     #[test]
