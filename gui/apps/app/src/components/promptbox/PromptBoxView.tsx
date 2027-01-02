@@ -62,7 +62,10 @@ type VoicePhase = "starting" | "recording" | "transcribing";
 type VoiceStage = "hidden" | "entering" | "active" | "exiting";
 
 /** Fades the voice bar over the action row from the click until transcription ends. */
-export function usePromptVoiceAction(voice: PromptVoiceConfig | undefined) {
+export function usePromptVoiceAction(
+  voice: PromptVoiceConfig | undefined,
+  formRef: RefObject<HTMLFormElement | null>,
+) {
   const phase: VoicePhase | null =
     voice && voice.state !== "idle" && voice.state !== "error"
       ? voice.state
@@ -141,18 +144,49 @@ export function usePromptVoiceAction(voice: PromptVoiceConfig | undefined) {
     voice?.cancel();
   }, [cancelEnter, fadeOut, voice]);
 
-  // Escape cancels a recording from anywhere, before any other handler sees it.
+  // Capture voice shortcuts before the editor can handle Enter as Send.
   useEffect(() => {
     if (!isActive || !voice) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.defaultPrevented) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        cancel();
+        return;
+      }
+      if (
+        voice.state !== "recording" ||
+        event.key !== "Enter" ||
+        event.altKey ||
+        event.ctrlKey ||
+        event.metaKey ||
+        event.shiftKey ||
+        event.isComposing ||
+        event.keyCode === 229
+      ) {
+        return;
+      }
+
+      const target = event.target;
+      // Starting voice can blur the editor, leaving the body as the key target.
+      const inEditor =
+        target instanceof Element &&
+        formRef.current
+          ?.querySelector("[data-promptbox-editor-content]")
+          ?.contains(target);
+      const fromBlurredComposer =
+        target === document.body &&
+        document.querySelectorAll("[data-promptbox-voice-active]").length === 1;
+      if (!inEditor && !fromBlurredComposer) return;
+
       event.preventDefault();
       event.stopPropagation();
-      cancel();
+      if (!event.repeat) void voice.stop();
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [cancel, isActive, voice]);
+  }, [cancel, formRef, isActive, voice]);
 
   /** Fades the bar out and resolves when it is gone, so a send can follow the animation. */
   const playCompletion = useCallback((): Promise<void> => {
