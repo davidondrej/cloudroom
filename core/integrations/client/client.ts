@@ -1033,6 +1033,18 @@ export class CloudroomClient {
     );
   }
 
+  /** Checks whether a saved session can resume. The native resume handshake is a separate step. */
+  async sessionRecovery(
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<{ status: "ready" | "empty" | "missing" | "unavailable"; message: string }> {
+    const { status, message } = await this.#json(`${sessionPath(sessionId)}/recovery`, undefined, signal);
+    if (status !== "ready" && status !== "empty" && status !== "missing" && status !== "unavailable") {
+      throw new CloudroomError("Invalid Cloudroom recovery status");
+    }
+    return { status, message: text(message) };
+  }
+
   async sessionWorkspace(sessionId: string, signal?: AbortSignal): Promise<{ path: string; branch: string | null; head: string | null }> {
     const value = await this.#json(`${sessionPath(sessionId)}/workspace`, undefined, signal);
     return {
