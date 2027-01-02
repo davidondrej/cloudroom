@@ -188,6 +188,30 @@ describe("answering a single-select question", () => {
     } satisfies InteractionResponse);
   });
 
+  it("submits Other with Enter and leaves Shift+Enter and IME confirmation alone", () => {
+    const submit = vi.fn(async (_response: InteractionResponse) => undefined);
+    const slot = render(singleSelect, { submit });
+
+    fireEvent.click(getButtonByText(slot, "Other…"));
+    const textarea = slot.getByLabelText("Database answer");
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(submit).not.toHaveBeenCalled();
+
+    fireEvent.change(textarea, { target: { value: "DuckDB" } });
+    expect(fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true })).toBe(
+      true,
+    );
+    expect(fireEvent.keyDown(textarea, { key: "Enter", isComposing: true })).toBe(
+      true,
+    );
+    expect(submit).not.toHaveBeenCalled();
+
+    expect(fireEvent.keyDown(textarea, { key: "Enter" })).toBe(false);
+    expect(submit).toHaveBeenCalledExactlyOnceWith({
+      answers: { q0: { selected: [], freeText: "DuckDB" } },
+    });
+  });
+
   it("selects an option with its number-key shortcut", () => {
     const submit = vi.fn<(value: InteractionResponse) => Promise<void>>(
       async () => undefined,
@@ -264,6 +288,25 @@ describe("multi-select and multi-question flows", () => {
         q1: { selected: ["q1o0"] },
       },
     } satisfies InteractionResponse);
+  });
+
+  it("advances to the next question when Enter confirms Other", () => {
+    const submit = vi.fn(async (_response: InteractionResponse) => undefined);
+    const slot = render(multi, { submit });
+
+    fireEvent.click(getButtonByText(slot, "Other…"));
+    const textarea = slot.getByLabelText("Extras answer");
+    fireEvent.change(textarea, { target: { value: "Alerts" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+
+    expect(submit).not.toHaveBeenCalled();
+    fireEvent.click(getButtonByText(slot, "SQLite"));
+    expect(submit).toHaveBeenCalledExactlyOnceWith({
+      answers: {
+        q0: { selected: [], freeText: "Alerts" },
+        q1: { selected: ["q1o1"] },
+      },
+    });
   });
 
   it("cancels the request instead of submitting", () => {
