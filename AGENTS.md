@@ -71,8 +71,38 @@ blocker and the safe fallback used.
 - Ship portable agent workflows as Agent Skills and callable tool interfaces
   through MCP. Verify native discovery in the clients listed in
   `gui/docs/configuration.md`. Desktop UI extensions use the Agency plugin runtime.
-- `deploy/` owns the public web image and VPS deployment instructions.
-  Web deployments use the verified image from `main`.
+- `deploy/` owns the public web image and the current Hostinger public
+  development-preview deployment instructions. Until an approved AWS migration,
+  preview web deployments use the verified image from `main`.
+
+## Development preview and commercial hosting capacity
+
+- The current Hostinger VPS is solely for bapX development, testing, and
+  the first-party public development preview. Treat its serving and rollback
+  checks as real preview-release evidence, not commercial customer hosting
+  acceptance or AWS capacity evidence. Do not use its disk, RAM, CPU, current
+  use or invoice to set commercial plan prices, quotas, margins or capacity.
+- Do not buy another development VPS. Do not provision AWS resources, incur
+  spend, reserve/commit capacity or initiate a migration until the product is
+  launch-ready and the owner explicitly approves the specific AWS migration.
+  Continue authorized development and preview verification on existing
+  resources while that gate remains closed.
+- The standard Smart, Pro and Max paid hosting plans target one shared bapX
+  elastic compute pool on AWS and shared public ingress/IP across customers,
+  not resale of dedicated VMs or dedicated IPs per business.
+  Scale aggregate measured demand; expand persistent storage separately from
+  compute. Enforce per-tenant isolation, resource limits and security controls.
+  Use on-demand hosted-app and agent lifecycles that can release idle compute
+  without deleting persistent tenant data. Prove these behaviors before
+  describing them as available.
+- Keep the compute-cost target at 10% of paid plan revenue, use customer-owned
+  authorized AI plans or API keys, and retain paid-only hosting. Model or
+  measure aggregate cost and workload on the intended architecture; do not
+  treat estimates, development-VPS metrics or isolated fixtures as measured
+  commercial profitability. Do not promise unlimited compute, bandwidth,
+  concurrency or capacity. Choose an exact AWS topology, service/SKU and
+  scaling limits only after the relevant proof and approval, not by assuming a
+  speculative service stack.
 
 ## First-party runtime and customer deployments
 
@@ -122,9 +152,11 @@ required checks. For a web change, confirm the served SHA and exercise the
 changed behavior in a real browser before calling it shipped. An open PR,
 green CI, a diagnostics report, an isolated smoke test, or a completed agent
 turn is not completion. Meet all agreed acceptance criteria for the in-scope
-user journey in production. Small increments are fine; a minimal demo is
-not the final deliverable. Fix recoverable blockers and keep independent
-work moving when an external dependency requires owner action. If a gate cannot be
+user journey on its authorized target. For the current public development
+preview, a verified live release does not establish commercial launch readiness.
+Small increments are fine; a minimal demo is not the final deliverable. Fix
+recoverable blockers and keep independent work moving when an external
+dependency requires owner action. If a gate cannot be
 cleared, leave a concise handoff with the exact blocker, evidence, and next
 safe action; report non-deploying changes according to their actual scope.
 
@@ -230,13 +262,15 @@ superseded releases.
   QA signed off on the exact PR head. Confirm the PR is eligible and blocking
   findings are resolved. Recheck after any push. After automatic deployment,
   record separate independent browser acceptance on the exact served merge.
-- GitHub Actions starts the Hostinger deployment for a push to `main` after
-  required checks complete and the exact revision's verified image and release
-  manifest are published. Include changes to shared code, build inputs, and
-  deployment configuration. Keep production deployment event-driven and verify
-  the exact served revision and rollback image on each release. A timeout
-  before the initial SSH connection may use one fresh Actions runner. Follow
-  that job through completion and verify the served SHA.
+- GitHub Actions starts the existing Hostinger public development-preview
+  deployment for a push to `main` after required checks complete and the exact
+  revision's verified image and release manifest are published. Include changes
+  to shared code, build inputs, and deployment configuration. Keep preview
+  deployment event-driven and verify the exact served revision and rollback
+  image on each release. Existing production-named workflow identifiers refer
+  to this live public preview; they are not approval or evidence of commercial
+  AWS launch. A timeout before the initial SSH connection may use one fresh
+  Actions runner. Follow that job through completion and verify the served SHA.
 - Ship the first-party web hosts together as one Rust Core release. The landing,
   App entry, Docs, MediaHub, and Admin assets are part of the exact `main` image, not
   independently deployed sites or SPAs. Identify the image by its immutable
