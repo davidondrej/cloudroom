@@ -1080,6 +1080,24 @@ export class CloudroomClient {
     };
   }
 
+  /** Reads one page from Core. Use nextAfter to continue until an empty page. */
+  async eventsPage(
+    sessionId: string,
+    after = 0,
+    signal?: AbortSignal,
+  ): Promise<{ events: SessionRecord[]; nextAfter: number | null }> {
+    let cursor = sequence(after);
+    const value = await this.#json(`${sessionPath(sessionId)}/events?after=${cursor}`, undefined, signal);
+    if (!Array.isArray(value.events)) throw new CloudroomError("Invalid Cloudroom history page");
+    const events = value.events.map((entry) => {
+      const item = record(entry, sessionId);
+      if (item.sequence <= cursor) throw new CloudroomError("Cloudroom history is out of order");
+      cursor = item.sequence;
+      return item;
+    });
+    return { events, nextAfter: events.length ? cursor : null };
+  }
+
   /** Replays history up to the session's current end. It keeps every record, so it is for short histories and stops
    *  past `REPLAY_CHARS` or `REPLAY_VALUES`; `stream()` reads a long one without keeping it. */
   async events(
