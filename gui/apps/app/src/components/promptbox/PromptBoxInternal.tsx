@@ -204,7 +204,7 @@ export function PromptBoxInternal({
     useUploadingImageCount(attachments);
 
   // Layout: voice input takes over the whole box, so it is never compact while recording.
-  const voiceAction = usePromptVoiceAction(voice);
+  const voiceAction = usePromptVoiceAction(voice, formRef);
   const isVoiceActive = voiceAction.isActive;
   const isCompact = compact?.isCompact === true && !isVoiceActive;
   const shownGhostText = isCompact ? null : (ghostText ?? null);

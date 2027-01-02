@@ -5530,7 +5530,7 @@ describe("PromptBoxInternal command typeahead navigation", () => {
   });
 });
 
-describe("voice recording escape", () => {
+describe("voice recording shortcuts", () => {
   function voiceConfig(
     overrides: Partial<PromptVoiceConfig> = {},
   ): PromptVoiceConfig {
@@ -5556,6 +5556,67 @@ describe("voice recording escape", () => {
     });
     return event;
   }
+
+  it("stops recording on Enter and keeps the draft unsent", () => {
+    const stop = vi.fn();
+    const stopAndSend = vi.fn();
+    const onSubmit = vi.fn();
+    render(
+      <PromptBoxInternal
+        {...createPromptBoxProps({
+          value: "Keep this draft",
+          onSubmit,
+          voice: voiceConfig({ stop, stopAndSend }),
+        })}
+      />,
+    );
+
+    expect(fireEvent.keyDown(document.body, { key: "Enter" })).toBe(false);
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(stopAndSend).not.toHaveBeenCalled();
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(getPromptEditorElement().textContent).toBe("Keep this draft");
+  });
+
+  it("does not take Enter from a focused control or an IME", () => {
+    const stop = vi.fn();
+    render(
+      <PromptBoxInternal
+        {...createPromptBoxProps({ voice: voiceConfig({ stop }) })}
+      />,
+    );
+    const cancel = screen.getByRole("button", { name: "Cancel recording" });
+
+    expect(fireEvent.keyDown(cancel, { key: "Enter" })).toBe(true);
+    expect(
+      fireEvent.keyDown(document.body, { key: "Enter", isComposing: true }),
+    ).toBe(true);
+    expect(stop).not.toHaveBeenCalled();
+
+    expect(fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" })).toBe(
+      false,
+    );
+    expect(stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not choose a recording when two composers are active and neither has focus", () => {
+    const first = vi.fn();
+    const second = vi.fn();
+    render(
+      <>
+        <PromptBoxInternal
+          {...createPromptBoxProps({ voice: voiceConfig({ stop: first }) })}
+        />
+        <PromptBoxInternal
+          {...createPromptBoxProps({ voice: voiceConfig({ stop: second }) })}
+        />
+      </>,
+    );
+
+    expect(fireEvent.keyDown(document.body, { key: "Enter" })).toBe(true);
+    expect(first).not.toHaveBeenCalled();
+    expect(second).not.toHaveBeenCalled();
+  });
 
   it("cancels the recording on Escape and consumes the event before the composer's dismiss", () => {
     const cancel = vi.fn();
