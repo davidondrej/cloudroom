@@ -326,7 +326,8 @@ export function findCliExecutable(
     const bundled = "/usr/share/opencode/opencode-cli";
     if (isExecutableFile(bundled)) return bundled;
   }
-  if (found || process.platform !== "win32" || cli !== "hermes") return found;
+  if (found || process.platform !== "win32") return found;
+  if (cli !== "hermes" && cli !== "opencode") return null;
 
   const local = env.LOCALAPPDATA?.trim();
   if (
@@ -334,6 +335,16 @@ export function findCliExecutable(
     !isAbsolute(local) ||
     !windowsExecutableExtensions(env).includes(".exe")
   ) return null;
+  // OpenCode Desktop for Windows ships its CLI beside the GUI, off PATH.
+  if (cli === "opencode") {
+    const bundled = join(
+      local,
+      "Programs",
+      "ai.opencode.desktop",
+      "opencode-cli.exe",
+    );
+    return isExecutableFile(bundled) ? bundled : null;
+  }
   const alias = join(local, "Microsoft", "WindowsApps", "hermes.exe");
   if (isExecutableFile(alias)) return alias;
   // Node can deny stat on a Store alias (#5140, nodejs/node#36790).

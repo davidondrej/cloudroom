@@ -290,6 +290,34 @@ it("skips npm's claude.cmd when it runs the unfinished Claude stub (#1148)", () 
   ).toBe(join(native, "claude.exe"));
 });
 
+it("finds OpenCode Desktop's bundled Windows CLI after standalone installs", () => {
+  const env = {
+    PATH: "",
+    USERPROFILE: root,
+    LOCALAPPDATA: join(root, "Local App"),
+  };
+  const desktop = join(env.LOCALAPPDATA, "Programs", "ai.opencode.desktop");
+  mkdirSync(desktop, { recursive: true });
+  writeFileSync(join(desktop, "opencode-desktop.exe"), "", { mode: 0o755 });
+  writeFileSync(join(desktop, "opencode-cli.cmd"), "", { mode: 0o755 });
+  expect(findCliExecutable("opencode", env)).toBeNull();
+
+  const bundled = join(desktop, "opencode-cli.exe");
+  writeFileSync(bundled, "", { mode: 0o755 });
+  expect(findCliExecutable("opencode", env)).toBe(bundled);
+  expect(findCliExecutable("opencode", { ...env, PATHEXT: ".cmd" })).toBeNull();
+
+  const bin = join(root, ".opencode", "bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "opencode.exe"), "", { mode: 0o755 });
+  expect(findCliExecutable("opencode", env)).toBe(join(bin, "opencode.exe"));
+  const npm = dir({});
+  writeFileSync(join(npm, "opencode.cmd"), OPENCODE_CMD, { mode: 0o755 });
+  expect(findCliExecutable("opencode", { ...env, PATH: npm })).toBe(
+    join(npm, "opencode.cmd"),
+  );
+});
+
 it("finds Hermes in WindowsApps off PATH but prefers its own install (#5140)", () => {
   const env = { PATH: "", USERPROFILE: root, LOCALAPPDATA: root };
   const apps = join(root, "Microsoft", "WindowsApps");
