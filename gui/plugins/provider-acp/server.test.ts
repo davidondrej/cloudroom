@@ -77,6 +77,24 @@ async function loadPlugin(options: {
   return host;
 }
 
+it("returns the Google sign-in link from the primary host", async () => {
+  const waiting = {
+    state: "waiting", login_id: "request", message: null,
+    verification_url: "https://accounts.google.com/o/oauth2/auth?state=fixture",
+  };
+  const host = await loadPlugin({ probe: () => waiting });
+  host.harness.sdk.stub("system.config", () => ({ primaryHostId: "desktop" }));
+  try {
+    const input = { action: "login", requestId: "request" };
+    expect(await host.harness.callRpc("antigravityAccount", input)).toEqual({ ...waiting, host_id: "desktop" });
+    expect(host.harness.experimental_hostRpcCalls).toContainEqual(expect.objectContaining({
+      hostId: "desktop", method: "antigravityLogin", input,
+    }));
+  } finally {
+    await host.harness.dispose();
+  }
+});
+
 describe("the ACP plugin's registrations", () => {
   it("registers every shipped agent, and a configured one beside them", async () => {
     const host = await loadPlugin({
