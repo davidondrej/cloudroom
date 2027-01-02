@@ -11,17 +11,18 @@ const launcher = fileURLToPath(new URL("../bin/bapx-cli", import.meta.url));
 const revision = "a".repeat(40);
 const previewPath = "/brand/guided-workspace/workspace-preview.html";
 const previewAsset = "/brand/guided-workspace/assets/workspace-preview-hJ6_6Z1A.js";
+const mailboxEligibility = "One claimable 500 MB mailbox per eligible paid hosted website with a unique verified custom domain. Aliases or additional domains on the same website do not create another included mailbox. Mail storage is separate from shared workspace storage.";
 const homePlans = `<div data-price-route="all" class="credential-bapx-pricing">
     <p>Your API provider may charge separately.</p>
-    <div><strong>bapX Smart</strong><span>₹500/month</span><small>Coming soon. 1 site, 3 people, 5 GB shared workspace and 1 planned 1 GB business mailbox.</small></div>
-    <div><strong>bapX Pro</strong><span>₹2,000/month</span><small>Coming soon. 10 sites, 5 people and 25 GB shared workspace. Included mailbox allowance pending.</small></div>
-    <div><strong>bapX Max</strong><span>₹5,000/month</span><small>Coming soon. 25 sites, 10 people, 62.5 GB shared workspace and 5 planned 1 GB business mailboxes.</small></div>
-    <p>Paid checkout is not open.</p></div><div data-price-route="codex" hidden></div>`;
-const pricing = `5 February 2027 (IST). Paid checkout is not open yet. There is no free bapX hosting plan or trial. Use your own authorized, supported agent plan or API key. Your AI provider’s own charges remain separate; no separate bapX AI-credit subscription or additional generation-service subscription is required for the planned launch. Rendering and compute allowances remain pending before paid checkout opens. ₹100/month per GB. Each additional mailbox costs ₹100/month.
+    <div><strong>bapX Smart</strong><span>₹500/month</span><small>Coming soon. 1 site, 3 people, 5 GB shared workspace and up to 1 claimable 500 MB mailbox (0.5 GB total mail storage).</small></div>
+    <div><strong>bapX Pro</strong><span>₹2,000/month</span><small>Coming soon. 10 sites, 5 people, 25 GB shared workspace and up to 10 claimable 500 MB mailboxes (5 GB total mail storage).</small></div>
+    <div><strong>bapX Max</strong><span>₹5,000/month</span><small>Coming soon. 25 sites, 10 people, 62.5 GB shared workspace and up to 25 claimable 500 MB mailboxes (12.5 GB total mail storage).</small></div>
+    <p>Paid checkout is not open. ${mailboxEligibility}</p></div><div data-price-route="codex" hidden></div>`;
+const pricing = `5 February 2027 (IST). Paid checkout is not open yet. There is no free bapX hosting plan or trial. Use your own authorized, supported agent plan or API key. Your AI provider’s own charges remain separate; no separate bapX AI-credit subscription or additional generation-service subscription is required for the planned launch. Rendering and compute allowances remain pending before paid checkout opens. Additional shared workspace storage costs ₹39/month per GB. Each additional 1 GB mailbox costs ₹49/month and has its own login. Each extra GB added to an existing mailbox costs ₹49/month. Hosted-site email remains planned. ${mailboxEligibility}
     <section class="download-grid" aria-label="bapX plans">
-    <article class="download-card"><h2>Smart</h2><p>Coming soon</p><p>₹500/month</p><p>1 website · 3 people</p><p>5 GB shared workspace</p><p>1 mailbox with 1 GB</p></article>
-    <article class="download-card"><h2>Pro</h2><p>Coming soon</p><p>₹2,000/month</p><p>10 websites · 5 people</p><p>25 GB shared workspace, including 5 GB bonus</p><p>Included mailbox allowance pending</p></article>
-    <article class="download-card"><h2>Max</h2><p>Coming soon</p><p>₹5,000/month</p><p>25 websites · 10 people</p><p>62.5 GB shared workspace, including a 25% bonus</p><p>5 mailboxes with 1 GB each</p></article>
+    <article class="download-card"><h2>Smart</h2><p>Coming soon</p><p>₹500/month</p><p>1 website · 3 people</p><p>5 GB shared workspace</p><p>Up to 1 claimable 500 MB mailbox (0.5 GB total mail storage)</p></article>
+    <article class="download-card"><h2>Pro</h2><p>Coming soon</p><p>₹2,000/month</p><p>10 websites · 5 people</p><p>25 GB shared workspace, including 5 GB bonus</p><p>Up to 10 claimable 500 MB mailboxes (5 GB total mail storage)</p></article>
+    <article class="download-card"><h2>Max</h2><p>Coming soon</p><p>₹5,000/month</p><p>25 websites · 10 people</p><p>62.5 GB shared workspace, including a 25% bonus</p><p>Up to 25 claimable 500 MB mailboxes (12.5 GB total mail storage)</p></article>
     </section><a href="https://app.bapx.in/">Open web app</a>`;
 const signup = `5 February 2027 (IST). Creating an account does not include hosting or start billing.
     <form id="account-form" hidden></form><form id="open-signup-request" hidden></form><form id="open-signup-finish" hidden></form>`;
@@ -52,7 +53,8 @@ routes.set("docs.bapx.in/desktop-packaging/", [200, "<table>"]);
 routes.set("docs.bapx.in/private-core/", [200, '<h2 id="1-install-tools-and-build">Install</h2><pre tabindex="0"><code>cargo</code></pre>']);
 routes.set("docs.bapx.in/guide-search.js", [200, 'document.querySelector("#guide-search")']);
 routes.set("docs.bapx.in/guide-index.json", [200, '[{"url":"/cloud-hosting/#connect-a-custom-domain","guide":"Cloud hosting help","title":"Connect a custom domain","text":"DNS"}]']);
-routes.set("docs.bapx.in/cloud-hosting/", [200, '<h2 id="inspect-a-hosted-website">Inspect a hosted website</h2><a href="https://app.bapx.in/">App</a>']);
+const cloudGuide = `<h2 id="inspect-a-hosted-website">Inspect a hosted website</h2><a href="https://app.bapx.in/">App</a> ${mailboxEligibility} Up to 1 × 500 MB (0.5 GB total). Up to 10 × 500 MB (5 GB total). Up to 25 × 500 MB (12.5 GB total). Extra shared workspace storage is ₹39 per GB per month. Each additional 1 GB mailbox costs ₹49 per month and has its own login. Each extra GB added to an existing mailbox costs ₹49 per month. Provisioning and public send/receive are not live.`;
+routes.set("docs.bapx.in/cloud-hosting/", [200, cloudGuide]);
 routes.set("docs.bapx.in/project-skills/", [200, '<h2 id="install-an-agency-skill-in-native-agents">Install</h2>']);
 routes.set("docs.bapx.in/release-notes/", [200, `<h2>Verified web deployments</h2><li>Served SHA <code>${revision}</code></li><h2>Pending</h2>`]);
 routes.set("docs.bapx.in/docs.css", [200, "body {}"]);
@@ -127,7 +129,18 @@ test("checkout CLI verifies a loopback image and fails on release drift", async 
     ["legacy Free Pricing card", "www.bapx.in/pricing/", [200, pricing.replace('<h2>Smart</h2>', '<h2>Free</h2>')], /expected only Smart, Pro and Max/],
     ["extra Pricing plan", "bapx.in/pricing/", [200, pricing.replace("</section>", '<article class="download-card"><h2>Trial</h2></article></section>')], /expected only Smart, Pro and Max/],
     ["incorrect Pricing copy", "www.bapx.in/pricing/", [200, pricing.replace("₹500/month", "₹700/month")], /Smart missing ₹500\/month/],
-    ["incorrect mailbox allowance", "www.bapx.in/", [200, homepage.replace("1 planned 1 GB business mailbox", "1 planned 2 GB business mailbox")], /Smart missing 1 planned 1 GB business mailbox/],
+    ["incorrect Smart mailbox allowance", "www.bapx.in/", [200, homepage.replace("up to 1 claimable 500 MB mailbox (0.5 GB total mail storage)", "1 planned 1 GB business mailbox")], /obsolete mailbox allowance or price/],
+    ["incorrect Pro mailbox allowance", "www.bapx.in/pricing/", [200, pricing.replace("Up to 10 claimable 500 MB mailboxes (5 GB total mail storage)", "Included mailbox allowance pending")], /obsolete mailbox allowance or price/],
+    ["obsolete mailbox claim alongside current Pricing", "bapx.in/pricing/", [200, pricing + "<p>1 mailbox with 1 GB</p>"], /obsolete mailbox allowance or price/],
+    ["obsolete mailbox claim alongside current homepage", "www.bapx.in/", [200, homepage + "<p>5 mailboxes with 1 GB each</p>"], /obsolete mailbox allowance or price/],
+    ["obsolete mailbox claim alongside current guide", "docs.bapx.in/cloud-hosting/", [200, cloudGuide + " one business mailbox with one GB"], /obsolete mailbox allowance or price/],
+    ["incorrect Max mailbox total", "www.bapx.in/pricing/", [200, pricing.replace("Up to 25 claimable 500 MB mailboxes (12.5 GB total mail storage)", "Up to 25 claimable 500 MB mailboxes (25 GB total mail storage)")], /Max missing Up to 25 claimable 500 MB mailboxes/],
+    ["missing unique verified custom domain", "bapx.in/", [200, homepage.replace("unique verified custom domain", "domain")], /missing One claimable 500 MB mailbox/],
+    ["incorrect workspace add-on", "www.bapx.in/pricing/", [200, pricing.replace("Additional shared workspace storage costs ₹39/month per GB", "Additional shared workspace storage costs ₹100/month per GB")], /missing Additional shared workspace storage costs ₹39/],
+    ["incorrect guide workspace add-on", "docs.bapx.in/cloud-hosting/", [200, cloudGuide.replace("Extra shared workspace storage is ₹39 per GB per month", "Extra shared workspace storage is ₹100 per GB per month")], /missing .*Extra shared workspace storage/],
+    ["incorrect mailbox add-on", "www.bapx.in/pricing/", [200, pricing.replace("Each additional 1 GB mailbox costs ₹49/month", "Each additional 1 GB mailbox costs ₹100/month")], /missing Each additional 1 GB mailbox costs ₹49/],
+    ["missing mailbox expansion price", "bapx.in/pricing/", [200, pricing.replace("Each extra GB added to an existing mailbox costs ₹49/month", "Expansion price pending")], /missing Each extra GB added to an existing mailbox costs ₹49/],
+    ["incorrect guide mailbox total", "docs.bapx.in/cloud-hosting/", [200, cloudGuide.replace("Up to 10 × 500 MB (5 GB total)", "Up to 10 × 1 GB (10 GB total)")], /missing Up to 10 × 500 MB/],
     ["missing authorized provider marker", "bapx.in/pricing/", [200, pricing.replace("Use your own authorized, supported agent plan or API key", "Use your own supported agent plan or API key")], /missing Use your own authorized/],
     ["obsolete separate rendering charge copy", "bapx.in/pricing/", [200, pricing.replace("Rendering and compute allowances remain pending before paid checkout opens", "Rendering charges, where applicable, are separate")], /missing Rendering and compute allowances remain pending/],
     ["required extra subscription copy", "bapx.in/pricing/", [200, pricing.replace("no separate bapX AI-credit subscription or additional generation-service subscription is required for the planned launch", "A separate bapX AI-credit subscription is required")], /missing no separate bapX AI-credit subscription/],

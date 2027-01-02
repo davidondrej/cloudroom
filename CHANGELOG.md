@@ -5,6 +5,8 @@ See the [bapX release notes](gui/docs/release-notes.md) for the dated, verified 
 ## Unreleased
 Earlier local-only and free plan entries are historical; they do not describe the planned paid-only Agency hosting launch.
 
+- Update planned business mail to one claimable 500 MB mailbox per eligible paid hosted website with a unique verified custom domain (Smart up to 1, Pro 10, Max 25; separate total mail storage 0.5/5/12.5 GB). Extra separately-login 1 GB mailboxes and additional GB on existing mailboxes each cost ₹49/month; planned shared workspace add-ons are ₹39/GB/month. Mail provisioning, quota and checkout remain pending.
+
 - Allow an otherwise idle sandbox to drain when a cleaned-up failed/lost session retains a selected close receipt with status `unknown` or `unknown_after_restart` and no other unsettled receipt. Other completed, interrupted, failed or `unknown_after_restart` receipts may remain. Preserve its saved history and receipt, all work-present guards and recovery authorization; authenticated production runtime acceptance remains pending.
 
 - Core containing #224 keeps remaining prompts paused after a matched Codex login rejection, including across restart and archive/restore; generic Resume cannot release an unverified billing-workspace queue. Inspect, cancel or explicitly reissue in a new session. Older Core can release the queue after rollback; restore Core containing the fix before handling held work. Real-account acceptance remains pending.

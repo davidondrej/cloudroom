@@ -178,6 +178,76 @@ export async function verifyProfileBrowser({ stage, port, certificateKey, proof,
       assert.equal(stageProof.origin, apex);
       assert.equal(stageProof.body.revision, revision);
       assert.deepEqual(await js("return [innerWidth,innerHeight]"), [width, height]);
+      // #241: verify the actual planned public pricing copy before any account
+      // fixture activity. Only GET/navigation on the isolated image; no mail,
+      // billing, signup or provider request is made by these checks.
+      const planCopy = [
+        ["Smart", "₹500/month", "1 website · 3 people", "5 GB shared workspace", "1 claimable 500 MB mailbox (0.5 GB total mail storage)"],
+        ["Pro", "₹2,000/month", "10 websites · 5 people", "25 GB shared workspace, including 5 GB bonus", "10 claimable 500 MB mailboxes (5 GB total mail storage)"],
+        ["Max", "₹5,000/month", "25 websites · 10 people", "62.5 GB shared workspace, including a 25% bonus", "25 claimable 500 MB mailboxes (12.5 GB total mail storage)"],
+      ];
+      const eligibility = [
+        "One claimable 500 MB mailbox per eligible paid hosted website with a unique verified custom domain",
+        "Aliases or additional domains on the same website do not create another included mailbox",
+        "Mail storage is separate from shared workspace storage",
+      ];
+      const obsoleteMail = /Included mailbox allowance pending|\b(?:\d+|one) (?:business )?mailbox(?:es)? with (?:1|one)\s*GB\b|1 planned 1 GB business mailbox|5 planned 1 GB business mailboxes|Each additional mailbox costs ₹100\/month/i;
+      const visibleCopy = () => js("return document.body.innerText.replace(/\\s+/g,' ')");
+      async function assertVisibleCopy(markers) {
+        const text = await visibleCopy();
+        for (const marker of markers) assert.ok(text.includes(marker), "Missing visible planned copy: " + marker);
+        assert.doesNotMatch(text, obsoleteMail);
+      }
+
+      await goto("/");
+      await until(() => js("return document.querySelector('[data-price-route=all]')?.checkVisibility()"), "homepage plan preview");
+      const homeCards = await js("return [...document.querySelectorAll('[data-price-route=all] > div')].map(x=>({text:x.innerText.replace(/\\s+/g,' '),visible:x.checkVisibility()}))");
+      assert.equal(homeCards.length, 3);
+      for (const [i, [name, amount, , , mail]] of planCopy.entries()) {
+        for (const marker of ["bapX " + name, amount, "Coming soon", "up to " + mail])
+          assert.ok(homeCards[i].visible && homeCards[i].text.includes(marker), "Homepage " + marker);
+      }
+      await assertVisibleCopy([...eligibility, "Paid checkout is not open"]);
+
+      await goto("/pricing/");
+      const pricingCards = await js(`return [...document.querySelectorAll('.download-grid article.download-card')].map(x=>({
+        heading:x.querySelector('h2')?.innerText.trim(), text:x.innerText.replace(/\\s+/g,' '), visible:x.checkVisibility(),
+        fits:x.scrollWidth<=x.clientWidth+1 && x.getBoundingClientRect().left>=-1 && x.getBoundingClientRect().right<=innerWidth+1
+      }))`);
+      assert.deepEqual(pricingCards.map(x=>x.heading), planCopy.map(x=>x[0]));
+      for (const [i, [name, amount, sites, storage, mail]] of planCopy.entries()) {
+        for (const marker of [amount, sites, storage, "Coming soon", "Up to " + mail])
+          assert.ok(pricingCards[i].visible && pricingCards[i].fits && pricingCards[i].text.includes(marker), "Pricing " + name + ": " + marker);
+      }
+      assert.equal(await js("return getComputedStyle(document.querySelector('.download-grid')).gridTemplateColumns.split(' ').length"), width === 390 ? 1 : 3);
+      await assertVisibleCopy([...eligibility, "5 February 2027 (IST)", "Paid checkout is not open yet", "There is no free bapX hosting plan or trial",
+        "Additional shared workspace storage costs ₹39/month per GB",
+        "Each additional 1 GB mailbox costs ₹49/month and has its own login",
+        "Each extra GB added to an existing mailbox costs ₹49/month",
+        "Hosted-site email remains planned", "Use your own authorized, supported agent plan or API key",
+        "Rendering and compute allowances remain pending before paid checkout opens"]);
+
+      const docsOrigin = "https://docs.bapx.in";
+      await call("POST", "/url", {url: docsOrigin + "/healthz"});
+      const docsProof = await ajax("/healthz");
+      assert.equal(docsProof.status, 200); assert.equal(docsProof.proof, proof);
+      assert.equal(docsProof.origin, docsOrigin); assert.equal(docsProof.body.revision, revision);
+      await call("POST", "/url", {url: docsOrigin + "/cloud-hosting/"});
+      const guideRows = await js(`
+        const table=[...document.querySelectorAll('table')].find(t=>t.innerText.includes('Included business mailboxes'));
+        return table?.checkVisibility() ? [...table.querySelectorAll('tbody tr')].map(r=>[...r.cells].map(c=>c.innerText.trim().replace(/\\s+/g,' '))) : null;
+      `);
+      assert.deepEqual(guideRows, [
+        ["Smart", "₹500", "1", "3", "5 GB", "Up to 1 × 500 MB (0.5 GB total)"],
+        ["Pro", "₹2,000", "10", "5", "25 GB (20 GB + 5 GB bonus)", "Up to 10 × 500 MB (5 GB total)"],
+        ["Max", "₹5,000", "25", "10", "62.5 GB (50 GB + 25% bonus)", "Up to 25 × 500 MB (12.5 GB total)"],
+      ]);
+      await assertVisibleCopy([...eligibility, "Extra shared workspace storage is ₹39 per GB per month",
+        "Each additional 1 GB mailbox costs ₹49 per month and has its own login",
+        "Each extra GB added to an existing mailbox costs ₹49 per month",
+        "Provisioning and public send/receive are not live", "Checkout remains closed."]);
+      console.log("Disposable planned pricing/home/guide browser PASS " + width + "x" + height + " revision " + revision + "; GET-only, no mail or billing activation");
+      await goto("/healthz");
       await api("/api/auth/business-profile", 401);
       await api("/api/auth/business-profile", 401, {});
       assert.equal((await api("/api/auth/signup/availability", 200)).emailCodeSignup, false);

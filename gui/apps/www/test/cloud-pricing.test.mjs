@@ -31,9 +31,9 @@ test("planned Cloud cards publish monthly allowances and separate mailbox storag
   const cards = [...pricing.matchAll(/<article class="download-card">([\s\S]*?)<\/article>/g)].map(match => match[1]);
   assert.deepEqual(cards.map(card => card.match(/<h2>([^<]+)<\/h2>/)?.[1]), ["Smart", "Pro", "Max"]);
   for (const [name, price, limits, storage, mail] of [
-    ["Smart", "500", "1 website · 3 people", "5 GB shared workspace", "1 mailbox with 1 GB"],
-    ["Pro", "2,000", "10 websites · 5 people", "25 GB shared workspace, including 5 GB bonus", "Included mailbox allowance pending"],
-    ["Max", "5,000", "25 websites · 10 people", "62.5 GB shared workspace, including a 25% bonus", "5 mailboxes with 1 GB each"],
+    ["Smart", "500", "1 website · 3 people", "5 GB shared workspace", "Up to 1 claimable 500 MB mailbox (0.5 GB total mail storage)"],
+    ["Pro", "2,000", "10 websites · 5 people", "25 GB shared workspace, including 5 GB bonus", "Up to 10 claimable 500 MB mailboxes (5 GB total mail storage)"],
+    ["Max", "5,000", "25 websites · 10 people", "62.5 GB shared workspace, including a 25% bonus", "Up to 25 claimable 500 MB mailboxes (12.5 GB total mail storage)"],
   ]) {
     const card = cards.find(value => value.includes("<h2>" + name + "</h2>"));
     for (const term of ["Coming soon", "₹" + price + "/month", limits, storage, mail]) assert.ok(card?.includes(term), name + " " + term);
@@ -41,11 +41,52 @@ test("planned Cloud cards publish monthly allowances and separate mailbox storag
   assert.match(pricing, /project and website files, media uploads, and saved exports/);
   assert.match(pricing, /Rendering and compute allowances remain pending before paid checkout opens/);
   assertNoUnapprovedPlanClaims(pricing);
-  assert.match(pricing, /₹100\/month per GB/);
-  assert.match(pricing, /Each additional mailbox costs ₹100\/month/);
+  assert.match(pricing, /Additional shared workspace storage costs ₹39\/month per GB/);
+  assert.match(pricing, /Each additional 1 GB mailbox costs ₹49\/month and has its own login/);
+  assert.match(pricing, /Each extra GB added to an existing mailbox costs ₹49\/month/);
+  assert.match(pricing, /One claimable 500 MB mailbox per eligible paid hosted website with a unique verified custom domain/);
+  assert.match(pricing, /Aliases or additional domains on the same website do not create another included mailbox/);
+  assert.match(pricing, /Mail storage is separate from shared workspace storage/);
   assert.doesNotMatch(pricing, /billed yearly|annual billing|₹21,600|₹43,200/i);
 });
 
+
+function assertNoObsoleteMailboxClaims(source) {
+  assert.doesNotMatch(source, /Included mailbox allowance pending|(?:planned|include[sd]?|with) (?:one |1 )?1 GB (?:business )?mailbox|\b(?:\d+|one) (?:business )?mailbox(?:es)? with (?:1|one)\s*GB\b|(?:mailbox|mail storage)[^.!?\n]{0,40}₹100/i, "Obsolete mailbox allowance");
+}
+
+test("obsolete mailbox-first wording is rejected even alongside current allowances", () => {
+  const sources = [publicPages()["pricing/index.html"], readFileSync(new URL("../src/recovered-homepage.html", import.meta.url), "utf8"), readFileSync(new URL("../../../docs/cloud-hosting.md", import.meta.url), "utf8")];
+  for (const source of sources) {
+    for (const obsolete of ["1 mailbox with 1 GB", "5 mailboxes with 1 GB each", "one business mailbox with one GB"]) {
+      assert.throws(() => assertNoObsoleteMailboxClaims(source + "\n" + obsolete), /obsolete mailbox allowance|was expected to not match/i);
+    }
+  }
+});
+
+test("mail allowances and ₹49 add-ons match the current guide without activating mail", () => {
+  const guide = readFileSync(new URL("../../../docs/cloud-hosting.md", import.meta.url), "utf8");
+  const home = readFileSync(new URL("../src/recovered-homepage.html", import.meta.url), "utf8");
+  const pricing = publicPages()["pricing/index.html"];
+  for (const [plan, amount, sites, people, workspace, mail] of [
+    ["Smart", "₹500", 1, 3, "5 GB", "Up to 1 × 500 MB (0.5 GB total)"],
+    ["Pro", "₹2,000", 10, 5, "25 GB (20 GB + 5 GB bonus)", "Up to 10 × 500 MB (5 GB total)"],
+    ["Max", "₹5,000", 25, 10, "62.5 GB (50 GB + 25% bonus)", "Up to 25 × 500 MB (12.5 GB total)"],
+  ]) assert.ok(guide.includes(`| ${plan} | ${amount} | ${sites} | ${people} | ${workspace} | ${mail} |`), plan + " guide row");
+  const guideText = guide.replace(/\s+/g, " ");
+  assert.match(guideText, /One claimable 500 MB mailbox per eligible paid hosted website with a unique verified custom domain/);
+  assert.match(guideText, /Aliases or additional domains on the same website do not create another included mailbox/);
+  assert.match(guideText, /Mail storage is separate from shared workspace storage/);
+  assert.match(guideText, /Extra shared workspace storage is ₹39 per GB per month/);
+  assert.doesNotMatch(guideText, /(?:shared )?workspace storage (?:is|costs) ₹100/i);
+  assert.doesNotMatch(pricing, /(?:shared )?workspace storage (?:is|costs) ₹100/i);
+  assert.match(guideText, /Each additional 1 GB mailbox costs ₹49 per month and has its own login/);
+  assert.match(guideText, /Each extra GB added to an existing mailbox costs ₹49 per month/);
+  assert.match(guideText, /Provisioning and public send\/receive are not live/);
+  for (const source of [home, pricing, guide]) {
+    assertNoObsoleteMailboxClaims(source);
+  }
+});
 
 test("planned launch uses authorized provider access without a required extra subscription", () => {
   const pricing = publicPages()["pricing/index.html"];
@@ -89,11 +130,16 @@ test("web launch links and plan preview replace native installer promotion", () 
   const planPreview = home.match(/<div data-price-route="all"[^>]*>([\s\S]*?)<\/div>\s*<div data-price-route="codex"/)?.[1];
   assert.ok(planPreview, "homepage plan preview exists");
   assert.deepEqual([...planPreview.matchAll(/<strong>bapX ([^<]+)<\/strong>/g)].map(match => match[1]), ["Smart", "Pro", "Max"]);
-  assert.match(home, /bapX Smart[\s\S]*?1 planned 1 GB business mailbox/);
+  for (const [name, allowance] of [["Smart", "up to 1 claimable 500 MB mailbox (0.5 GB total mail storage)"], ["Pro", "up to 10 claimable 500 MB mailboxes (5 GB total mail storage)"], ["Max", "up to 25 claimable 500 MB mailboxes (12.5 GB total mail storage)"]]) {
+    const entry = [...planPreview.matchAll(/<strong>bapX ([^<]+)<\/strong>[\s\S]*?<small>([^<]+)<\/small>/g)].find(match => match[1] === name);
+    assert.ok(entry?.[2].includes(allowance), name + " mailbox allowance");
+  }
+  assert.match(home, /One claimable 500 MB mailbox per eligible paid hosted website with a unique verified custom domain/);
+  assert.match(home, /Aliases or additional domains on the same website do not create another included mailbox/);
+  assert.match(home, /Mail storage is separate from shared workspace storage/);
   for (const amount of ["₹500/month", "₹2,000/month", "₹5,000/month"]) assert.ok(home.includes(amount));
-  assert.match(home, /Included mailbox allowance pending/);
   assert.match(home, /Paid checkout is not open/);
-  assert.match(pricing, /Hosted-site email is planned for eligible sites on verified domains/);
+  assert.match(pricing, /Hosted-site email remains planned/);
   assert.match(pages["download/index.html"], /content="0;url=https:\/\/app\.bapx\.in\//);
   assert.doesNotMatch(pages["download/index.html"], /Choose your platform|\.dmg|\.apk|Download pending/i);
 });

@@ -52,9 +52,11 @@ records in place until you have a verified target for your site.
 The signup-code flow delivered to a controlled VPS staging inbox and redeemed
 the code there. Delivery to an external inbox and public email-code signup
 are not verified. Platform signup codes are separate from hosted-site business
-email. Planned customer mailboxes are for eligible bapX-hosted sites on
-verified customer domains, use separate mail storage, and will have a webmail
-entry at `mail.bapx.in`. Provisioning and public send/receive are not live.
+email. Customer mailboxes are planned, with webmail at `mail.bapx.in`.
+One claimable 500 MB mailbox per eligible paid hosted website with a unique
+verified custom domain. Aliases or additional domains on the same website do
+not create another included mailbox. Mail storage is separate from shared
+workspace storage. Provisioning and public send/receive are not live.
 
 ## Plans and availability
 
@@ -62,7 +64,7 @@ These are **planned monthly allowances** for paid hosting, not services
 you can purchase today. Smart is the entry plan. The previous local-only
 offering and a free hosted plan are not part of the Agency launch. Public
 launch is planned for 5 February 2027 (IST). The live [pricing](https://bapx.in/pricing/)
-cards show Smart, Pro and Max only; the planned allowances remain unchanged.
+cards show Smart, Pro and Max only; the table below describes the current planned allowances.
 Pre-launch test accounts are
 temporary: save a copy of anything you want to keep and wait until launch
 for a permanent account. See the [release timeline](/release-notes/#pending)
@@ -70,18 +72,19 @@ for availability. Checkout remains closed.
 
 | Plan | INR/month | Hosted sites | People, including owner | Shared workspace storage | Included business mailboxes |
 | --- | ---: | ---: | ---: | --- | --- |
-| Smart | ₹500 | 1 | 3 | 5 GB | 1 × 1 GB |
-| Pro | ₹2,000 | 10 | 5 | 25 GB (20 GB + 5 GB bonus) | Pending |
-| Max | ₹5,000 | 25 | 10 | 62.5 GB (50 GB + 25% bonus) | 5 × 1 GB total |
+| Smart | ₹500 | 1 | 3 | 5 GB | Up to 1 × 500 MB (0.5 GB total) |
+| Pro | ₹2,000 | 10 | 5 | 25 GB (20 GB + 5 GB bonus) | Up to 10 × 500 MB (5 GB total) |
+| Max | ₹5,000 | 25 | 10 | 62.5 GB (50 GB + 25% bonus) | Up to 25 × 500 MB (12.5 GB total) |
 
 The paid plan is intended to cover eligible website and app hosting without
-a separate hosting subscription. Site counts and mailbox counts are separate;
+a separate hosting subscription. The included mailbox allowance is one
+per eligible site, up to the plan's site limit, not a pooled mailbox quota;
 adding a custom domain to a site does not count as another site. Shared
 workspace storage covers project and website files, media uploads and saved
 exports. It is separate from mail storage. Extra shared workspace storage
-is ₹100 per GB per month. An extra mailbox is ₹100 per month and includes its
-own login and 1 GB of mail storage. This does not quote a price to expand an
-existing mailbox. Rendering and compute allowances remain pending before paid checkout opens.
+is ₹39 per GB per month. Each additional 1 GB mailbox costs ₹49 per month
+and has its own login. Each extra GB added to an existing mailbox costs ₹49
+per month. Rendering and compute allowances remain pending before paid checkout opens.
 
 The plan table describes the intended Cloud/PWA product. Desktop and
 Android installers are not part of its launch. Public checkout, hosted
