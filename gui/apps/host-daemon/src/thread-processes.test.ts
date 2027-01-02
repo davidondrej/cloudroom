@@ -1,6 +1,8 @@
 import { execFileSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  coalesceProcessList,
+  currentProcessTable,
   macRows,
   pickThreadProcesses,
   stopStaleThreadAgents,
@@ -320,6 +322,102 @@ describe("stopThreadProcesses", () => {
       expect(alive()).toBe(true);
       expect(await stopThreadProcesses("thr_processtest", URL)).toBe(1);
       expect(alive()).toBe(false);
+    },
+  );
+});
+
+describe("coalesceProcessList", () => {
+  it("runs one listing at a time and serves waiting callers the next fresh snapshot (#261)", async () => {
+    let active = 0;
+    let maxActive = 0;
+    let seq = 0;
+    const resolvers: Array<() => void> = [];
+    const list = coalesceProcessList(async () => {
+      const id = ++seq;
+      active++;
+      maxActive = Math.max(maxActive, active);
+      await new Promise<void>((resolve) => {
+        resolvers.push(resolve);
+      });
+      active--;
+      return [row(id, 1, [])];
+    });
+
+    // First caller starts listing #1 immediately.
+    const a = list();
+    expect(seq).toBe(1);
+    expect(active).toBe(1);
+
+    // A burst arriving during listing #1 must wait for listing #2, never #1.
+    const waiters = Array.from({ length: 50 }, () => list());
+    expect(seq).toBe(1);
+
+    // Finish listing #1; listing #2 starts automatically for all 50 waiters.
+    resolvers.shift()!();
+    expect((await a).map((r) => r.pid)).toEqual([1]);
+    await vi.waitFor(() => expect(seq).toBe(2));
+    expect(maxActive).toBe(1);
+
+    // A caller arriving during listing #2 must wait for listing #3.
+    const late = list();
+    expect(seq).toBe(2);
+
+    resolvers.shift()!();
+    for (const r of await Promise.all(waiters)) {
+      expect(r.map((item) => item.pid)).toEqual([2]);
+    }
+    await vi.waitFor(() => expect(seq).toBe(3));
+    expect(maxActive).toBe(1);
+
+    resolvers.shift()!();
+    expect((await late).map((r) => r.pid)).toEqual([3]);
+    expect(maxActive).toBe(1);
+
+    // When idle, the next call starts a fresh listing immediately.
+    const afterIdle = list();
+    expect(seq).toBe(4);
+    resolvers.shift()!();
+    expect((await afterIdle).map((r) => r.pid)).toEqual([4]);
+  });
+
+  it("still runs queued callers and recovers after a rejected or throwing listing", async () => {
+    let attempt = 0;
+    const deferred: Array<{ reject: (err: Error) => void }> = [];
+    const list = coalesceProcessList(() => {
+      attempt++;
+      if (attempt === 1) {
+        return new Promise<ProcessRow[]>((_, reject) => {
+          deferred.push({ reject });
+        });
+      }
+      if (attempt === 2) {
+        return Promise.resolve([row(2, 1, [])]);
+      }
+      if (attempt === 3) {
+        throw new Error("sync boom");
+      }
+      return Promise.resolve([row(4, 1, [])]);
+    });
+
+    const first = list();
+    const second = list();
+    deferred[0]!.reject(new Error("async boom"));
+
+    await expect(first).rejects.toThrow("async boom");
+    expect((await second).map((r) => r.pid)).toEqual([2]);
+    await expect(list()).rejects.toThrow("sync boom");
+    expect((await list()).map((r) => r.pid)).toEqual([4]);
+  });
+
+  it.runIf(process.platform === "darwin")(
+    "returns current process rows across concurrent macOS callers",
+    async () => {
+      const results = await Promise.all(
+        Array.from({ length: 12 }, () => currentProcessTable!.list()),
+      );
+      for (const rows of results) {
+        expect(rows.some((r) => r.pid === process.pid)).toBe(true);
+      }
     },
   );
 });
