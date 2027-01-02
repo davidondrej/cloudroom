@@ -48,6 +48,7 @@ import {
 } from "./ProjectList";
 import { SidebarResizeHandle, SidebarTopReserveRow } from "./SidebarChrome";
 import { SidebarNavigationRegion } from "./SidebarNavigationRegion";
+import { SidebarNeedsYou } from "./SidebarNeedsYou";
 import { SidebarThreadShortcutKeysContext } from "./sidebarThreadShortcuts";
 import { useThreadListReplacement } from "./threadListProvider";
 import { usePaneContentSplitDrag } from "./usePaneContentSplitDrag";
@@ -179,6 +180,7 @@ export function AppSidebar({
       {replacement.kind === "plugin" ? (
         <PluginThreadListTopSlot hidden={customizeActive} />
       ) : null}
+      {customizeActive ? null : <SidebarNeedsYou onNavigate={closeOnMobile} />}
       <SidebarContent
         // The footer's Archived list shrinks before the threads do.
         className={cn("min-h-24", customizeActive && "hidden")}
