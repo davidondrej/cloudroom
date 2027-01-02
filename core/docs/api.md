@@ -32,7 +32,7 @@ Every Cloudroom feature is available over this API. It is plain HTTP on `127.0.0
 - `GET /v1/sessions/{id}`: full state, including receipts and the queue.
 - `GET /v1/sessions/{id}/requests/{request_id}`: that request's `state` (`cancelled` for a cancelled queued prompt) and `error` (null if unknown), and whether the session is `archived`. Small, unlike the full state.
 - `GET /v1/sessions/{id}/workspace`: the session's folder, branch and commit.
-- `GET /v1/sessions/{id}/recovery`: whether a stopped session can resume ([lifecycle](session-lifecycle.md)).
+- `GET /v1/sessions/{id}/recovery`: whether a stopped session can resume ([lifecycle](session-lifecycle.md)). The TypeScript client exposes this check as `sessionRecovery(sessionId)`, returning a status and a message.
 
 Commands, all `POST /v1/sessions/{id}/...` with a `request_id`:
 

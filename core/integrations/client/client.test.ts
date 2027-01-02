@@ -590,6 +590,25 @@ test("reports idle connections, distinguishes transport from replay failures, an
   assert(!diagnostic.stack?.includes("SECRET-CANARY"));
 });
 
+test("checks session recovery without resuming or replaying work", async (t) => {
+  let answer: unknown;
+  let httpStatus = 200;
+  const service = await fixture((_req, res) => sendJson(res, answer, httpStatus));
+  t.after(() => service.close());
+  for (const status of ["ready", "empty", "missing", "unavailable"]) {
+    answer = { status, message: "Recovery check result", extra: "ignored" };
+    assert.deepEqual(await service.client.sessionRecovery("s1"), { status, message: "Recovery check result" });
+  }
+  for (const invalid of [{ status: "running", message: "wrong" }, { status: "ready", message: null }]) {
+    answer = invalid;
+    await assert.rejects(service.client.sessionRecovery("s1"), /Invalid Cloudroom/);
+  }
+  httpStatus = 404;
+  answer = { error: "unknown session" };
+  await assert.rejects(service.client.sessionRecovery("s1"), { status: 404 });
+  assert.deepEqual(service.requests, Array(7).fill("GET /v1/sessions/s1/recovery"));
+});
+
 test("streams fragmented UTF-8 and CRLF frames, ignores heartbeat/duplicates, and detaches without closing the session", async (t) => {
   const service = await fixture((req, res) => {
     assert.equal(req.url, "/v1/sessions/s1/stream?after=5");
