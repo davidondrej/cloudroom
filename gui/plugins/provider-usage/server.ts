@@ -1,4 +1,5 @@
 import {
+  markSharedPlan,
   normalizeUsageMeasurement,
   selectUsageResources,
 } from "./usage-normalization.js";
@@ -1050,6 +1051,8 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
       }
     }
     const observedAtByProviderId = new Map<string, number>();
+    const accountKeys = new Map<string, string>();
+    const failed = new Map<string, UsageMachine>();
     for (const machine of machines) {
       const visible = selectUsageResources(
         candidates.filter((candidate) => candidate.machineId === machine.id),
@@ -1074,13 +1077,17 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
           ? (cached.value.observedAt ?? cached.loadedAt)
           : 0;
         if (observedAt > 0) observedAtByProviderId.set(providerEntry.id, observedAt);
+        if (cached?.value.accountKey)
+          accountKeys.set(providerEntry.id, cached.value.accountKey);
         machine.providers.push(providerEntry);
         const ignoredLocalClaude =
           addedClaudeActive &&
           resource.providerId === CLAUDE_PROVIDER_ID &&
           machine.primary === true;
-        if (source.error !== null || (!ignoredLocalClaude && failures.has(key)))
+        if (source.error !== null)
           machine.error = "Some usage could not be refreshed.";
+        else if (!ignoredLocalClaude && failures.has(key))
+          failed.set(providerEntry.id, machine);
       }
       if (
         accountsRefreshFailed &&
@@ -1100,6 +1107,19 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
     const providerOrder = new Map(
       providers.map((provider, index) => [provider.id, index]),
     );
+    for (const machine of machines)
+      if (!machine.id.startsWith("source:"))
+        machine.providers = markSharedPlan(
+          machine.providers,
+          accountKeys,
+          observedAtByProviderId,
+        );
+    // A failed read of an entry the card leaves out is no warning: the other entry shows that plan.
+    for (const machine of machines)
+      for (const entry of machine.providers)
+        if (entry.duplicate) failed.delete(entry.id);
+    for (const machine of failed.values())
+      machine.error = "Some usage could not be refreshed.";
     for (const machine of machines)
       machine.providers.sort(
         (a, b) =>
@@ -1153,7 +1173,12 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
     for (const [key, entry] of measurements) {
       const meta = resourceMeta.get(key);
       if (meta?.providerId === CLAUDE_PROVIDER_ID) continue;
-      if (!providerId || !meta || meta.providerId === providerId) {
+      if (
+        !providerId ||
+        !meta ||
+        meta.providerId === providerId ||
+        meta.providerId === SHARED_ACCOUNTS[providerId]
+      ) {
         entry.loadedAt = 0;
       }
     }

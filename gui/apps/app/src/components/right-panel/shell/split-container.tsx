@@ -814,7 +814,7 @@ export function SidebarSplitContainer({
       const chromeRect =
         srcEl
           .closest<HTMLElement>(
-            '[data-testid="thread-secondary-panel-top-chrome"]',
+            '[data-testid="thread-secondary-panel-top-chrome"], [data-tab-row]',
           )
           ?.getBoundingClientRect() ?? null;
       const startX = event.clientX;

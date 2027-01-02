@@ -8,7 +8,7 @@ import {
   type AvailableModel,
   type ReasoningLevel,
 } from "@cloudroom/domain";
-import { formatModelId } from "@/cloud/cloud-api";
+import { formatModelId, HERMES_MODEL } from "@/cloud/cloud-api";
 import type { ModelPickerOption } from "@/components/pickers/model-picker-option";
 import type { PickerOption } from "@/components/pickers/OptionPicker";
 import {
@@ -65,7 +65,8 @@ function toModelPickerOption(
 ): ModelPickerOption {
   return {
     value: model.model,
-    label: model.displayName && model.displayName !== model.model
+    // Hermes's own name repeats the account and the vendor: "OpenRouter · anthropic/claude-opus-5.6".
+    label: model.displayName && model.displayName !== model.model && !HERMES_MODEL.test(model.model)
       ? formatModelLabel(model.displayName)
       : formatModelId(model.model),
     ...(model.routeProviderId

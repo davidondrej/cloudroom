@@ -606,11 +606,9 @@ pub(super) fn archive_under(m: &Arc<Manager>, id: &str) -> Result<(), Failure> {
 /// Stops an archived thread's turn, and its agent exits once that turn settles. It frees its memory now, not after
 /// 30 idle minutes (feedback #614). A later message still resumes it.
 pub(super) fn retire(m: &Arc<Manager>, id: &str) -> Result<(), Failure> {
-    for (command, input) in [("stop", json!({})), ("sleep", json!({"end_jobs":true}))] {
-        let request =
-            random_key().map_err(|e| fail(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()))?;
-        let _ = m.command(id, request, command, input);
-    }
+    let key = || random_key().map_err(|e| fail(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()));
+    let _ = m.command(id, format!("{PARENT_STOP}{}", key()?), "stop", json!({}));
+    let _ = m.command(id, key()?, "sleep", json!({"end_jobs":true}));
     Ok(())
 }
 
@@ -2139,8 +2137,7 @@ fn revive_if(
     }
 }
 
-/// A `thread stop` from the thread above, in this sandbox; one relayed from another sandbox has `relay_`. The user's
-/// stops (the app, the phone) have UUIDs.
+/// A parent's `thread stop` or `thread archive` in this sandbox. Relayed stops have `relay_`.
 pub(super) const PARENT_STOP: &str = "parent_stop_";
 
 /// Whether a stop came from a thread above, not the user.

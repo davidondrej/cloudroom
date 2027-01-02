@@ -212,7 +212,7 @@ The server keeps each chat (an 8-character ID); resume uses `session/resume` and
 
 ## Grok Build
 
-`src/runtime/grok.rs` runs Grok Build 2.x (`grok agent --always-approve stdio`) over the shared ACP protocol. The API harness ID is `grok` and the desktop provider ID is `acp-grok`. In Cloud sandboxes, `/usr/local/bin/grok` links to the on-demand launcher (`GROK_INSTALL`). Each session is `~/.grok/agent-host/sessions/<id>/session.sqlite` beside a small `meta.json`; Teleport moves the database and rebuilds `meta.json` from it. It signs in with a `CURSOR_API_KEY` from the Cloud environment, else with Cursor's Cloud key or browser login: both products use one account. Without any, a start is refused with `cursor_auth_required`.
+`src/runtime/grok.rs` runs Grok Build 2.x (`grok agent --always-approve stdio`) over the shared ACP protocol. The API harness ID is `grok` and the desktop provider ID is `acp-grok`. In Cloud sandboxes, `/usr/local/bin/grok` links to the on-demand launcher (`GROK_INSTALL`). Each session is `~/.grok/agent-host/sessions/<id>/session.sqlite` beside a small `meta.json`; Teleport moves the database and rebuilds `meta.json` from it. It signs in with a `CURSOR_API_KEY` from the Cloud environment, else with Cursor's Cloud key or browser login: both products use one account. Without any, a start is refused with `cursor_auth_required`. Effort can change between turns (`prompt_reasoning`): when it changed, Core sets the model and then the effort before the turn, never at start. So a level Grok refuses fails one message, and leaving Max also leaves its larger context window.
 
 ## A0 Lite
 

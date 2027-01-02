@@ -23,10 +23,12 @@ const TYPING_MS = 2_000;
 /** Saved on the computer that runs Cloudroom, so its windows and the phone share the wait. */
 const SHOW_EVERY_MS = 48 * 60 * 60_000;
 const shownAtAtom = createSyncedPreferenceAtom("deepSeekOffer.shownAt");
-/** Antigravity and Cursor count other labs' models in a limit of their own, labeled "3P". */
+/** Antigravity, Cursor and Grok Build count other labs' models in a limit of their own, labeled "3P". The X Subscription
+ *  has none: those models are paid from credit. */
 const OWN_MODELS: Record<string, RegExp> = {
   "acp-antigravity": /gemini|default/iu,
   "acp-cursor": /default|auto|composer|grok/iu,
+  "acp-grok": /default|auto|composer|grok/iu,
 };
 
 const savedUsageSchema = z.object({

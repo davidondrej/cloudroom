@@ -50,6 +50,18 @@ export function resolveDesktopIconPath(
   );
 }
 
+/** Cloudroom Core's program: the bundled one, or the one built in this repo. Null without one. */
+export function resolveCorePath({
+  paths,
+}: ResolveDesktopBridgePathArgs): string | null {
+  const name = process.platform === "win32" ? "cloudroom.exe" : "cloudroom";
+  const target = resolve(paths.appPath, "..", "..", "..", "core", "target");
+  const candidates = paths.isPackaged
+    ? [join(paths.resourcesPath, "app.asar.unpacked", "node_modules", "room-runtime", "server", "dist", "assets", "cloudroom-core", name)]
+    : [join(target, "release", name), join(target, "debug", name)];
+  return candidates.find((path) => existsSync(path)) ?? null;
+}
+
 export function assertPathExists(args: AssertPathExistsArgs): void {
   if (!existsSync(args.path)) {
     throw new Error(`Missing ${args.label}: ${args.path}`);

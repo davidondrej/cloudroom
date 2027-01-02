@@ -730,9 +730,13 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     throw new ApiError(status === 403 || status === 404 || status === 409 ? status : status ? 400 : 503, "cloud_org", error instanceof Error ? error.message : String(error));
   };
   const org = (body: { action: string } & Record<string, unknown>) => cloudroom(deps).sandboxes.org(body).catch(orgFailed) as Promise<Record<string, unknown>>;
+  const SETUP_CLICK = "Only an admin can change the team's setup script, with a click in the Cloudroom app.";
   app.post("/api/v1/cloudroom/account/org", async (context) => {
     const body = z.object({ action: z.string().min(1).max(40) }).passthrough().parse(await context.req.json());
-    if (body.action === "script") assertUserClick(deps, context); // Its own route below takes the click.
+    // Their own routes below take the click: answering the team's setup script, and an admin's edit of it.
+    const change = body.action === "settings" ? (body.change as { action?: unknown; setup?: unknown } | undefined) : undefined;
+    if (body.action === "script") assertUserClick(deps, context);
+    if (change?.action === "environment" && typeof change.setup === "string") assertUserClick(deps, context, SETUP_CLICK);
     // Redact locally before cutting, so secrets near the 2,000-char boundary never split before leaving this computer.
     const outbound = body.action === "check" ? {
       ...body,
@@ -751,7 +755,14 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   // The team's setup script runs next to the user's logins and Mac, so only their own click approves it.
   app.post("/api/v1/cloudroom/account/team-script", async (context) => {
     assertUserClick(deps, context);
-    return context.json(await org({ action: "script", ...z.object({ id: z.string().min(1).max(64), approve: z.boolean() }).strict().parse(await context.req.json()) }));
+    const body = z.object({ id: z.string().min(1).max(64), approve: z.boolean() }).strict().parse(await context.req.json());
+    return context.json(await cloudroom(deps).sandboxes.teamScript(body).catch(orgFailed) as Record<string, unknown>);
+  });
+  // An admin's edit of it, from Settings: it counts as their own yes, so it takes their click too.
+  app.post("/api/v1/cloudroom/account/team-setup", async (context) => {
+    assertUserClick(deps, context, SETUP_CLICK);
+    const { setup } = z.object({ setup: z.string().max(20_000) }).strict().parse(await context.req.json());
+    return context.json(await org({ action: "settings", change: { action: "environment", setup } }));
   });
 
   // Team API keys (docs/scopes/organizations.md#api-keys): only the user's own click shares or copies one, so no agent

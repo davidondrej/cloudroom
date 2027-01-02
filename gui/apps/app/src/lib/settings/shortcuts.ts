@@ -4,6 +4,7 @@ import {
   areAppShortcutsEqual,
   isAppKeybindingAvailableForClient,
   isMacKeyboardPlatform,
+  isTalkKey,
   matchesAppShortcut,
   normalizeAppShortcutInputKey,
   QUESTION_SELECT_APP_COMMAND_IDS,
@@ -70,6 +71,11 @@ function joinShortcut(
 ): string {
   const { key } = shortcut;
   const pressed = pressedModifiers(shortcut, platform);
+  if (key === "ControlMeta") return `${names[0]}${separator}Win`;
+  if (isTalkKey(key)) {
+    const side = ["ControlRight", "AltRight", "ShiftRight", "MetaRight"];
+    return `Right ${names[side.indexOf(key)]}`;
+  }
   return [
     ...names.filter((_, i) => pressed[i]),
     key.length === 1 ? key.toUpperCase() : key,
@@ -113,11 +119,34 @@ export function appShortcutFromInput(
   };
 }
 
+/** The modifier keys that are down, if the talk bar can use them alone. Linux can't see those over other apps. */
+export function talkKeyFromInput(
+  { code, ctrlKey, metaKey, altKey, shiftKey }: AppShortcutInput,
+  platform: string,
+): string | null {
+  const isWindows = /^Win/.test(platform);
+  if (isWindows && ctrlKey && metaKey)
+    return altKey || shiftKey ? null : "ControlMeta";
+  return (isWindows || isMacKeyboardPlatform(platform)) && isTalkKey(code)
+    ? code
+    : null;
+}
+
+export const talkKeyShortcut = (key: string): AppShortcut => ({
+  key,
+  mod: false,
+  meta: false,
+  control: false,
+  alt: false,
+  shift: false,
+});
+
 /** A bare typing key would make that letter impossible to type. Questions may use one: they answer with 1-9. */
 export const canAssignAppShortcut = (
   command: KeyboardCommandId,
   { key, mod, meta, control, alt }: AppShortcut,
 ): boolean =>
+  (command === "talkBar.open" && isTalkKey(key)) ||
   mod ||
   meta ||
   control ||

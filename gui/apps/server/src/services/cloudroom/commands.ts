@@ -313,7 +313,7 @@ class CloudroomService {
 
   // Messaging, queue & controls
   create(request: CreateThreadRequest, awaitingCore?: boolean, fork?: { sourceThreadId: string; endSequence: number }) { return this.messaging.create(request, awaitingCore, fork); }
-  macLimit(threadId: string) { return this.rt.macLimit(threadId); }
+  macLimit(threadId: string, fresh = false) { return this.rt.macLimit(threadId, fresh); }
   threadStatus(threadId: string) { this.stream.refreshDisk(threadId); return this.messaging.threadStatus(threadId); }
   updateReasoningOverride(thread: Thread, reasoningLevel: ReasoningLevel | null) { return this.messaging.updateReasoningOverride(thread, reasoningLevel); }
   updateSpeed(thread: Thread, speed: ServiceTier) { return this.queueEngine.updateSpeed(thread, speed); }

@@ -578,7 +578,7 @@ export class CloudHostBridge {
     return Boolean(systemPrompt?.includes(ORGANIZATION_PLUGIN_INSTRUCTIONS_HEADER));
   }
 
-  resolvePluginMentions(input: PromptInput[], threadId?: string): Promise<PromptInput[]> { return withPluginContext(input, threadId); }
+  resolvePluginMentions(input: PromptInput[], threadId?: string, senderThreadId?: string): Promise<PromptInput[]> { return withPluginContext(input, threadId, senderThreadId); }
 
   prepareInstructionInput(prompt: { text: string; content?: unknown }, customInstructions: string, limit: number) {
     return prepareCloudInstructionInput(prompt, customInstructions, limit);

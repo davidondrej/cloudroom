@@ -3,18 +3,25 @@
 import json
 import os
 from pathlib import Path
+import signal
+import subprocess
 import sys
 import tempfile
 import time
 import unittest
 
-from core_e2e import Service, run, until
+from core_e2e import BINARY, Service, run, until
 
 KEY = 'cursor-test-key-PRIVATE-CANARY'
 
 
 def cursor():
     home = Path(os.environ['HOME'])
+    if '-p' in sys.argv:
+        pid = int(run('sh', '-c', 'sleep 30 >/dev/null 2>&1 & echo $!', start_new_session=True))
+        os.kill(pid, signal.SIGTERM)
+        until(lambda: not Path(f'/proc/{pid}').exists(), 'orphan still visible during turn', 2)
+        return 42
     if '--list-models' in sys.argv:
         if 'CURSOR_API_KEY' in os.environ:
             good = os.environ['CURSOR_API_KEY'] == KEY
@@ -38,6 +45,25 @@ def cursor():
         (home / 'connected').touch()
         return 0
     raise AssertionError('Unexpected Cursor invocation')
+
+
+@unittest.skipUnless(sys.platform == 'linux', 'Linux subreaper')
+class CursorDriver(unittest.TestCase):
+    def test_reaps_orphan_during_turn_and_keeps_cursor_exit_status(self):
+        session = '00000000-0000-0000-0000-000000000001'
+        with tempfile.TemporaryDirectory() as home, subprocess.Popen(
+            [BINARY, '--cursor-driver', Path(__file__).resolve()], env={'HOME': home, 'TMPDIR': home},
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        ) as driver:
+            def request(method, **params):
+                print(json.dumps({'id': 1, 'method': method, 'params': {'sessionId': session, **params}}),
+                      file=driver.stdin, flush=True)
+                return json.loads(driver.stdout.readline())
+
+            Path(home, 'connected').touch()
+            self.assertIn('result', request('session/load', cwd=home))
+            error = request('session/prompt', prompt=[{'type': 'text', 'text': 'stop tool'}])['error']
+            self.assertEqual(error['message'], 'exit code 42')
 
 
 class CursorAccounts(unittest.TestCase):
@@ -141,6 +167,6 @@ class CursorAccounts(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    if any(arg in sys.argv for arg in ('status', 'login', '--list-models')):
+    if any(arg in sys.argv for arg in ('status', 'login', '--list-models', '-p')):
         sys.exit(cursor())
     unittest.main()

@@ -1,5 +1,9 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it } from "vitest";
-import { repoRank, templateCopies } from "../templates-view.js";
+import type { CloudAutomation } from "../cloud-view.js";
+import { BUNDLED_LOOP_TEMPLATES_CATALOG } from "../templates.js";
+import { LoopTemplatesView, repoRank, templateCopies } from "../templates-view.js";
 import type { AutomationsOverviewResponse } from "./rpc-types.js";
 
 type Entry = AutomationsOverviewResponse["automations"][number];
@@ -9,13 +13,44 @@ const projects = [
 ];
 const local = (projectId: string, enabled: boolean, lastRunStatus: string | null) =>
   ({
-    automation: { name: "Bug hunt", enabled, lastRunStatus },
+    automation: { name: "Bug hunt", enabled, lastRunStatus, trigger: { triggerType: "schedule", cron: "0 9 * * *" } },
     project: { id: projectId, name: projects.find(p => p.id === projectId)!.name },
   }) as unknown as Entry;
 const cloud = (project_id: string, enabled: boolean, last_error: string | null, name = "Bug hunt") => ({
-  name, project_id, enabled, last_error,
+  name, project_id, enabled, last_error, cron: null,
 });
 const catalog = [{ name: "Bug hunt" }, { name: "Thread cleanup", localOnly: true as const }];
+
+it("shows a paused copy's custom schedule only when no repo is running (#4143)", () => {
+  const bundled = BUNDLED_LOOP_TEMPLATES_CATALOG;
+  const template = bundled.templates.find(t => t.id === "dep-watch")!;
+  const usage = { [template.id]: { limit: "Codex", percent: 6 } };
+  const card = (cloudRows: CloudAutomation[]) => renderToStaticMarkup(createElement(LoopTemplatesView, {
+    entries: [], cloudRows,
+    templates: { projects, usage, catalog: { ...bundled, templates: [template] }, onAdd: async () => {}, onAddProject: () => {} },
+  }));
+  const daily = { ...cloud("a", false, null, template.name), cron: "0 9 * * *", timezone: "UTC" } as CloudAutomation;
+  const paused = card([daily]);
+  expect(paused).toContain("Daily 9AM");
+  expect(paused).toContain(">Off<");
+  expect(paused).not.toContain("%/wk");
+  const running = { ...daily, project_id: "b", enabled: true, cron: template.cron };
+  for (const html of [card([]), card([daily, running])]) {
+    expect(html).toContain("Every 30m");
+    expect(html).toContain("~6%/wk");
+  }
+  const afternoon = { ...running, cron: "0 15 * * *" };
+  expect(card([daily, afternoon])).toContain("Daily 3PM");
+  for (const other of [running, afternoon]) {
+    const mixed = card([{ ...daily, enabled: true }, other]);
+    expect(mixed).toContain("Varies by repo");
+    expect(mixed).not.toContain("Every 30m");
+    expect(mixed).not.toContain("%/wk");
+  }
+  const noCron = card([{ ...daily, cron: null }]);
+  expect(noCron).toContain("Custom schedule");
+  expect(noCron).not.toContain("%/wk");
+});
 
 describe("templateCopies", () => {
   it("marks an enabled copy whose last run failed as failing, not on", () => {
@@ -25,8 +60,8 @@ describe("templateCopies", () => {
       projects,
       catalog,
     ).get("Bug hunt")!;
-    expect(repos.get("a")).toEqual({ name: "alpha", enabled: true, failing: false });
-    expect(repos.get("b")).toEqual({ name: "beta", enabled: true, failing: true });
+    expect(repos.get("a")).toEqual({ name: "alpha", enabled: true, failing: false, cron: "0 9 * * *" });
+    expect(repos.get("b")).toEqual({ name: "beta", enabled: true, failing: true, cron: null });
     expect(["Off", "Failing", "On"][repoRank(repos.get("b"))]).toBe("Failing");
   });
 
@@ -64,7 +99,7 @@ describe("templateCopies for projects this Mac doesn't show", () => {
       known,
       catalog,
     ).get("Bug hunt")!;
-    expect(repos.get("old")).toEqual({ name: "old-api", enabled: true, failing: false, hidden: true });
+    expect(repos.get("old")).toEqual({ name: "old-api", enabled: true, failing: false, cron: null, hidden: true });
     expect(repos.get("proj_personal")!.name).toBe("Personal");
     expect(repos.get("proj_gone")!.name).toBe("Other");
   });

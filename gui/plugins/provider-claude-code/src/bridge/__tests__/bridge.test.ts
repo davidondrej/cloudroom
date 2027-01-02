@@ -5432,6 +5432,47 @@ describe("bridge", () => {
     }
   });
 
+  it("fails a lost Claude write and retries in the same conversation (#1455)", async () => {
+    const bridge = createOwnBridge();
+    const first = createControlledClaudeQuery();
+    const retry = createControlledClaudeQuery();
+    queryMock.mockReturnValueOnce(first).mockReturnValueOnce(retry);
+    const threadId = "thread-closed-input";
+    const providerThreadId = "session-1";
+    const turn = canonicalTurnParams({
+      threadId,
+      providerThreadId,
+      input: [{ type: "text", text: "work" }],
+    });
+    try {
+      sendResumeThread({ bridge, threadId, providerThreadId, requestId: 1 });
+      await bridge.waitForResponse(1);
+      bridge.sendRequest(2, "turn/start", turn);
+      // The SDK takes the prompt, then fails to write it. Output stays open.
+      const input = getLatestQueryCall().prompt[Symbol.asyncIterator]();
+      await input.next();
+      await input.return?.();
+      await bridge.flushWork();
+      expect(getFailedTurns(bridge.messages)).toHaveLength(1);
+
+      bridge.sendRequest(3, "turn/start", turn);
+      expect(await readNextPromptText(getLatestQueryCall())).toBe("work");
+      expect((await bridge.waitForResponse(3)).result).toEqual({ threadId });
+      expect(getLatestQueryOptions().resume).toBe(providerThreadId);
+      retry.emit(createSuccessfulResultMessage(providerThreadId));
+      await bridge.flushWork();
+      expect(
+        assembleCapturedThreadEvents(bridge.messages, "claude-code").flatMap(
+          (event) => (event.type === "turn/completed" ? [event.status] : []),
+        ),
+      ).toEqual(["failed", "completed"]);
+    } finally {
+      first.finish();
+      retry.finish();
+      bridge.restore();
+    }
+  });
+
   it("resumes the same Claude session on the next turn after a failed stop", async () => {
     const bridge = createBridgeJsonRpcTestHarness(handleLine);
     const queries: ControlledClaudeQuery[] = [];
@@ -5793,6 +5834,16 @@ describe("bridge", () => {
           missingSessionId: staleProviderThreadId,
           sessionId: staleProviderThreadId,
         }),
+      );
+      await bridge.flushWork();
+      expect(assembleCapturedThreadEvents(bridge.messages, "claude-code")).toContainEqual(
+        expect.objectContaining({
+          type: "provider/error",
+          errorInfo: expect.objectContaining({ providerCode: "session_not_found" }),
+        }),
+      );
+      queries[0]?.fail(
+        new Error(`Claude Code returned an error result: No conversation found with session ID: ${staleProviderThreadId}`),
       );
       await bridge.flushWork();
 
@@ -6589,8 +6640,6 @@ describe("bridge", () => {
         });
         await bridge.waitForResponse(1);
 
-        await getLatestQueryCall().prompt[Symbol.asyncIterator]().return?.();
-
         const turnParams = canonicalTurnParams({
           threadId,
           input: [{ type: "text", text: "loosen permissions" }],
@@ -6606,6 +6655,8 @@ describe("bridge", () => {
             ? { expectedTurnId: "turn-1" }
             : {}),
         });
+        // Close after session selection so this request still hits the rejection path.
+        await getLatestQueryCall().prompt[Symbol.asyncIterator]().return?.();
         await expect(bridge.waitForResponse(2)).resolves.toMatchObject({
           error: { code: -32000, message: expect.stringContaining("Try restarting Cloudroom on the computer running this thread") },
         });

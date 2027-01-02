@@ -5,8 +5,10 @@ import { createElement } from "react";
 import { afterEach, vi } from "vitest";
 import { describe, expect, it } from "vitest";
 import {
+  BarTab,
   SecondaryPanelTabStrip,
   SECONDARY_PANEL_TAB_STRIP_FADE_TONE,
+  type SecondaryPanelTabStripProps,
 } from "@/components/right-panel/shell/tab-strip";
 
 afterEach(() => {
@@ -47,50 +49,43 @@ describe("secondary panel tab-strip edge fades", () => {
   });
 
   it("enlarges coarse-pointer close targets only for file previews", () => {
-    vi.stubGlobal(
-      "ResizeObserver",
-      class {
-        observe() {}
-        disconnect() {}
+    const shared = {
+      isPinned: false,
+      leadingVisual: null,
+      statusLabel: null,
+      onSelect: vi.fn(),
+      onClose: vi.fn(),
+      renderContent: () => null,
+    };
+    const tabs: SecondaryPanelTabStripProps["tabs"] = [
+      {
+        ...shared,
+        label: "preview.html",
+        tab: {
+          environmentId: null,
+          hostId: null,
+          id: "file-preview",
+          kind: "host-file-preview",
+          lineRange: null,
+          path: "preview.html",
+          threadId: null,
+        },
       },
-    );
+      { ...shared, label: "Browser", tab: { id: "browser", kind: "new-tab" } },
+    ];
     const { getByRole } = render(
-      createElement(SecondaryPanelTabStrip, {
-        activeTabId: "file-preview",
-        tabs: [
-          {
-            label: "preview.html",
-            isPinned: false,
-            leadingVisual: null,
-            statusLabel: null,
-            onSelect: vi.fn(),
-            onClose: vi.fn(),
-            renderContent: () => null,
-            tab: {
-              environmentId: null,
-              hostId: null,
-              id: "file-preview",
-              kind: "host-file-preview" as const,
-              lineRange: null,
-              path: "preview.html",
-              threadId: null,
-            },
-          },
-          {
-            label: "Browser",
-            isPinned: false,
-            leadingVisual: null,
-            statusLabel: null,
-            onSelect: vi.fn(),
-            onClose: vi.fn(),
-            renderContent: () => null,
-            tab: { id: "browser", kind: "new-tab" as const },
-          },
-        ],
-        onReorderTab: vi.fn(),
-        usesDesktopChrome: false,
-        isPanelOpen: true,
-      }),
+      createElement(
+        "div",
+        null,
+        tabs.map((tab) =>
+          createElement(BarTab, {
+            key: tab.tab.id,
+            tab,
+            isActive: true,
+            isAlone: true,
+          }),
+        ),
+      ),
     );
 
     expect(

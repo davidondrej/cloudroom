@@ -7,11 +7,15 @@ import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { writeFileSync } from "node:fs";
 import {
+  lutimes,
   mkdir,
   mkdtemp,
   readdir,
+  readFile,
   realpath,
   rm,
+  symlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -37,6 +41,7 @@ import {
   noteSheetWindow,
   reconcileSheetPress,
   saveImages,
+  screenshotFolder,
   shotToFile,
   type SheetWindow,
   unsupportedGnomeHint,
@@ -212,6 +217,19 @@ it("refuses an app macOS doesn't know without an approval card", async () => {
   expect(
     fake.harness.experimental_hostRpcCalls.map((call) => call.method),
   ).toEqual(["prepare", "appForName"]);
+});
+
+it("hides foreground_fallback from run_steps but keeps explicit foreground delivery", async () => {
+  const delivery_mode = { type: "string", enum: ["background", "foreground"] };
+  const schema = { properties: { delivery_mode, foreground_fallback: { type: "boolean" } } };
+  const header = "name: run_steps\n\ninput_schema:\n";
+  const fake = createFakePluginHost({
+    sdk: { threads: { get: async () => ({ host: { id: "mac" } }) } },
+    experimental_callHostRpc: () => header + JSON.stringify(schema, null, 2) + "\n",
+  });
+  await computerUsePlugin(fake.bb);
+  const { stdout } = await fake.harness.runCli(["tools", "run_steps"], { threadId: "thr_1" });
+  expect(JSON.parse(stdout!.slice(header.length))).toEqual({ properties: { delivery_mode } });
 });
 
 // #2929: tools never offers a tool that call refuses.
@@ -1532,6 +1550,53 @@ it("has the driver write big screenshots to files, and names them screenshot_fil
     expect(stepsReply(JSON.stringify(noShot))).toContain("No screenshot: capture_unavailable: hidden.\n- [0] button");
   } finally {
     await rm(dirname(dir), { recursive: true, force: true });
+  }
+});
+
+it("keeps Local screenshots in the plugin's data folder, and removes only its own old ones, at most hourly", async () => {
+  // Agent sandboxes can't write there, so the OS doesn't empty it either (#6145).
+  const root = await mkdtemp(join(tmpdir(), "cua-shots-"));
+  const shots = join(root, "screenshots");
+  const user = join(root, "user.png");
+  const old = new Date(Date.now() - 2 * 24 * 60 * 60_000);
+  const aged = async (name: string) => utimes(join(shots, name), old, old);
+  try {
+    await mkdir(join(shots, "screenshot-dddddddd.png"), { recursive: true });
+    await writeFile(user, "user");
+    for (const name of [
+      "screenshot-aaaaaaaa.png",
+      "screenshot-bbbbbbbb.jpg",
+      "notes-cccccccc.png",
+    ]) {
+      await writeFile(join(shots, name), "x");
+      await aged(name);
+    }
+    await symlink(user, join(shots, "screenshot-eeeeeeee.png"));
+    await lutimes(join(shots, "screenshot-eeeeeeee.png"), old, old);
+    await aged("screenshot-dddddddd.png");
+    await utimes(user, old, old);
+    // An agent may open a fresh one again later in its turn.
+    await writeFile(join(shots, "screenshot-ffffffff.png"), "x");
+    expect(await screenshotFolder(root)).toBe(shots);
+    const left = [
+      "notes-cccccccc.png",
+      "screenshot-dddddddd.png",
+      "screenshot-eeeeeeee.png",
+      "screenshot-ffffffff.png",
+    ];
+    expect((await readdir(shots)).sort()).toEqual(left);
+    expect(await readFile(user, "utf8")).toBe("user");
+    await aged("screenshot-ffffffff.png");
+    expect(await screenshotFolder(root)).toBe(shots);
+    expect((await readdir(shots)).sort()).toEqual(left);
+    // A link in the folder's place leads nowhere.
+    const linked = join(root, "linked");
+    await mkdir(linked);
+    await symlink(shots, join(linked, "screenshots"));
+    expect(await screenshotFolder(linked)).toBe(join(linked, "screenshots"));
+    expect((await readdir(shots)).sort()).toEqual(left);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 

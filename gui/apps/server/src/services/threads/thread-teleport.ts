@@ -33,11 +33,20 @@ export type TeleportModelChoice = { model: string; reasoning: string };
 
 const CLOUD_LOOP_RUN = /^auto_[a-f0-9]{32}_[0-9]{1,16}$/;
 
+type LocalTeleportEntry = {
+  state: "waiting-local" | "waiting-agent" | "checking-agent";
+  generation: number;
+};
+type LocalTeleportStore = {
+  nextGeneration: number;
+  entries: Map<string, LocalTeleportEntry>;
+};
+
 const pendingToCloud = new WeakMap<
   object,
   Map<string, { choice?: TeleportModelChoice }>
 >();
-const pendingToLocal = new WeakMap<object, Set<string>>();
+const pendingToLocal = new WeakMap<object, LocalTeleportStore>();
 /** Per-thread decline cooldown: stores the latest user-message sequence when the user declined. */
 const declinedToLocal = new WeakMap<object, Map<string, number>>();
 
@@ -50,13 +59,13 @@ function toCloudMap(db: object) {
   return map;
 }
 
-function toLocalSet(db: object) {
-  let set = pendingToLocal.get(db);
-  if (!set) {
-    set = new Set();
-    pendingToLocal.set(db, set);
+function toLocalStore(db: object): LocalTeleportStore {
+  let store = pendingToLocal.get(db);
+  if (!store) {
+    store = { nextGeneration: 0, entries: new Map() };
+    pendingToLocal.set(db, store);
   }
-  return set;
+  return store;
 }
 
 function declinedMap(db: object) {
@@ -186,12 +195,16 @@ export function scheduleDeferredTeleportToLocal(
       "Teleport to Local needs an open Cloud parent thread.",
     );
   }
+  const store = toLocalStore(deps.db);
   if (isSettled(thread)) {
-    toLocalSet(deps.db).delete(threadId);
+    store.entries.delete(threadId);
     launchTeleportToLocal(deps, threadId);
     return { conflicts: 0, deferred: false };
   }
-  toLocalSet(deps.db).add(threadId);
+  store.entries.set(threadId, {
+    state: "waiting-local",
+    generation: ++store.nextGeneration,
+  });
   return { conflicts: 0, deferred: true };
 }
 
@@ -238,7 +251,7 @@ export function cancelPendingThreadTeleport(
   threadId: string,
 ): boolean {
   const removedCloud = toCloudMap(db).delete(threadId);
-  const removedLocal = toLocalSet(db).delete(threadId);
+  const removedLocal = toLocalStore(db).entries.delete(threadId);
   const dismissedDialog = dismissHumanClickRequests(db, {
     action: "teleport-local",
     path: teleportPath(threadId),
@@ -249,6 +262,7 @@ export function cancelPendingThreadTeleport(
 // Why a Cloud agent's own Teleport to Local needs the user's click (approvalReason): a Local thread gets everything on
 // this computer, so only a sandbox with every key in Default moves without one.
 const TELEPORT_LIMITED = {
+  guest: "A teammate can steer this thread's agent",
   keys: "This sandbox has only the API keys picked for it",
   environment: "This thread runs in a named Cloud environment",
   unchecked: "Cloudroom couldn't confirm this sandbox's API keys",
@@ -257,14 +271,17 @@ const TELEPORT_LIMITED = {
 async function approvalReason(
   deps: AppDeps,
   threadId: string,
+  fresh = false,
 ): Promise<string | null> {
+  const limit = await cloudroom(deps)
+    .macLimit(threadId, fresh)
+    .catch(() => "unchecked" as const);
+  // What matters most to the user at any level of computer access (#5871).
+  if (limit === "guest") return TELEPORT_LIMITED.guest;
   const level = await macAccess(deps);
   if (level !== "full") {
     return `${COMPUTER_TITLE} access is ${level ?? "off"} (only Full allows automatic Teleport to Local)`;
   }
-  const limit = await cloudroom(deps)
-    .macLimit(threadId)
-    .catch(() => "unchecked" as const);
   return limit ? TELEPORT_LIMITED[limit] : null;
 }
 
@@ -274,125 +291,223 @@ export async function handleCloudAgentTeleportToLocal(
   threadId: string,
   options?: { expired?: boolean },
 ): Promise<void> {
-  const thread = getThread(deps.db, threadId);
-  if (
-    !thread ||
-    thread.archivedAt !== null ||
-    thread.deletedAt !== null ||
-    !isCloudThread(thread)
-  ) {
-    return;
-  }
-  if (options?.expired) {
-    appendTeleportOperation(
-      deps,
-      thread,
-      THREAD_TELEPORT_LOCAL_OPERATION,
-      "failed",
-      "Skipped an older Teleport to Local request from while this computer was away. Move it from the thread menu if you still want it here.",
+  return processCloudAgentTeleportToLocal(deps, threadId, options);
+}
+
+// A teammate may have typed or computer access may have dropped while the turn ran (#5871).
+function recheckDeferredTeleportToLocal(
+  deps: AppDeps,
+  threadId: string,
+  store: LocalTeleportStore,
+): void {
+  const generation = ++store.nextGeneration;
+  store.entries.set(threadId, { state: "checking-agent", generation });
+  setImmediate(() => {
+    void processCloudAgentTeleportToLocal(deps, threadId, { generation }).catch(
+      (error: unknown) =>
+        deps.logger.warn(
+          { error, threadId },
+          "Deferred Cloud agent Teleport to Local recheck failed",
+        ),
     );
-    return;
-  }
-  if (thread.parentThreadId !== null) {
-    appendTeleportOperation(
-      deps,
-      thread,
-      THREAD_TELEPORT_LOCAL_OPERATION,
-      "failed",
-      "Teleport to Local only works on a top-level Cloud thread, not a subagent.",
-    );
-    return;
-  }
-  if (thread.originPluginId === DIRECTOR_PLUGIN_ID) {
-    appendTeleportOperation(
-      deps,
-      thread,
-      THREAD_TELEPORT_LOCAL_OPERATION,
-      "failed",
-      DIRECTOR_TELEPORT_MESSAGE,
-    );
-    return;
-  }
-  // An older sandbox's Core still accepts any harness (#5521): fail now, not after a deferred move that can't run.
-  if (!teleportsToLocal(thread.providerId)) {
-    appendTeleportOperation(
-      deps,
-      thread,
-      THREAD_TELEPORT_LOCAL_OPERATION,
-      "failed",
-      TELEPORT_LOCAL_HARNESSES,
-    );
-    return;
-  }
-  // Cursor can't come back to Cloud yet (ADR 0260), so its move always waits for a click that shows that note (#4395).
-  const reason =
-    (await approvalReason(deps, threadId)) ??
-    (thread.providerId === "acp-cursor" ? "Cursor threads always ask first" : null);
-  if (reason !== null) {
-    const declinedAt = declinedMap(deps.db).get(threadId);
-    if (declinedAt !== undefined) {
-      if (latestUserMessageSeq(deps.db, threadId) <= declinedAt) {
-        deps.logger.info(
-          { threadId },
-          "Skipped repeated Teleport to Local dialog until next user message",
-        );
-        return;
-      }
-      declinedMap(deps.db).delete(threadId);
+  });
+}
+
+async function processCloudAgentTeleportToLocal(
+  deps: AppDeps,
+  threadId: string,
+  options?: { expired?: boolean; generation?: number },
+): Promise<void> {
+  const store = toLocalStore(deps.db);
+  const existing = store.entries.get(threadId);
+  if (options?.generation !== undefined) {
+    if (
+      existing?.generation !== options.generation ||
+      existing.state !== "checking-agent"
+    ) {
+      return;
     }
-    const project = getProject(deps.db, thread.projectId);
-    const title = thread.title ?? thread.titleFallback ?? thread.id;
-    const isLoopRun = CLOUD_LOOP_RUN.test(
-      binding(deps.db, threadId)?.startRequestId ?? "",
-    );
-    const queued = enqueueHumanClickRequest(deps.db, {
-      action: "teleport-local",
-      title: "Move this thread to Local?",
-      verb: "Teleport",
-      askedBy: thread.title ?? thread.titleFallback ?? null,
-      rows: [
-        { label: "thread", value: title },
-        { label: "project", value: project?.name ?? thread.projectId },
-        ...(isLoopRun ? [{ label: "source", value: "Cloud loop run" }] : []),
-        { label: "why asked", value: reason },
-        // Cursor goes to Local but not back yet (ADR 0260): warn before the move, not after (#4395).
-        ...(thread.providerId === "acp-cursor" ? [{ label: "note", value: "Cursor threads can't Teleport back to Cloud yet" }] : []),
-      ],
-      path: teleportPath(threadId),
-      body: { action: "local", defer: true },
-      onSettled: (outcome) => {
-        const latest = getThread(deps.db, threadId);
-        if (outcome === "declined") {
-          declinedMap(deps.db).set(
-            threadId,
-            latestUserMessageSeq(deps.db, threadId),
-          );
-        }
-        if (latest && !latest.deletedAt) {
-          appendTeleportOperation(
-            deps,
-            latest,
-            THREAD_TELEPORT_LOCAL_OPERATION,
-            "failed",
-            outcome === "declined"
-              ? "Declined the agent's request to move this thread to Local."
-              : "The agent's request to move this thread to Local expired.",
-          );
-        }
-      },
-    });
-    if (queued === null) {
+  } else if (existing || teleportingToLocal(threadId)) {
+    return;
+  }
+
+  const checkEligible = (thread: Thread | null): thread is Thread => {
+    if (
+      !thread ||
+      thread.archivedAt !== null ||
+      thread.deletedAt !== null ||
+      !isCloudThread(thread)
+    ) {
+      return false;
+    }
+    if (options?.expired) {
       appendTeleportOperation(
         deps,
         thread,
         THREAD_TELEPORT_LOCAL_OPERATION,
         "failed",
-        `The agent asked to move this thread to Local (${reason}). Move it from the thread menu.`,
+        "Skipped an older Teleport to Local request from while this computer was away. Move it from the thread menu if you still want it here.",
       );
+      return false;
     }
+    if (thread.parentThreadId !== null) {
+      appendTeleportOperation(
+        deps,
+        thread,
+        THREAD_TELEPORT_LOCAL_OPERATION,
+        "failed",
+        "Teleport to Local only works on a top-level Cloud thread, not a subagent.",
+      );
+      return false;
+    }
+    if (thread.originPluginId === DIRECTOR_PLUGIN_ID) {
+      appendTeleportOperation(
+        deps,
+        thread,
+        THREAD_TELEPORT_LOCAL_OPERATION,
+        "failed",
+        DIRECTOR_TELEPORT_MESSAGE,
+      );
+      return false;
+    }
+    // An older sandbox's Core still accepts any harness (#5521): fail now, not after a deferred move that can't run.
+    if (!teleportsToLocal(thread.providerId)) {
+      appendTeleportOperation(
+        deps,
+        thread,
+        THREAD_TELEPORT_LOCAL_OPERATION,
+        "failed",
+        TELEPORT_LOCAL_HARNESSES,
+      );
+      return false;
+    }
+    return true;
+  };
+
+  const clearChecking = (generation: number): void => {
+    const slot = store.entries.get(threadId);
+    if (slot?.generation === generation && slot.state === "checking-agent") {
+      store.entries.delete(threadId);
+    }
+  };
+
+  const initial = getThread(deps.db, threadId);
+  if (!checkEligible(initial)) {
+    if (options?.generation !== undefined) clearChecking(options.generation);
     return;
   }
-  scheduleDeferredTeleportToLocal(deps, threadId);
+
+  const generation = options?.generation ?? ++store.nextGeneration;
+  if (options?.generation === undefined) {
+    store.entries.set(threadId, { state: "checking-agent", generation });
+  }
+
+  let thread: Thread | null = null;
+  let checkedReason: string | null = null;
+  try {
+    checkedReason = await approvalReason(
+      deps,
+      threadId,
+      options?.generation !== undefined,
+    );
+    const slot = store.entries.get(threadId);
+    if (slot?.generation !== generation || slot.state !== "checking-agent") {
+      return;
+    }
+    if (teleportingToLocal(threadId)) {
+      return;
+    }
+    const latest = getThread(deps.db, threadId);
+    if (!checkEligible(latest)) {
+      return;
+    }
+    thread = latest;
+    // Cursor can't come back to Cloud yet (ADR 0260), so its move always waits for a click that shows that note (#4395).
+    const reason =
+      checkedReason ??
+      (thread.providerId === "acp-cursor"
+        ? "Cursor threads always ask first"
+        : null);
+    if (reason === null) {
+      assertTeleportAllowed(thread);
+      if (!isSettled(thread)) {
+        store.entries.set(threadId, { state: "waiting-agent", generation });
+      } else if (!isSettled(initial)) {
+        // The turn ended while approval was pending, so the status listener skipped it.
+        recheckDeferredTeleportToLocal(deps, threadId, store);
+      } else {
+        store.entries.delete(threadId);
+        launchTeleportToLocal(deps, threadId);
+      }
+      return;
+    }
+    store.entries.delete(threadId);
+    checkedReason = reason;
+  } finally {
+    clearChecking(generation);
+  }
+  const reason = checkedReason;
+  const declinedAt = declinedMap(deps.db).get(threadId);
+  if (declinedAt !== undefined) {
+    if (latestUserMessageSeq(deps.db, threadId) <= declinedAt) {
+      deps.logger.info(
+        { threadId },
+        "Skipped repeated Teleport to Local dialog until next user message",
+      );
+      return;
+    }
+    declinedMap(deps.db).delete(threadId);
+  }
+  const project = getProject(deps.db, thread.projectId);
+  const title = thread.title ?? thread.titleFallback ?? thread.id;
+  const isLoopRun = CLOUD_LOOP_RUN.test(
+    binding(deps.db, threadId)?.startRequestId ?? "",
+  );
+  const queued = enqueueHumanClickRequest(deps.db, {
+    action: "teleport-local",
+    title: "Move this thread to Local?",
+    verb: "Teleport",
+    askedBy: thread.title ?? thread.titleFallback ?? null,
+    rows: [
+      { label: "thread", value: title },
+      { label: "project", value: project?.name ?? thread.projectId },
+      ...(isLoopRun ? [{ label: "source", value: "Cloud loop run" }] : []),
+      { label: "why asked", value: reason },
+      // Cursor goes to Local but not back yet (ADR 0260): warn before the move, not after (#4395).
+      ...(thread.providerId === "acp-cursor" ? [{ label: "note", value: "Cursor threads can't Teleport back to Cloud yet" }] : []),
+    ],
+    path: teleportPath(threadId),
+    body: { action: "local", defer: true },
+    onSettled: (outcome) => {
+      const latest = getThread(deps.db, threadId);
+      if (outcome === "declined") {
+        declinedMap(deps.db).set(
+          threadId,
+          latestUserMessageSeq(deps.db, threadId),
+        );
+      }
+      if (latest && !latest.deletedAt) {
+        appendTeleportOperation(
+          deps,
+          latest,
+          THREAD_TELEPORT_LOCAL_OPERATION,
+          "failed",
+          outcome === "declined"
+            ? "Declined the agent's request to move this thread to Local."
+            : "The agent's request to move this thread to Local expired.",
+        );
+      }
+    },
+  });
+  if (queued === null) {
+    appendTeleportOperation(
+      deps,
+      thread,
+      THREAD_TELEPORT_LOCAL_OPERATION,
+      "failed",
+      `The agent asked to move this thread to Local (${reason}). Move it from the thread menu.`,
+    );
+  }
 }
 
 /** Wires Cloud -> Local stream requests and end-of-turn triggers for deferred teleports. */
@@ -429,19 +544,25 @@ export function installThreadTeleports(deps: AppDeps): void {
         );
       }
     }
-    const localSet = toLocalSet(deps.db);
-    if (localSet.has(threadId)) {
+    const localStore = toLocalStore(deps.db);
+    const pendingLocal = localStore.entries.get(threadId);
+    if (pendingLocal !== undefined && pendingLocal.state !== "checking-agent") {
       const thread = getThread(deps.db, threadId);
       if (
         !thread ||
         thread.archivedAt !== null ||
         thread.deletedAt !== null ||
-        !isCloudThread(thread)
+        !isCloudThread(thread) ||
+        teleportingToLocal(threadId)
       ) {
-        localSet.delete(threadId);
+        localStore.entries.delete(threadId);
       } else if (isSettled(thread)) {
-        localSet.delete(threadId);
-        setImmediate(() => launchTeleportToLocal(deps, threadId));
+        if (pendingLocal.state === "waiting-local") {
+          localStore.entries.delete(threadId);
+          setImmediate(() => launchTeleportToLocal(deps, threadId));
+        } else {
+          recheckDeferredTeleportToLocal(deps, threadId, localStore);
+        }
       }
     }
   });

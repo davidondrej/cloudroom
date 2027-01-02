@@ -14,7 +14,9 @@ import {
 import { formatPendingInteractionUserQuestionOptionLabel } from "@cloudroom/core-ui";
 import {
   events,
+  getLatestStoredThreadEventOfTypes,
   type DbConnection,
+  type StoredTurnRequestEventRow,
   type DbQueryConnection,
   type ThreadHistoryStore,
 } from "@cloudroom/db";
@@ -362,6 +364,87 @@ export function latestOperationSeed(
 export function lostSession(provider: string, message: string): boolean {
   return provider === DSH.providerId ? message.includes(DSH.missingSession)
     : /\bno rollout found for thread id\b/i.test(message);
+}
+
+/**
+ * Whether the turn after this request failed because Claude Code couldn't find the session it resumed (#5307).
+ * The Claude bridge sets this `providerCode` only for Claude's own refusal, never for text, so the check is exact.
+ * Errors saved before that code existed match only with `savedSession`: Claude's exact words for that session.
+ */
+export function claudeLostSession(
+  db: DbQueryConnection,
+  threadId: string,
+  afterSequence: number,
+  savedSession?: string,
+): boolean {
+  const row = getLatestStoredThreadEventOfTypes(db, {
+    threadId,
+    types: ["provider/error"],
+    afterSequence,
+  });
+  return row !== null && claudeLostSessionError(row.data, savedSession);
+}
+
+function claudeLostSessionError(raw: string, savedSession?: string): boolean {
+  const data = JSON.parse(raw) as { detail?: unknown; errorInfo?: { providerCode?: unknown } };
+  return (
+    data.errorInfo?.providerCode === "session_not_found" ||
+    (savedSession !== undefined && data.detail === `No conversation found with session ID: ${savedSession}`)
+  );
+}
+
+/**
+ * The first request of a failed Claude retry chain when no attempt in it ever ran: each one either never reached
+ * Claude or failed, with no output, on this lost session (#5307). Null once any attempt ran, or if it can't tell.
+ */
+export function unrunClaudeChain(
+  db: DbQueryConnection,
+  threadId: string,
+  originalRequestId: string,
+  session: string,
+): StoredTurnRequestEventRow | null {
+  const ofThread = (type: ThreadEventType) =>
+    and(eq(events.threadId, threadId), eq(events.type, type));
+  const chain = db
+    .select({ data: events.data, sequence: events.sequence, threadId: events.threadId, type: events.type })
+    .from(events)
+    .where(
+      and(
+        ofThread("client/turn/requested"),
+        or(
+          sql`json_extract(${events.data}, '$.requestId') = ${originalRequestId}`,
+          sql`json_extract(${events.data}, '$.retryOfRequestId') = ${originalRequestId}`,
+        ),
+      ),
+    )
+    .orderBy(asc(events.sequence))
+    .all();
+  const ids = chain.map((row) => (JSON.parse(row.data) as { requestId: string }).requestId);
+  if (ids[0] !== originalRequestId) return null;
+  const turns = db
+    .select({ turnId: events.turnId })
+    .from(events)
+    .where(and(ofThread("turn/input/accepted"), inArray(sql`json_extract(${events.data}, '$.clientRequestId')`, ids)))
+    .all();
+  for (const { turnId } of turns) {
+    if (turnId === null) return null;
+    const inTurn = and(eq(events.threadId, threadId), eq(events.turnId, turnId));
+    const output = db
+      .select({ sequence: events.sequence })
+      .from(events)
+      .where(and(inTurn, inArray(events.type, ["item/started", "item/completed"])))
+      .limit(1)
+      .get();
+    const error = db
+      .select({ data: events.data })
+      .from(events)
+      .where(and(inTurn, eq(events.type, "provider/error")))
+      .orderBy(desc(events.sequence))
+      .limit(1)
+      .get();
+    if (output || !error || !claudeLostSessionError(error.data, session)) return null;
+  }
+  return chain[0]!;
 }
 
 /** Antigravity's 24 MiB per-request inline media limit (`mediaresolve`), which permanently poisons that native session. */

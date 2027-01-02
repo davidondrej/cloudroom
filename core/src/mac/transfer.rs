@@ -128,7 +128,16 @@ async fn copy_in(
         MAX + 1
     );
     let archive = Temp::file("pull")?;
-    let name = match run(socket, pack, &[], false, Value::Null).await? {
+    let packed = run(socket, pack, &[], false, Value::Null).await;
+    // A pack its computer no longer holds (`lost`) ended there and may have left this pull's folder, so remove it, as
+    // a stop does (#382). An unknown outcome leaves it: the pack may still be writing there.
+    if let Err(error) = &packed
+        && serde_json::from_str::<Value>(&error.to_string()).is_ok_and(|v| v["state"] == "lost")
+    {
+        let clean = job(socket, format!("rm -rf {dir}"), &[], false);
+        let _ = tokio::time::timeout(Duration::from_secs(10), clean).await;
+    }
+    let name = match packed? {
         (Some(0), stdout, stderr) => {
             let (head, data) = framed(&stdout, mark)?;
             let Some((data, sha)) = head
@@ -686,6 +695,57 @@ mod tests {
         ] {
             assert_eq!(super::framed(stdout, mark).ok(), want);
         }
+    }
+
+    /// #382: a pack its computer no longer holds ends `lost`, and its pull removes only its own folder there, with the
+    /// same error. An unknown outcome leaves it: the pack may still be writing there.
+    #[tokio::test]
+    async fn a_lost_pack_removes_only_its_own_folder() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let socket = std::env::temp_dir().join(format!("pack-{}.sock", std::process::id()));
+        let (path, dir) = (socket.to_str().unwrap(), "/tmp/cloudroom-copy-00ff");
+        for state in ["lost", "unknown"] {
+            let _ = std::fs::remove_file(&socket);
+            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+            let (sent, commands) = std::sync::mpsc::channel();
+            // A Core whose every job, the cleanup too, ends as `state`.
+            let core = tokio::spawn(async move {
+                loop {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let (mut seen, mut chunk) = (Vec::new(), [0; 4096]);
+                    let job: serde_json::Value = loop {
+                        let n = stream.read(&mut chunk).await.unwrap();
+                        seen.extend_from_slice(&chunk[..n]);
+                        let at = seen.windows(4).position(|w| w == b"\r\n\r\n");
+                        if let Some(job) =
+                            at.and_then(|at| serde_json::from_slice(&seen[at + 4..]).ok())
+                        {
+                            break job;
+                        }
+                    };
+                    sent.send(job["command"].as_str().unwrap().to_owned())
+                        .unwrap();
+                    let reply =
+                        serde_json::json!({"job": "1-1", "state": state, "message": "gone"});
+                    let _ = (stream
+                        .write_all(format!("HTTP/1.1 200 OK\r\n\r\n{reply}").as_bytes()))
+                    .await;
+                }
+            });
+            let error =
+                super::copy_in(path, "~/x", "/nonexistent/x", "cloudroom-copy-00ff", dir).await;
+            core.abort();
+            let commands: Vec<String> = commands.try_iter().collect();
+            assert!(commands[0].contains(&format!("t={dir};")), "{commands:?}");
+            let cleaned = [format!("rm -rf {dir}")];
+            assert_eq!(commands[1..], cleaned[..usize::from(state == "lost")]);
+            let error = error.unwrap_err();
+            match state {
+                "lost" => assert!(error.to_string().contains(r#""message":"gone""#), "{error}"),
+                _ => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionAborted),
+            }
+        }
+        let _ = std::fs::remove_file(&socket);
     }
 
     #[test]

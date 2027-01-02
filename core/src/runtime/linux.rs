@@ -519,6 +519,12 @@ fn members(id: Option<&str>) -> io::Result<Vec<Member>> {
             });
         }
     }
+    // A Core started by an agent shares its sandbox. It cannot claim other workloads as leftovers.
+    if id.is_none() && !found.is_empty() && std::env::var_os("CLOUDROOM_WORKLOAD").is_some() {
+        return Err(io::Error::other(
+            "Cannot start Core inside an agent while other workloads are running",
+        ));
+    }
     Ok(found)
 }
 /// Codex's code-mode host runs in its own group but holds session state, so it counts as harness.
@@ -1178,6 +1184,32 @@ BASH_ENV=$HOME/hook.sh exec bash -c 'printf %s "${FOO-unset}"'"#;
             }
         }
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn nested_core_cannot_target_every_marked_workload() {
+        // Run with an inherited marker without changing the environment of parallel tests.
+        if std::env::var("CLOUDROOM_WORKLOAD").as_deref() != Ok("nested-core-test") {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("CLOUDROOM_WORKLOAD", "nested-core-test")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let mut peer = std::process::Command::new("sleep")
+            .arg("30")
+            .env("CLOUDROOM_WORKLOAD", "peer-test")
+            .spawn()
+            .unwrap();
+        // Inspect cleanup targets without ever sending signals to other workloads.
+        let startup = members(None);
+        let targeted = members(Some("peer-test")).unwrap();
+        let _ = peer.kill();
+        let _ = peer.wait();
+        assert!(targeted.iter().any(|m| m.pid == peer.id() as i32));
+        assert!(startup.is_err(), "startup would kill a live peer");
     }
 
     #[test]

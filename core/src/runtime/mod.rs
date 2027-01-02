@@ -1115,7 +1115,7 @@ impl Handle {
         startup.rpc_timeout = self.rpc_timeout * STARTUP_RPC_MULTIPLIER;
         codex::start(&startup, Some(fork)).await
     }
-    /// Pi confirms the turn's thinking level; fx, Antigravity, and A0 Lite switch their effort before the prompt.
+    /// Pi confirms the turn's thinking level; fx, Antigravity, Grok, and A0 Lite switch their effort before the prompt.
     /// Codex sends effort with turn/start.
     pub async fn prepare_turn(&self) -> io::Result<()> {
         if self.kind == Kind::OpenClaw {
@@ -1132,6 +1132,9 @@ impl Handle {
         }
         if self.kind == Kind::Dsh {
             return dsh::prepare_turn(self).await;
+        }
+        if self.kind == Kind::Grok {
+            return grok::prepare_turn(self).await;
         }
         if self.kind == Kind::A0Lite {
             return a0lite::prepare_turn(self).await;

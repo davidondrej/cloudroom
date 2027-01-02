@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, onTestFinished, vi } from "vitest";
 import {
   FULL_PERMISSION_OPTIONS,
   type FakePiBridgeHarness,
@@ -159,3 +159,44 @@ it.each([
   },
   30_000,
 );
+
+it("pauses routine compaction for 10 minutes after the same error twice, but never overflow or /compact (#5151)", async () => {
+  await harness.startThread(THREAD_ID);
+  // The extension runs in a child process. Give it the same clock offset as the bridge.
+  const realNow = Date.now.bind(Date);
+  let shift = 0;
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => realNow() + shift);
+  onTestFinished(() => clock.mockRestore());
+  const outcomes = () =>
+    harness.deltasOf(THREAD_ID).flatMap((d) =>
+      d.kind === "context.compacted"
+        ? ["ok"]
+        : d.kind === "provider.error" && d.settlesTurn !== true && String(d.message).startsWith("Context compaction ")
+          ? [String(d.message).slice(19)]
+          : [],
+    );
+  const mention = { start: 0, end: 8, resource: { kind: "command", trigger: "/", name: "compact", source: "command", origin: "builtin", label: "compact", argumentHint: null } };
+  const turn = async (index: number, text: string) => {
+    const seen = outcomes().length;
+    if (text === "/threshold-fail") text += ` ${shift}`;
+    await harness.request(index + 3, "turn/start", {
+      threadId: THREAD_ID,
+      providerThreadId: THREAD_ID,
+      clientRequestId: `creq_cmpctturn${"abcdefghijkmn"[index]}`,
+      input: [{ type: "text", text, ...(text === "/compact" ? { mentions: [mention] } : {}) }],
+      options: FULL_PERMISSION_OPTIONS,
+    });
+    await harness.waitFor(() => outcomes().length > seen, `the compaction after ${text}`);
+  };
+  // A cut-off reply's retry cut off again ends with an error but never started a compaction: it doesn't count.
+  for (const [index, text] of ["/threshold-fail", "/overflow-again", "/overflow-again"].entries()) await turn(index, text);
+  await turn(3, "/threshold-fail");
+  // The pause holds routine compaction only. The same error again during it doesn't move its end.
+  shift = 9 * 60_000;
+  await turn(4, "/threshold-fail");
+  await turn(5, "/overflow-fail");
+  shift = 10 * 60_000;
+  // After it, two failures in a row are needed again. A success lifts a pause.
+  for (const [index, text] of ["/threshold-fail", "/threshold-fail", "/threshold-fail", "/compact", "/threshold-fail"].entries()) await turn(index + 6, text);
+  expect(outcomes()).toEqual(["failed", "failed", "failed", "failed", "interrupted", "failed", "failed", "failed", "interrupted", "ok", "failed"]);
+}, 30_000);

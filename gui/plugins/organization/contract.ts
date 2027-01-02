@@ -92,6 +92,7 @@ export const orgRpcContract = defineRpcContract({
   share: { input: z.object({ threadId: z.string(), shared: z.boolean() }).strict(), output: z.object({ shared: z.boolean() }) },
   invite: { input: z.object({ orgId: z.string(), accept: z.boolean() }).strict(), output: view },
   keys: { input: z.object({}).strict(), output: teamKeysSchema },
+  refresh: { input: z.object({}).strict(), output: z.object({ ok: z.boolean() }) },
   settings: { input: z.object({ change: z.looseObject({ action: z.string() }).optional() }).strict(), output: settingsSchema },
   githubRepos: { input: z.object({}).strict(), output: z.object({ login: z.string().nullable(), repos: z.array(z.string()), pushed: z.record(z.string(), z.number()).default({}) }) },
   // Connects GitHub right in the Repos box: the same device flow as Settings → Cloud environment.

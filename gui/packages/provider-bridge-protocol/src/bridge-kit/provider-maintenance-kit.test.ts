@@ -315,9 +315,9 @@ describe("provider maintenance kit", () => {
         "-ExecutionPolicy",
         "Bypass",
         "-Command",
-        `${TLS12} irm https://example.test/install.ps1 | iex`,
+        `${TLS12} $ProgressPreference = 'SilentlyContinue'; irm https://example.test/install.ps1 | iex`,
       ],
-      displayCommand: `${TLS12} irm https://example.test/install.ps1 | iex`,
+      displayCommand: `${TLS12} $ProgressPreference = 'SilentlyContinue'; irm https://example.test/install.ps1 | iex`,
     });
     const unix = downloadedInstallerCommand("https://example.test/install.sh", {
       platform: "linux",

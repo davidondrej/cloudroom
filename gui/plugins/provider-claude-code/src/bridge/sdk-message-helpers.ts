@@ -11,6 +11,28 @@ import { requiresUsageCredits } from "../error-info.js";
 import { buildCloudroomCancelMessage } from "./tool-policy.js";
 import type { ThreadAttachment } from "./types.js";
 
+/** Sent to Cloudroom as the `providerCode` when Claude can't find the session it resumed (#5307). The server reads the same string. */
+export const CLAUDE_MISSING_SESSION_CODE = "session_not_found";
+
+/**
+ * Claude's own refusal to reopen exactly the session this process resumed: it ends before any turn with this one
+ * error from Claude Code itself, never text the agent or user wrote.
+ */
+export function isMissingResumedSession(
+  message: SDKMessage,
+  resumedSessionId: string | undefined,
+): boolean {
+  return (
+    resumedSessionId !== undefined &&
+    message.type === "result" &&
+    message.subtype === "error_during_execution" &&
+    message.num_turns === 0 &&
+    Array.isArray(message.errors) &&
+    message.errors.length === 1 &&
+    message.errors[0] === `No conversation found with session ID: ${resumedSessionId}`
+  );
+}
+
 export function createSessionTranslator(
   attachment: ThreadAttachment,
 ): ClaudeDeltaTranslator {

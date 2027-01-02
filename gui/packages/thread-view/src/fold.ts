@@ -561,9 +561,14 @@ function mergeDetails(a: string | null, b: string | null): string | null {
 
 // ── Active State Selection (Thinking, Workflows, Background Commands) ────────
 
+/** Harnesses whose threads show the agent's thinking live. */
+export const showsLiveThinking = (providerId: string | null | undefined) =>
+  providerId === "uncensored" || providerId === "cloudroom-agent";
+
 function buildActiveThinking(
   state: FoldState,
   threadStatus: Thread["status"] | undefined,
+  live = false,
 ): ActiveThinking | null {
   if (threadStatus !== "active") return null;
   let latest: ReasoningLifecycle | null = null;
@@ -577,9 +582,22 @@ function buildActiveThinking(
     }
   }
   if (!latest) return null;
+  // Cloud Pi closes a thought only when its whole message ends. It's over once the reply shows.
+  for (const { row, visible } of live ? state.openAssistants.values() : []) {
+    if (
+      visible &&
+      row.turnId === latest.turnId &&
+      row.sourceSeqEnd > latest.updatedSeq &&
+      (state.parentByRow.get(row) ?? null) === latest.parentToolCallId
+    )
+      return null;
+  }
   return {
     id: messageId(latest.threadId, "op", `reasoning:${latest.key}`),
-    text: (getVisibleTextBufferText(latest.buffer) ?? "").trim(),
+    text: (live
+      ? getVisibleTextBufferFullText(latest.buffer)
+      : (getVisibleTextBufferText(latest.buffer) ?? "")
+    ).trim(),
     startedAt: latest.startedAt,
     updatedAt: latest.updatedAt,
   };
@@ -781,6 +799,7 @@ function buildPendingSteerRows(
 interface FoldEventsOptions {
   acceptedClientRequestContext: AcceptedClientRequestContext;
   includeActiveThinking: boolean;
+  liveThinking?: boolean;
   includeDiagnosticOperations: boolean;
   providerDisplayName?: string;
   threadName: string;
@@ -1454,7 +1473,7 @@ export function foldEvents(
     referencedParents,
     legacyAssistantIds: state.legacyAssistantIds,
     activeThinking: opts.includeActiveThinking
-      ? buildActiveThinking(state, opts.threadStatus)
+      ? buildActiveThinking(state, opts.threadStatus, opts.liveThinking)
       : null,
     activeWorkflows,
     activeBackgroundCommands,
@@ -1517,6 +1536,7 @@ export function buildThreadTimelineFromEvents(
       : foldEvents(ordered, {
           acceptedClientRequestContext: args.acceptedClientRequestContext,
           includeActiveThinking: true,
+          liveThinking: showsLiveThinking(args.options.providerId),
           includeDiagnosticOperations: args.options.includeDiagnosticOperations,
           providerDisplayName: args.options.providerDisplayName,
           threadName: args.options.threadName,

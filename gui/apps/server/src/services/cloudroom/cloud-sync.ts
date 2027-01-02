@@ -99,6 +99,11 @@ const PAUSE_MS = 5_000, FRESH_MS = 10 * 60_000, DEFERRED_MAX = 2_000, LABEL_MS =
 const LAUNCH_WINDOW_MS = 7 * 86_400_000;
 const repo = (url: string | null | undefined) => url?.toLowerCase().replace(/\.git$/, "").replace(/\/$/, "") ?? null;
 const asleep = (row: ThreadChange) => row.state === "open" && (row.sandbox === "asleep" || row.sandbox === "cold");
+/** A sleeping row whose sandbox ran since this computer last saw it asleep. */
+const ranSince = (row: ThreadChange, state: SyncState) => {
+  const seen = state.asleep[row.thread];
+  return asleep(row) && (!seen || (row.woke_at !== null && Date.parse(row.woke_at) > Date.parse(seen)));
+};
 const isAlreadyGone = (error: unknown): boolean => {
   const status = error && typeof error === "object" && "status" in error ? Number((error as { status?: unknown }).status) : 0;
   return status === 404;
@@ -147,6 +152,10 @@ export class CloudSync {
   private recheck: ReturnType<typeof setInterval> | null = null;
   private tunnel = false;
   private stopped = false;
+  /** Threads that ran and slept since this computer last saw them asleep, newest last. Their last messages may be missing
+   *  here, so the tick reads them (delivery-pick.ts `catchUp`), at most `tries` times. `check`: the awake check the last
+   *  failed read came after. */
+  readonly behind = new Map<string, { wokeAt: number; tries: number; check?: number }>();
   private every = { up: 3_600_000, down: 600_000 };
   private readonly removing = new Set<string>();
   private readonly archiving = new Set<string>();
@@ -219,6 +228,7 @@ export class CloudSync {
   }
   stop(): void {
     this.stopped = true;
+    this.behind.clear();
     if (this.soon) clearTimeout(this.soon);
     if (this.recheck) clearInterval(this.recheck);
     if (this.localSoon) clearTimeout(this.localSoon);
@@ -300,8 +310,10 @@ export class CloudSync {
       this.host.quietly(null, () => {
         for (const [index, row] of page.threads.entries()) {
           try {
+            const ran = !first && ranSince(row, state);
             this.apply(row, state, buffer, first, movedAttachments, movedBeforeSync);
             if (!first && row.state === "open" && row.sandbox === "awake") awakeThreads.push(row.thread);
+            if (ran) this.noteBehind(row);
             if (state.failing?.thread === row.thread) state.failing = null;
           } catch (error) {
             this.deps.logger?.warn({ threadId: row.thread, error: error instanceof Error ? error.message : String(error) }, "A Cloud thread could not be applied");
@@ -350,6 +362,14 @@ export class CloudSync {
     if (!state.first && !state.archivesSynced) await this.backfillArchives(account, state);
     await this.cascadeMissed();
     if (pendingFor(state.pendingArchivesByAccount, account).length) this.kickPendingArchives(account, state);
+  }
+
+  /** Loop runs and subagents are many and rarely opened, so unless pinned, a click reads theirs. */
+  private noteBehind(row: ThreadChange): void {
+    const thread = getThread(this.deps.db, row.thread);
+    if (!thread || (!thread.pinnedAt && (row.loop || thread.parentThreadId))) return;
+    this.behind.delete(row.thread);
+    this.behind.set(row.thread, { wokeAt: Date.parse(row.woke_at ?? ""), tries: 3 });
   }
 
   /** Upgraded installs already advanced `cursor` past pins older apps ignored: fetch pinned rows once without moving
@@ -475,7 +495,8 @@ export class CloudSync {
         dropPending(state.pendingArchivesByAccount, state.account, row.thread);
       }
     }
-    if (asleep(row)) { state.asleep[row.thread] ??= row.updated_at; asleepSince.set(row.thread, state.asleep[row.thread]!); }
+    if (ranSince(row, state)) state.asleep[row.thread] = row.updated_at;
+    if (asleep(row)) asleepSince.set(row.thread, state.asleep[row.thread]!);
     else { delete state.asleep[row.thread]; asleepSince.delete(row.thread); }
     const thread = getThread(this.deps.db, row.thread);
     if (!thread) {

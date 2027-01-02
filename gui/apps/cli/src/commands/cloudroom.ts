@@ -530,7 +530,7 @@ export function registerUsageCommand(program: Command, getUrl: () => string): vo
 }
 
 export function registerCloudCommands(program: Command, getUrl: () => string): void {
-  const group = program.command("cloud").description("Connect this app to your Cloudroom account and VM");
+  const group = program.command("cloud").description("Manage your Cloudroom account and VM or teleport a thread");
   group.command("status").option("--json", "Print JSON").action(action(async (options: JsonOutputOptions) => {
     // Sandbox `storage` is null; the account's own VPS has one disk for all its threads, so status shows it (#1512).
     const [status, vps] = await Promise.all([

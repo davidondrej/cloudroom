@@ -269,16 +269,19 @@ async function antigravityTurns(path: string): Promise<Turn[]> {
 
 // --- 2. OpenCode (`acp-opencode`) ---
 
-function opencodeDataDir(): string {
+function opencodeDataDir(store: string): string {
   if (process.env.OPENCODE_DATA_DIR?.trim()) return process.env.OPENCODE_DATA_DIR.trim();
   if (process.env.XDG_DATA_HOME?.trim()) return join(process.env.XDG_DATA_HOME.trim(), "opencode");
-  if (process.platform === "win32" && process.env.LOCALAPPDATA) return join(process.env.LOCALAPPDATA, "opencode");
+  if (process.platform === "win32" && process.env.LOCALAPPDATA) {
+    const local = join(process.env.LOCALAPPDATA, "opencode");
+    if (existsSync(join(local, store))) return local;
+  }
   return join(homedir(), ".local", "share", "opencode");
 }
 
 const opencodeDbPath = () => {
   const custom = process.env.OPENCODE_DB?.trim();
-  return custom && custom !== ":memory:" ? custom : join(opencodeDataDir(), "opencode.db");
+  return custom && custom !== ":memory:" ? custom : join(opencodeDataDir("opencode.db"), "opencode.db");
 };
 
 function opencodeModel(data: Line | null): string | undefined {
@@ -355,7 +358,7 @@ async function opencodeLegacyTurns(storageRoot: string, id: string): Promise<Tur
 
 export async function opencodeSessions(options: FileScan): Promise<Found[]> {
   const seen = new Set<string>(), out = opencodeDbSessions(opencodeDbPath(), seen, options);
-  const storage = join(opencodeDataDir(), "storage"), sessionRoot = join(storage, "session");
+  const storage = join(opencodeDataDir("storage/session"), "storage"), sessionRoot = join(storage, "session");
   const files = (await readdir(sessionRoot, { recursive: true }).catch(missingDir)).filter((f) => f.endsWith(".json")).map((f) => join(sessionRoot, f));
   const legacy = await scanFiles(files, options, async (path, info) => {
     const meta = parseLine(await readFile(path, "utf8").catch(() => ""));

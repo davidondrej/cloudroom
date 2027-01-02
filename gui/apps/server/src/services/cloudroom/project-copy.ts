@@ -17,6 +17,7 @@ import { ensureDataTempDir, openFileOrLinkWithoutLinks, readHandleBytes } from "
 import type { ProjectCopyProgress } from "@cloudroom/domain";
 import type { AppDeps } from "../../types.js";
 import { resolvePrimaryHostId } from "../hosts/primary-host.js";
+import { isFsErrorWithCode } from "../lib/fs-errors.js";
 import { CloudroomError, UPLOAD_PART, type CloudroomClient } from "./client.js";
 import { syncProjectToCloud } from "./project-sync.js";
 import { sandboxThread, waitWithAbort } from "./sandboxes.js";
@@ -394,7 +395,7 @@ async function run(deps: Deps, client: CloudroomClient, job: ProjectCopyJob, rep
     return listed.length > room ? `${listed.slice(0, room - 1)}…` : listed;
   };
   // A hard link's or a linked folder's contents could be a file the agent's sandbox hides, so they stay on the Mac (docs/scopes/security.md).
-  const why: Record<string, string> = { many_names: "a hard link", link_in_path: "in a linked folder", too_big: "too big", changed: "changed while it was read" };
+  const why: Record<string, string> = { many_names: "a hard link", link_in_path: "in a linked folder", too_big: "too big", changed: "changed while it was read", denied: "permission denied" };
   const warning = [
     left.length ? `These files weren't copied: ${names(left.map(({ path, reason }) => `\`${path}\` (${why[reason] ?? "not a file"})`), 150)}.` : "",
     hooks.length ? `These hook scripts are Git-ignored and weren't copied: ${names(hooks.map((path) => `\`${path}\``), left.length ? 100 : 200)}. Commit them or remove the hook, or Claude Code's Bash may be blocked in Cloud.` : "",
@@ -805,7 +806,7 @@ async function packProject(root: string, scope: "all" | "changed" | "env", archi
   const refused = noEnv ? undefined : envRefusal(root, repository);
   const top = await realpath(root);
   const packed = async (files: string[]) => {
-    const { packed, skipped } = files.length ? await pack(top, files, archive) : { packed: [], skipped: [] };
+    const { packed, skipped } = files.length ? await pack(top, files, archive, MAX_TOTAL, PACK_TIMEOUT, scope) : { packed: [], skipped: [] };
     return { files: packed, left: skipped.filter(({ reason }) => reason !== "missing") };
   };
   try {
@@ -832,14 +833,19 @@ export type PackSkip = { path: string; reason: string };
  *  `skipped`, and so is a file that kept changing while it was read, a file over 50 MB, or one that would take the
  *  handles' sizes past `limit`, so a file that grew since it was listed can't pass it. Node writes the archive, with
  *  each name in a PAX header, since `tar` reopens names, and Windows' tar.exe can't read UTF-8 ones (#2224). */
-export async function pack(root: string, files: string[], archive: string, limit = MAX_TOTAL, timeout = PACK_TIMEOUT): Promise<{ packed: string[]; skipped: PackSkip[] }> {
+export async function pack(root: string, files: string[], archive: string, limit = MAX_TOTAL, timeout = PACK_TIMEOUT, scope?: "all" | "changed" | "env"): Promise<{ packed: string[]; skipped: PackSkip[] }> {
   if ((await realpath(root)) !== root) throw new Error("Could not pack the project files, because the project folder moved or turned into a link.");
   const packed: string[] = [], skipped: PackSkip[] = [];
   const pad = (size: number) => Buffer.alloc(-size & 511);
   let total = 0;
   async function* blocks() {
     for (const path of files) {
-      const entry = await openFileOrLinkWithoutLinks(root, path);
+      const entry = await openFileOrLinkWithoutLinks(root, path).catch((error: unknown) => {
+        // A loop snapshot must stay complete. A full copy still falls back to .env if it can't read project code.
+        if (!scope || (scope === "all" && !isEnv(path))) throw error;
+        if (isFsErrorWithCode(error, "EACCES") || isFsErrorWithCode(error, "EPERM")) return { skipped: "denied" };
+        throw error;
+      });
       if ("skipped" in entry) {
         skipped.push({ path, reason: entry.skipped });
         continue;

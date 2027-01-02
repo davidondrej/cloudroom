@@ -119,6 +119,7 @@ function withManagedLlamaCap(
 
 export class PiBridgeController {
   private nativePi = true;
+  private closeTextBeforeTools = false;
   private configuredSkills: string[] | null = null;
   private scratchDir: string | null = null;
   private ownsScratchDir = false;
@@ -139,12 +140,16 @@ export class PiBridgeController {
       resolvePendingToolCalls: this.toolTracker.resolvePendingToolCalls,
       extensionUi: this.extensionUi,
       resolveContextWindow: this.contextWindows.resolve,
+      closeTextBeforeTools: () => this.closeTextBeforeTools,
       onLiveModelDiscovered: (model) => this.contextWindows.learn([model]),
     });
   }
 
   configureHostContext(context: { pluginId: string; tempDir: string }): void {
     this.nativePi = context.pluginId === PI_PLUGIN_ID;
+    this.closeTextBeforeTools =
+      context.pluginId === "provider-uncensored" ||
+      context.pluginId === "provider-cloudroom-agent";
     this.scratchDir = join(context.tempDir, "pi");
     this.ownsScratchDir = false;
     mkdirSync(this.scratchDir, { recursive: true });

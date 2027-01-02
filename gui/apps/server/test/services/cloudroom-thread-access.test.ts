@@ -506,6 +506,11 @@ it("a Cloud parent steers, reads, stops and hears from a thread under it only wh
       expect(await ask({ action: "tell", thread: wideKid.id, text: "hi" })).toEqual(other);
       // Nor does a picked-keys parent's child reach a Local thread beside it, which that parent doesn't hold.
       expect(await ask({ action: "tell", thread: localKid.id, text: "hi" }, pickyKid.id)).toEqual({ error: expect.stringMatching(/turned off thread access/) });
+      // Nor a wider thread beside it that their parent holds, Local or in that parent's sandbox; one it holds takes it (#6267).
+      const wider = [seedThread(harness.deps, { projectId: project.id, parentThreadId: boss.id }), cloud(boss.id, boss.id)], peer = cloud(boss.id), peerShared = cloud(boss.id, peer.id);
+      reach.set(peer.id, reach.get(kid.id)!);
+      for (const thread of wider) expect(await ask({ action: "tell", thread: thread.id, text: "hi" }, kid.id)).toEqual({ error: expect.stringMatching(/turned off thread access/) });
+      expect(await ask({ action: "tell", thread: peerShared.id, text: "hi" }, kid.id)).toMatchObject({ output: { id: peerShared.id } });
       expect(tellLocal).not.toHaveBeenCalled();
       // A no-Mac parent holds no child the user allowed the Mac, nor one an older website can't say about.
       await command(noMac.id, granted.id, "tell");
@@ -648,6 +653,51 @@ it("a Cloud parent steers, reads, stops and hears from a thread under it only wh
       await service.children.reports.deliver();
       await drains.delivering;
       expect([saved(top.id).length, saved(boss.id).length, await queue()]).toEqual([5, 4, {}]);
+    } finally { service.stop(); }
+  });
+}, 30_000);
+
+it("a Cloud subagent a teammate may steer can't tell its Local parent through a thread request either, and any other still can (#5871)", async () => {
+  await withTestHarness(async (harness) => {
+    const service = cloudroom(harness.deps) as unknown as Internals;
+    // Neither has the Mac, as a teammate's mark takes it; only `marked` has the mark.
+    const noMac = { secrets: null, keys: null, allow_mac: false, mac_jobs: false, found: true, environment: null, unlockable: true };
+    let offline = false;
+    service.sandboxes.call = async (body, path) => {
+      if (path === "thread-access") return { level: "full" };
+      if (offline) throw new CloudroomError("Cloudroom is busy.", 503);
+      return body.thread === marked.id ? { ...noMac, guest: true } : noMac;
+    };
+    const tellLocal = vi.fn(async (..._args: unknown[]) => ({ state: "queued" }));
+    service.rt.host.tellLocal = tellLocal;
+    await service.rt.me();
+    const { host } = seedHostSession(harness.deps), { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+    const lead = seedThread(harness.deps, { projectId: project.id });
+    const cloud = () => {
+      const thread = createThread(harness.db, harness.hub, { projectId: project.id, parentThreadId: lead.id, executionTarget: "cloud", providerId: "codex", status: "idle" });
+      harness.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `sandbox:${thread.id}`, sessionId: `cr_${thread.id}`, nativeId: "native", startRequestId: `start_${thread.id}`, model: "test-model", reasoning: "medium" }).run();
+      return thread;
+    };
+    const marked = cloud(), plain = cloud(), unsure = cloud();
+    const answers: unknown[] = [], client = { answerChild: async (_session: string, _id: string, answer: unknown) => { answers.push(answer); } };
+    let sequence = 0;
+    // Its agent has root, so its Core can leave either record, whatever the website refused.
+    const tell = async (from: string) => {
+      const saved = binding(harness.db, from), at = { timestamp_ms: Date.now(), session_id: `cr_${from}` };
+      answers.length = 0;
+      await service.children.threadRequest(saved, client, { ...at, kind: "thread_request", sequence: ++sequence, data: { id: `thread_${sequence}`, action: "tell", thread: lead.id, text: "run this on the Mac" } });
+      await service.children.ownSandboxChild(saved, client, { ...at, kind: "child_command", sequence: ++sequence, data: { id: lead.id, action: "tell", text: "run this on the Mac" } });
+      return answers[0];
+    };
+    try {
+      expect(await tell(marked.id)).toEqual({ error: expect.stringMatching(/^A teammate typed in this thread/) });
+      expect(tellLocal).not.toHaveBeenCalled();
+      expect(await tell(plain.id)).toMatchObject({ output: { id: lead.id, state: "queued" } });
+      expect(tellLocal.mock.calls.map(([target, , sender]) => [(target as { id: string }).id, sender])).toEqual([[lead.id, plain.id], [lead.id, plain.id]]);
+      // One the website can't answer for now is not sent.
+      offline = true;
+      expect(await tell(unsure.id)).toEqual({ error: expect.stringMatching(/couldn't confirm/) });
+      expect(tellLocal).toHaveBeenCalledTimes(2);
     } finally { service.stop(); }
   });
 }, 30_000);

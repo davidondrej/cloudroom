@@ -39,7 +39,10 @@ function tryRealpath(target: string): string | null {
   }
 }
 
-function isStrictDescendant(parentDir: string, candidate: string): boolean {
+export function isStrictDescendant(
+  parentDir: string,
+  candidate: string,
+): boolean {
   const rel = relative(parentDir, candidate);
   return (
     rel.length > 0 &&
@@ -60,7 +63,7 @@ function createPathSetWithRealpaths(paths: readonly string[]): Set<string> {
   return out;
 }
 
-function createDeniedPathMatcher(
+export function createDeniedPathMatcher(
   env: NodeJS.ProcessEnv,
 ): (realPath: string) => boolean {
   const denied = createPathSetWithRealpaths(

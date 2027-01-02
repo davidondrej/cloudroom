@@ -460,8 +460,11 @@ class WindowsPathTests(unittest.TestCase):
                 self.assertEqual((preview.native(path), preview.posix(path)), (path, path))
 
     def test_push_to_tmp_uses_git_bashs_tmp(self):
-        """#2667: a push to /tmp goes where Git Bash, so `mac run`, resolves it. Anything else, or no clean answer, as before."""
+        """#2667: a push to /tmp goes where Git Bash, so `mac run`, reads it. Anything else, or no clean answer, as before.
+        At Full, Git Bash resolves the whole path. Below Full it only says where /tmp is: its cygpath follows Cygwin's link
+        files, which read-only commands can make, so an agent's path never reaches it, and `.` and `..` count by name."""
         cygpath = lambda out, code=0: mock.patch.object(preview.subprocess, 'run', return_value=SimpleNamespace(stdout=out.encode(), returncode=code))
+        temp = 'C:/Users/Zoë/AppData/Local/Temp'
         with mock.patch.object(preview, 'WINDOWS', True), mock.patch.object(preview, 'git_bash', return_value='bash.exe'):
             for to, out, code, place in (('/tmp/a.txt', 'C:/Users/Zoë/AppData/Local/Temp/a.txt\n', 0, 'C:/Users/Zoë/AppData/Local/Temp/a.txt'),
                                          ('/tmp/../reports/', 'C:/Program Files/Git/reports\n', 0, 'C:/Program Files/Git/reports/'),
@@ -469,16 +472,27 @@ class WindowsPathTests(unittest.TestCase):
                                          ('/tmp/x', '//?/UNC/server/share/x\n', 0, '//server/share/x'), ('/tmp/x', 'C:/other/x\n', 1, None),
                                          ('/tmp/x', 'C:/a\nC:/b\n', 0, None), ('/tmp/a:b', 'C:/T/a\uf03ab\n', 0, None),
                                          ('/tmp/a\nb', 'C:/T/a\uf00ab\n', 0, None), ('/tmp/x', '/tmp/x\n', 0, None), ('/tmp/x', '', 0, None)):
-                with cygpath(out, code) as run:
-                    self.assertEqual(preview.bash_tmp(to), place, (to, out))
+                with cygpath(out, code) as run:  # Full: as before.
+                    self.assertEqual(preview.bash_tmp(to, full=True), place, (to, out))
                 self.assertEqual(run.call_args.kwargs['env']['CLOUDROOM_COMMAND'], to)
+            for to, out, code, place in (('/tmp/a.txt', temp, 0, temp + '/a.txt'), ('/tmp', temp, 0, temp), ('/tmp/', temp, 0, temp + '/'),
+                                         ('/tmp//./x/../y/.', temp, 0, temp + '/y'), ('/tmp/../tmp/cloudroom-tmp.1/link/x', temp, 0, temp + '/cloudroom-tmp.1/link/x'),
+                                         ('/tmp/../reports/', temp, 0, None), ('/tmp/..', temp, 0, None), ('/tmp/a\\..\\..\\x', temp, 0, None),
+                                         ('/tmp/x', '//server/share/Temp', 0, '//server/share/Temp/x'), ('/tmp/x', '//?/C:/long', 0, 'C:/long/x'),
+                                         ('/tmp/x', '//?/UNC/server/share', 0, '//server/share/x'), ('/tmp/x', 'C:/other', 1, None),
+                                         ('/tmp/x', 'C:/a\nC:/b', 0, None), ('/tmp/x', 'C:/T\uf03ab', 0, None), ('/tmp/x', '/tmp', 0, None), ('/tmp/x', '', 0, None)):
+                with cygpath(out + '\n', code) as run:  # Below Full: Git Bash says only where /tmp is.
+                    self.assertEqual(preview.bash_tmp(to), place, (to, out))
+                for call in run.call_args_list:
+                    self.assertEqual((call.args[0][2], call.kwargs['env']['CLOUDROOM_COMMAND']), ('/usr/bin/cygpath -m -- "$CLOUDROOM_COMMAND"', '/tmp'))
             with cygpath('C:/x\n') as run:
                 for kept in (r'\tmp\x', '/tmpx', 'C:/tmp/a', '~/tmp'):
                     self.assertIsNone(preview.bash_tmp(kept), kept)
+                self.assertEqual(preview.bash_tmp('/tmp/a/../b', 'D:/T'), 'D:/T/b')  # Git Bash's answer from before.
                 run.assert_not_called()
             with mock.patch.object(preview, 'git_bash', return_value=None):  # A place the push would refuse: as before.
                 before = preview.copy_command({'name': 'a.txt', 'to': '/tmp/a.txt'})[1]
-            with cygpath('C:/T?/a.txt\n'):
+            with cygpath('C:/T?\n'):
                 self.assertEqual(preview.copy_command({'name': 'a.txt', 'to': '/tmp/a.txt'})[1], before)
         with mock.patch.object(preview, 'WINDOWS', False):
             self.assertIsNone(preview.bash_tmp('/tmp/a.txt'))  # Mac and Linux keep /tmp.
@@ -1006,6 +1020,21 @@ class MacJobTests(unittest.TestCase):
             self.assertFalse((folder / 'ran').exists())
             self.assertEqual(posted, ['running'])
 
+    def test_a_check_names_only_the_jobs_it_still_holds(self):
+        # #382: Core waited for good on a command the helper no longer had. Older Cores refuse the field, so a probe gets none.
+        with tempfile.TemporaryDirectory() as folder:
+            jobs, posted = preview.MacJobs(Path(folder)), {}
+            jobs.taken = {'held': 1}
+            core = SimpleNamespace(key='k', url='http://core', headers={}, fetch=lambda url, body, *_: posted.update({url: body}))
+            jobs.pong(core, 'mac', 'check', ['held', 'gone', 5])
+            jobs.pong(core, 'mac', 'probe')
+            for _ in range(100):
+                if len(posted) == 2:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(posted['http://core/v1/mac/results/check'], {'device': 'mac', 'state': 'pong', 'jobs': ['held']})
+            self.assertEqual(posted['http://core/v1/mac/results/probe'], {'device': 'mac', 'state': 'pong'})
+
     def test_nested_room_cli_reaches_the_app_that_owns_the_helper(self):
         # #1243, #1290: a stale ROOM_SERVER_URL in the helper's or the login shell's environment, or none (the CLI's default
         # port, maybe another app's), sent the Mac's room-cli to a dead port or to another app's empty list.
@@ -1027,6 +1056,28 @@ class MacJobTests(unittest.TestCase):
                 jobs.wanted = {'vm'}
                 jobs.execute(core, 'mac', {'id': 'job', 'command': 'printf "%s|%s" "$ROOM_SERVER_URL" "$ROOM_THREAD_ID"', 'write': True})
             self.assertEqual(bytes.fromhex(results[-1]['stdout']).decode(), 'http://127.0.0.1:41000|thr_cloud1')
+
+    @unittest.skipIf(os.name == 'nt', 'Uses a Unix shell')
+    def test_silent_mac_trap_explains_the_read_only_sandbox(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(preview, 'MAC_OS', 'macos'), \
+                mock.patch.object(sys, 'platform', 'darwin'), mock.patch.object(preview, 'review', lambda *_: None), \
+                mock.patch.object(preview, 'read_only', lambda *_: []), mock.patch.object(preview, 'end', lambda *_: True):
+            folder, results = Path(folder), []
+            core = SimpleNamespace(url='http://core', headers={}, key='vm', sandbox=False, connection={},
+                                   config={'connectionFile': str(folder / 'cloudroom.json')},
+                                   fetch=lambda url, body, *_: results.append(body) if body['state'] == 'done' else None)
+            jobs = preview.MacJobs(folder)
+            jobs.wanted = {'vm'}
+            jobs.contained = True
+            def stderr(level, command='exit 133'):
+                preview.save(folder / 'config.json', {'macAccess': level})
+                jobs.execute(core, 'mac', {'id': uuid.uuid4().hex, 'command': command})
+                self.assertEqual(results[-1]['code'], 133)
+                return bytes.fromhex(results[-1]['stderr'])
+            self.assertIn(b'SIGTRAP', stderr('read-only'))
+            self.assertIn(b'--write', stderr('ask'))
+            self.assertEqual(stderr('full'), b'')
+            self.assertEqual(stderr('ask', 'echo failed >&2; exit 133'), b'failed\n')
 
     def test_no_route_on_macos_points_to_local_network_access(self):
         # #2764: macOS Local Network privacy failed LAN commands with only "No route to host", and no word on where to allow it.
@@ -1203,6 +1254,35 @@ class MacJobTests(unittest.TestCase):
                 self.assertIsNone(jobs.limited(refresh))
             self.assertEqual((len(sent), len(set(sent))), (4, 2))
             self.assertEqual(pongs, [preview.CHECK_SIGNED_OUT.encode().hex(), None])
+            # `mac status` asks again about a held failure once it is RECHECK s old, and never for other pings: the right reason
+            # while it still fails, connected once the website answers, without a command first.
+            def status(recheck):
+                count, asks = len(pongs), len(asked)
+                jobs.pong(pinged, 'mac', 'status', None, recheck)
+                while len(pongs) == count:
+                    threading.Event().wait(.01)
+                return pongs[count] and bytes.fromhex(pongs[count]).decode(), len(asked) - asks
+            out = preview.CHECK_SIGNED_OUT
+            with mock.patch.object(preview, 'control', control), mock.patch.object(preview, 'RECHECK', .3):
+                answers[:] = [preview.ControlError(403)] * 2 + [yes]
+                self.assertEqual(jobs.limited(pinged), out)
+                self.assertEqual((status(True), status(False)), ((out, 0), (out, 0)))
+                threading.Event().wait(.3)
+                self.assertEqual((status(False), status(True), status(True)), ((out, 0), (out, 1), (out, 0)))
+                # One re-check at a time: a status while one still runs starts none, though RECHECK s passed, so no command
+                # queues behind several. Its mark ends with it.
+                release = threading.Event()
+                def stuck():
+                    release.wait(5)
+                    raise preview.ControlError(403)
+                answers[:] = [stuck, yes]
+                threading.Event().wait(.3)
+                jobs.pong(pinged, 'mac', 'first', None, True)
+                threading.Event().wait(.4)
+                self.assertEqual(status(True), (out, 0))
+                release.set()
+                threading.Event().wait(.4)
+                self.assertEqual(status(True), (None, 1))
             # One sandbox's slow check never holds up another's (#5682).
             release, stuck = threading.Event(), core('stuck')
             stuck.thread = 'thr_slow'
@@ -1561,20 +1641,93 @@ class MacJobTests(unittest.TestCase):
                 self.assertFalse(any('attacker.invalid' in p for p in seen_lstats), seen_lstats)
 
             # Git Bash /tmp/... mapping via bash_tmp (both local temp and network //server/share temp rejected before lstat).
+            # Git Bash's own answer for /tmp stands in for cygpath; every /tmp path maps by name from it.
+            real_bash_tmp = preview.bash_tmp
+            tmp_is = lambda root: lambda path, _=None: real_bash_tmp(path, root)
             with (mock.patch.dict(os.environ, {'HOME': str(home)}),
                   mock.patch.object(preview, 'WINDOWS', True),
                   mock.patch.object(preview, 'fd_path', real_host_fd_path),
-                  mock.patch.object(preview, 'bash_tmp', lambda p: str(temp) if p == '/tmp' else (str(temp / p[5:]) if p.startswith('/tmp/') else None))):
+                  mock.patch.object(preview, 'bash_tmp', tmp_is(str(temp)))):
                 self.assertEqual(preview.script_of({'command': 'bash /tmp/pushed.sh'}, data), 'echo from-git-bash-tmp')
+                self.assertEqual(preview.script_of({'command': 'bash /tmp/x/../pushed.sh'}, data), 'echo from-git-bash-tmp')
                 self.assertEqual(preview.script_of({'command': r'cmd /c .\run.ps1', 'cwd': '/tmp'}, data), 'Write-Host evil-ps1')
             seen_lstats.clear()
             with (mock.patch.dict(os.environ, {'HOME': str(home)}),
                   mock.patch.object(preview, 'WINDOWS', True),
                   mock.patch.object(preview, 'fd_path', real_host_fd_path),
-                  mock.patch.object(preview, 'bash_tmp', lambda p: '//net-tmp.invalid/share/Temp' if p == '/tmp' else None),
+                  mock.patch.object(preview, 'bash_tmp', tmp_is('//net-tmp.invalid/share/Temp')),
                   mock.patch.object(os, 'lstat', side_effect=tracking_lstat)):
                 self.assertIsNone(preview.script_of({'command': 'bash /tmp/pushed.sh'}, data))
                 self.assertFalse(any('net-tmp.invalid' in p for p in seen_lstats), seen_lstats)
+
+    def test_windows_below_full_opens_no_network_place_an_agent_names(self):
+        # Security fix: the Windows helper runs in the user's own sign-in. Below Full it opened a push's place, and at Ask
+        # first a --write command's folder, that an agent named on another computer before the level or the pop-up allowed
+        # it, so Windows would sign in to that server as the user (a NetNTLMv2 response). It also gave Git Bash's cygpath,
+        # which follows Cygwin's link files, an agent's whole /tmp path, and ran rm.exe toward a refused push's place.
+        seen, asked, removed = [], [], []
+        track = lambda name, real: lambda path, *args, **kwargs: seen.append((name, str(path))) or real(path, *args, **kwargs)
+        opened = lambda text: [call for call in seen if text in call[1]]  # Other threads and warnings may open their own files.
+        def run(args, **kwargs):  # Git Bash: cygpath says where /tmp is; rm.exe removes what it is given.
+            seen.append(('run', repr((args, kwargs.get('env')))))
+            removed.extend(args[3:] if args[0].endswith('rm.exe') else [])
+            return SimpleNamespace(stdout=b'C:/Users/me/AppData/Local/Temp\n', returncode=0)
+        def start(command, cwd=None, env=None, sandboxed=False):  # A command that starts, then fails.
+            seen.append(('windows_start', str(cwd)))
+            return SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(), stderr=io.BytesIO(), wait=lambda: 1), None
+        jobs = preview.MacJobs(Path('/unused'))
+        jobs.wanted = {'core'}
+        def refusal(level, job):
+            seen.clear()
+            with mock.patch.object(jobs, 'closed', return_value=(level, None)):
+                return jobs.refusal(SimpleNamespace(key='core'), job)
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, HOME=home), mock.patch.object(preview, 'WINDOWS', True), \
+                mock.patch.object(preview, 'git_bash', return_value='C:/Git/usr/bin/bash.exe'), mock.patch.object(preview.subprocess, 'run', run), \
+                mock.patch.object(preview, 'windows_start', start), mock.patch.object(jobs, 'approve', lambda *_: asked.append(1)), \
+                mock.patch.object(os, 'stat', track('stat', os.stat)), mock.patch.object(os, 'lstat', track('lstat', os.lstat)), \
+                mock.patch.object(os, 'open', track('open', os.open)), mock.patch.object(os.path, 'isdir', track('isdir', os.path.isdir)), \
+                mock.patch.object(os.path, 'realpath', track('realpath', os.path.realpath)):
+            for place in ('//server.example/share/x', r'\\server.example\share\x', r'\\?\UNC\server.example\share\x', '/\\server.example/x'):
+                push, run_in = {'id': 'push', 'copy': {'name': 'x', 'to': place}}, lambda write: {'id': 'run', 'command': 'make', 'write': write, 'cwd': place}
+                for level, job, said in (('read-only', push, preview.MAC_READ_ONLY), ('ask', push, preview.WINDOWS_NETWORK_PLACE),
+                                         ('ask', run_in(True), preview.WINDOWS_NETWORK_PLACE), ('ask', run_in(False), preview.WINDOWS_NETWORK_PLACE),
+                                         ('read-only', run_in(False), preview.WINDOWS_NETWORK_PLACE)):
+                    self.assertEqual((refusal(level, dict(job)), opened('server.example')), (said, []), (level, job))  # Refused by its text.
+            # Read-only refuses every push before it looks at its place.
+            self.assertEqual(refusal('read-only', {'id': 'push', 'copy': {'name': 'x', 'to': '/tmp/../tmp/cloudroom-tmp.1/evil-link/x'}}),
+                             preview.MAC_READ_ONLY)
+            self.assertEqual((opened('evil-link'), asked), ([], []))
+            # Full works as before. At Ask first, a drive letter, one the user mapped to a share included, still reaches the pop-up.
+            full = {'id': 'push', 'copy': {'name': 'x', 'to': '//server.example/share/x'}}
+            self.assertIsNone(refusal('full', full))
+            self.assertTrue(full['place'][0].endswith('server.example/share/x'), full['place'])
+            self.assertIsNotNone(refusal('ask', {'id': 'push', 'copy': {'name': 'x', 'to': 'Z:/share/x'}}))
+            self.assertEqual(asked, [1])
+            # Git Bash is asked only where /tmp is, never the agent's path, where a Cygwin link file could lead to a share.
+            job = {'id': 'push', 'copy': {'name': 'x', 'to': '/tmp/../tmp/cloudroom-tmp.1/evil-link/x'}}
+            refusal('ask', job)
+            self.assertEqual([call for name, call in seen if name == 'run' and 'evil-link' in call], [])
+            self.assertTrue(job['place'][0].endswith('C:/Users/me/AppData/Local/Temp/cloudroom-tmp.1/evil-link/x'), job['place'])
+            # rm.exe runs in the user's own sign-in too. A push refused before it started removes only its staged pieces, one
+            # that ran as the user also its unpack folder, and one that ran read-only (a temp folder) never goes near it.
+            core = SimpleNamespace(url='http://core', headers={}, key='core', sandbox=False, connection={}, thread=None,
+                                   config={'connectionFile': str(Path(home) / 'cloudroom.json')}, fetch=lambda *_: None)
+            def push(job, temp=False):
+                removed.clear(); seen.clear()
+                with mock.patch.object(preview, 'in_temp', return_value=temp):
+                    jobs.execute(core, 'computer', job)
+                return removed, [cwd for name, cwd in seen if name == 'windows_start']
+            with mock.patch.object(jobs, 'closed', return_value=('ask', None)), mock.patch.object(jobs, 'enabled', return_value={'macAccess': 'ask'}), \
+                    mock.patch.object(preview, 'review', lambda *_: None), mock.patch.object(jobs, 'approve', lambda *_: True), \
+                    mock.patch.object(jobs, 'containable', return_value=True), mock.patch.object(preview, 'windows_protect_data', lambda *_: None), \
+                    mock.patch.object(preview, 'windows_private_temp', lambda: Path(tempfile.mkdtemp(dir=home))):
+                self.assertEqual(push({'id': 'big', 'copy': {'name': 'x', 'to': '~/x', 'staged': '/tmp/cloudroom.abc123'}}),
+                                 (['/tmp/cloudroom.abc123'], []))  # Its sandbox's room-cli sent no SHA-256: refused.
+                gone, started = push({'id': 'ran', 'copy': {'name': 'x', 'to': '~/x'}})
+                self.assertRegex(' '.join(gone), r'^\S+/\.cloudroom\.[0-9a-f]{16}$')
+                self.assertEqual(len(started), 1)
+                gone, started = push({'id': 'read-only', 'copy': {'name': 'x', 'to': '~/x'}}, temp=True)
+                self.assertEqual((gone, len(started)), ([], 1))
 
     @unittest.skipIf(os.name == 'nt', 'Mac access runs on macOS and Linux')
     def test_read_only_command_leaves_nothing_running(self):

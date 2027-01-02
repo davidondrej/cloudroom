@@ -12,6 +12,7 @@ import type {
   TimelineWorkflowWorkRow,
 } from "@cloudroom/server-contract";
 import { promptInputToDraft, type PromptDraftState } from "@cloudroom/client-core";
+import { parsePromptInput, toAttachments } from "@cloudroom/thread-view/utils";
 import type {
   ThreadTimelineEditMessageHandler,
   ThreadTimelineEditMessageTarget,
@@ -105,15 +106,14 @@ function overlayPendingEdit(
   pending: PendingEditOverlay,
 ): TimelineRow[] {
   if (editHasLanded(rows, pending)) return rows;
-  const visible = pending.input.flatMap((part) =>
-    part.type === "text" && part.visibility !== "agent-only" ? [part] : [],
-  );
+  const parsed = parsePromptInput(pending.input);
   return [
     ...rows.filter((r) => r.sourceSeqStart < pending.row.sourceSeqStart),
     {
       ...pending.row,
-      text: visible.map((part) => part.text).join("\n\n"),
-      mentions: visible.length === 1 ? visible[0]!.mentions : [],
+      attachments: parsed && toAttachments(parsed),
+      text: parsed?.text ?? "",
+      mentions: parsed?.mentions ?? [],
     },
   ];
 }

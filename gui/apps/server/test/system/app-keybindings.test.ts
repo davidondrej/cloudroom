@@ -134,6 +134,10 @@ describe("app keybindings", () => {
       expect(config.keybindingOverrides).toEqual([]);
       expect(assignedDefaultKeybindings).toEqual(config.keybindings);
       expect(
+        config.defaultKeybindings.find((binding) => binding.command === "talkBar.open"),
+      ).toMatchObject({ desktopOnly: true, shortcut: null });
+      expect(config.keybindings.some((binding) => binding.command === "talkBar.open")).toBe(false);
+      expect(
         config.defaultKeybindings.find(
           (binding) => binding.command === "panel.close",
         ),
@@ -213,7 +217,7 @@ describe("app keybindings", () => {
           alt: false,
           shift: false,
         },
-        when: { all: ["mainSurface"], none: ["modalOpen"] },
+        when: { all: ["mainSurface"], none: ["modalOpen", "editableFocus"] },
       });
       expect(
         config.keybindings.find(

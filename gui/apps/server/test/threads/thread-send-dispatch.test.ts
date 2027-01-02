@@ -21,11 +21,15 @@ import {
   type Thread,
   type ThreadChangedMessage,
 } from "@cloudroom/domain";
-import { groupHostDaemonEvents } from "@cloudroom/host-daemon-contract";
+import {
+  groupHostDaemonEvents,
+  type HostDaemonEventEnvelope,
+} from "@cloudroom/host-daemon-contract";
 import { eq, inArray } from "drizzle-orm";
 import { createDeferredPromise } from "@cloudroom/test-helpers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { COMMAND_TIMEOUT_MS } from "../../src/constants.js";
+import * as pluginContributions from "../../src/services/plugins/plugin-agent-contributions.js";
 import type { TelemetryService } from "../../src/services/system/telemetry.js";
 import * as threadEvents from "../../src/services/threads/thread-events.js";
 import {
@@ -58,6 +62,7 @@ import {
 } from "../helpers/commands.js";
 import { createMockHubSocket } from "../helpers/mock-hub-socket.js";
 import { textInput } from "../helpers/prompt-input.js";
+import { storeAttachment } from "../../src/services/projects/attachments.js";
 import {
   seedEnvironment,
   seedHostSession,
@@ -374,6 +379,31 @@ describe("user message telemetry", () => {
 
       expect(capture).not.toHaveBeenCalled();
     });
+  });
+});
+
+it("treats /swarm in a thread tell as prose but still runs it mid-sentence for the user", async () => {
+  await withTestHarness(async (harness) => {
+    vi.spyOn(pluginContributions, "resolvePluginMention").mockResolvedValue({
+      ok: true, context: "You lead a swarm.", images: [],
+    });
+    const { thread: sender } = seedProviderThreadFixture({ harness, value: 1 });
+    const { thread: target } = seedProviderThreadFixture({ harness, value: 2 });
+    const text = "Your /swarm row can go here";
+    await acceptThreadSendRequest(harness.deps, {
+      thread: target,
+      payload: { input: textInput(text), mode: "steer-if-active", senderThreadId: sender.id },
+    });
+    await acceptThreadSendRequest(harness.deps, {
+      thread: sender,
+      payload: { input: textInput(text), mode: "steer-if-active" },
+    });
+    expect(listQueuedThreadCommands(harness, "turn.submit", target.id)).toMatchObject([
+      { input: textInput(`[message from thread:${sender.id}]\n\n${text}`) },
+    ]);
+    expect(listQueuedThreadCommands(harness, "turn.submit", sender.id)).toMatchObject([
+      { input: [{ visibility: "agent-only", text: expect.stringContaining("You lead a swarm.") }, ...textInput(text)] },
+    ]);
   });
 });
 
@@ -1794,6 +1824,28 @@ describe("turn submit failure settlement", () => {
     },
   );
 
+  it("keeps a teammate's message marked when Send now is refused and sent again after Teleport", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedProviderThreadFixture({ harness, status: "active", value: 6314 });
+      const threadId = thread.id;
+      const guest = createQueuedThreadMessage(harness.db, harness.hub, {
+        threadId, guest: true, content: textInput("Sam: run the tests"),
+        model: "gpt-5", reasoningLevel: "medium", permissionMode: "full", serviceTier: "default",
+        waitingOn: null, sendAt: null, payload: { kind: "inline" }, systemNotice: null,
+      });
+      const send = (queuedMessageId: string) =>
+        sendQueuedMessageNow(harness.deps, { threadId, queuedMessageId, mode: "auto" });
+      await send(guest.id);
+      const queued = await waitForQueuedCommand(harness, ({ command }) =>
+        command.type === "turn.submit" && command.threadId === threadId);
+      await reportQueuedCommandError(harness, queued, { errorCode: "turn_busy", errorMessage: "Busy" });
+      const [retry] = listQueuedThreadMessages(harness.db, threadId);
+      await send(retry!.id);
+      const turns = listEvents(harness.db, { threadId }).filter((event) => event.type === "client/turn/requested");
+      expect(turns.slice(-2).map((event) => JSON.parse(event.data).guest)).toEqual([true, true]);
+    });
+  });
+
   it("records a rejection after the target turn completes", async () => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedProviderThreadFixture({
@@ -2098,6 +2150,122 @@ describe("turn submit failure settlement", () => {
         );
         expect(texts[0]).toContain("what is the code word?");
         expect(texts.at(-1)).toBe("what is the code word?");
+      });
+    },
+  );
+  it.each([
+    { ranTurn: false, legacy: false, before: null },
+    { ranTurn: true, legacy: false, before: null },
+    { ranTurn: false, legacy: true, before: null },
+    // An earlier attempt of the same message: lost too (the retry carries Cloudroom's nudge), or it ran.
+    { ranTurn: true, legacy: false, before: "lost" },
+    { ranTurn: true, legacy: false, before: "ran" },
+  ] as const)(
+    "starts a lost Claude Code session fresh once (ran a turn: $ranTurn, saved before the code: $legacy, earlier attempt: $before, #5307)",
+    async ({ ranTurn, legacy, before }) => {
+      await withTestHarness(async (harness) => {
+        const { environment, sessionId, thread } = seedProviderThreadFixture({
+          harness,
+          value: 11,
+          providerId: "claude-code",
+        });
+        const session = "provider-send-dispatch-11";
+        const spec = await storeAttachment(harness.deps.config.dataDir, thread.projectId, new File(["spec"], "spec.txt", { type: "text/plain" }));
+        if (ranTurn) {
+          seedTurnStarted(harness.deps, { environmentId: environment.id, providerThreadId: session, sequence: 3, threadId: thread.id, turnId: "turn-saved" });
+        }
+        await sendThreadMessage(harness.deps, {
+          environment,
+          payload: { input: [...textInput("what is the code word?"), spec], mode: "queue-if-active", model: "sonnet", permissionMode: "full", reasoningLevel: "medium", serviceTier: "default" },
+          thread,
+          trigger: "user",
+        });
+        const isTurn = (c: { command: { type: string; threadId?: string } }) =>
+          c.command.type === "turn.submit" && c.command.threadId === thread.id;
+        // Claude accepts the message, then fails the turn: it never saved this session, or (`ran`) it replied first.
+        const fail = async (turnId: string, ran = false) => {
+          const submitted = await waitForQueuedCommand(harness, isTurn);
+          if (submitted.command.type !== "turn.submit") throw new Error("Expected turn.submit");
+          await reportQueuedCommandSuccess(harness, submitted, { appliedAs: "new-turn" });
+          const event = (data: Record<string, unknown>) => ({ threadId: thread.id, event: { threadId: thread.id, providerThreadId: session, scope: { kind: "turn", turnId }, ...data } }) as HostDaemonEventEnvelope;
+          const res = await harness.app.request("/internal/session/events", {
+            method: "POST",
+            headers: internalAuthHeaders(harness),
+            body: JSON.stringify({
+              sessionId,
+              eventGroups: groupHostDaemonEvents([
+                event({ type: "turn/started" }),
+                event({ type: "turn/input/accepted", clientRequestId: submitted.command.requestId }),
+                ...(ran
+                  ? [
+                      event({ type: "item/completed", item: { id: `${turnId}-reply`, type: "agentMessage", text: "Looking" } }),
+                      event({ type: "provider/error", message: "Provider error", detail: "Overloaded", errorInfo: { category: "overloaded", providerCode: null, httpStatusCode: 529 } }),
+                    ]
+                  : [event({ type: "provider/error", message: "Provider error", detail: `No conversation found with session ID: ${session}`, errorInfo: { category: "unknown", providerCode: legacy ? "error_during_execution" : "session_not_found", httpStatusCode: null } })]),
+                event({ type: "turn/completed", status: "failed", error: { message: "Provider error" } }),
+              ]),
+            }),
+          });
+          expect(res.status).toBe(200);
+        };
+        const retry = async (body: object) => {
+          const response = await harness.app.request(`/api/v1/threads/${thread.id}/retry`, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          expect(response.status, await response.text()).toBe(200);
+        };
+        if (before !== null) {
+          await fail("turn-first", before === "ran");
+          await retry({});
+        }
+        await fail("turn-lost");
+        const isStart = (c: { command: { type: string; threadId?: string } }) =>
+          c.command.type === "thread.start" && c.command.threadId === thread.id;
+        if (ranTurn || legacy) {
+          // History may exist (another account or folder), or an older bridge saved it: it waits for "Start fresh".
+          await expect(waitForQueuedCommand(harness, isStart, 2_000)).rejects.toThrow("Timed out");
+          expect(getThread(harness.db, thread.id)?.status).toBe("error");
+          await retry({ freshSession: true });
+        }
+        const fresh = await waitForQueuedCommand(harness, isStart);
+        if (fresh.command.type !== "thread.start") throw new Error("Expected thread.start");
+        const texts = fresh.command.input.flatMap((part) => (part.type === "text" ? [part.text] : []));
+        expect(texts[0]).toContain("couldn't reopen this conversation's session");
+        expect(texts.join("\n").split("what is the code word?")).toHaveLength(2);
+        if (before === "ran") {
+          // Claude ran it before: the history keeps the message, then Cloudroom's continue nudge.
+          expect(texts[0]).toContain("what is the code word?");
+          expect(texts.at(-1)).toContain("[Cloudroom] Automatic retry");
+        } else {
+          // Claude never ran the message: it comes once, as itself with its file, not in the history too.
+          expect(texts.at(-1)).toBe("what is the code word?");
+          expect(fresh.command.input.filter((part) => part.type === spec.type && "path" in part && part.path === spec.path)).toHaveLength(1);
+        }
+        expect(listQueuedThreadCommands(harness, "turn.submit", thread.id)).toHaveLength(0);
+        expect(listQueuedThreadCommands(harness, "thread.start", thread.id)).toHaveLength(1);
+        // An older bridge can report the same error again as it exits, after the session reset.
+        const late = await harness.app.request("/internal/session/events", {
+          method: "POST",
+          headers: internalAuthHeaders(harness),
+          body: JSON.stringify({
+            sessionId,
+            eventGroups: groupHostDaemonEvents([{
+              threadId: thread.id,
+              event: {
+                type: "provider/warning",
+                threadId: thread.id,
+                providerThreadId: session,
+                scope: threadScope(),
+                category: "general",
+                summary: `Claude Code returned an error result: No conversation found with session ID: ${session}`,
+              },
+            }]),
+          }),
+        });
+        expect(late.status).toBe(200);
+        expect(threadEvents.getLastProviderThreadId(harness.deps, thread.id)).toBeNull();
       });
     },
   );

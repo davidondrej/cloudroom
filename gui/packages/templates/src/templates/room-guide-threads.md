@@ -55,13 +55,13 @@ Spawning:
     --source-thread <id>           Source thread for a fork
     --source-seq-end <seq>         Fork after the source turn containing this event sequence
 
-  Cloud requires --provider codex or pi and --model. It uses the project's
+  Cloud requires --provider and --model. It uses the project's
   cloud folder and full permissions. Sends queue in the core. Stop pauses the
   queue; sending its first queued message explicitly resumes it. Inspect
-  room-cli cloud status --json for core/harness support for steering,
+  room-cli cloud status --json for available harnesses and support for steering,
   attachments, compaction, message editing, queue changes, and fast service tier.
   --base-branch BRANCH starts it from that pushed GitHub branch. Native
-  environment options, worktrees, scheduling, and forks remain unsupported.
+  environment options, worktrees, and scheduling remain unsupported.
   A Local parent's Cloud child gets its own sandbox and reports back like a Local
   child. It starts with a copy of the parent's folder, uncommitted changes
   included. `room-cli thread take THREAD` merges its edits into that folder,
@@ -115,6 +115,12 @@ Switching agents:
   it switches the same way and the new agent picks up at once (--resend).
   A resend whose turn doesn't start fails; --json's "resend" says started,
   starting (not confirmed yet), or queued.
+
+Teleport:
+
+  To move this Local thread to Cloud with its chat, run
+  room-cli thread teleport --self --to cloud and end your turn.
+  Add --check to test eligibility without moving the thread.
 
 Forking:
 

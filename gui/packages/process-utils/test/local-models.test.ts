@@ -4,11 +4,12 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, sy
 import { connect, Socket } from "node:net";
 import { networkInterfaces, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   FALLBACK_STARTER_LOCAL_MODELS,
   detectLocalInference,
   downloadLocalModel,
+  ensureLocalEngineForModel,
   ensureManagedLlamaRunning,
   ensurePinnedManagedGguf,
   fetchStarterLocalModels,
@@ -37,12 +38,26 @@ vi.mock("node:net", async (importOriginal) => {
   return { ...net, connect: vi.fn(() => new net.Socket()) };
 });
 
+// Node's homedir() ignores worker-local environment changes in Vitest's thread pool.
+vi.mock("node:os", async (importOriginal) => ({
+  ...await importOriginal<typeof import("node:os")>(),
+  homedir: () => process.env.HOME!,
+}));
+
 const tempDirs: string[] = [];
 function makeTmpDir(): string {
   const dir = mkdtempSync(join(tmpdir(), "cloudroom-local-models-"));
   tempDirs.push(dir);
   return dir;
 }
+
+// Keep the developer's LM Studio port out of the default-port fixtures.
+let testHome: string;
+beforeEach(() => {
+  testHome = makeTmpDir();
+  vi.stubEnv("HOME", testHome);
+  vi.stubEnv("USERPROFILE", testHome);
+});
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -793,6 +808,29 @@ describe("local-models", () => {
     expect(models.filter((m) => m.engine === "llamacpp").map((m) => m.id)).toEqual([
       "chat-00001-of-00002", "reason-00001-of-00003.gguf", "single.gguf",
     ]);
+  });
+
+  it.each([
+    [1235, 1235],
+    [65536, 1234],
+  ])("uses LM Studio's server port for local threads (configured %i)", async (port, expected) => {
+    vi.stubEnv("ROOM_LOCAL_MODELS_DIR", testHome);
+    vi.stubEnv("PATH", testHome);
+    const config = join(testHome, ".lmstudio", ".internal");
+    mkdirSync(config, { recursive: true });
+    writeFileSync(join(config, "http-server-config.json"), JSON.stringify({ port }));
+    writeFileSync(join(testHome, "lms"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    const baseUrl = `http://127.0.0.1:${expected}/v1`;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      if (input === `${baseUrl}/models`) return Response.json({ data: [{ id: "gemma-4" }] });
+      if (input === `${baseUrl}/chat/completions`) return Response.json({ choices: [] });
+      return new Response(null, { status: 404 });
+    });
+
+    await expect(ensureLocalEngineForModel("lmstudio/gemma-4")).resolves.toBe("lmstudio");
+    const { models } = await detectLocalInference();
+    expect(models.find((m) => m.engine === "lmstudio")?.baseUrl).toBe(baseUrl);
+    await verifyLocalModelLoadable("lmstudio", "gemma-4");
   });
 
   it("uses localModelMaxTokens in the LM Studio OpenAI-compatible fallback", async () => {

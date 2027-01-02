@@ -14,7 +14,7 @@ import { registerWaitCommand } from "./wait.js";
 import { registerWorktreeCommand } from "./worktree.js";
 
 const CLOUD_HELP_NOTE =
-  "\nCloud messages queue automatically. Check `room-cli cloud status --json` for core/harness support for steering, attachments, compaction, message editing, and queue changes. Forks, child launches, and scheduling are not enabled. Verify actual output; idle alone does not prove queued work completed.";
+  "\nCloud messages queue automatically. Check `room-cli cloud status --json` for core/harness support for steering, attachments, compaction, message editing, and queue changes. Scheduled messages are not supported. Verify actual output; idle alone does not prove queued work completed.";
 
 export function registerThreadCommands(
   program: Command,

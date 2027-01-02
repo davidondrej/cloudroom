@@ -140,7 +140,10 @@ export const visibleCloudModels = (core: string, rows: CloudModel[]) =>
 
 /** The provider stays in front, since several offer the same model: "opencode-go/claude-haiku-5-5" is "opencode-go/Haiku 5.5". */
 export const formatModelId = (model: string) =>
-  model === "default" || model === "acp-default" ? "Agent default" : model.replace(/[^/]+$/u, formatModelName);
+  model === "default" || model === "acp-default" ? "Agent default" : model.replace(HERMES_MODEL, "").replace(/[^/]+$/u, formatModelName);
+
+/** Hermes's IDs start with the account that runs the model: "openrouter:anthropic/claude-opus-5.6". */
+export const HERMES_MODEL = /^(custom:cloudroom|openai-codex|openai-api|openrouter|anthropic|nous):(?:.*\/)?/u;
 
 /** Supplement a saved picker without losing its labels, default or newer local models. */
 export function cloudModelOptions(rows: CloudModel[], preferred: ReasoningLevel = "high", saved: AvailableModel[] = []): AvailableModel[] {

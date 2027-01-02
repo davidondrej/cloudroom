@@ -147,6 +147,7 @@ async function firstRun(delay: number) {
   chmodSync(join(fakeBin, "curl"), 0o755);
   const bin = await installBrowserHarnessShim(dataDir);
   return {
+    fakeBin,
     home: join(dataDir, "browser-harness"),
     output: join(root, "curl-output"),
     shim: join(bin ?? "", "browser-harness"),
@@ -158,6 +159,44 @@ async function firstRun(delay: number) {
     }),
   };
 }
+
+it.skipIf(!supported)("stops waiting without removing another installer's lock", async () => {
+  const { home, fakeBin, shim, env, output } = await firstRun(0);
+  const lock = join(home, "install.lock");
+  mkdirSync(lock, { recursive: true });
+  writeFileSync(join(fakeBin, "sleep"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+
+  const result = spawnSync(shim, ["--version"], { env, encoding: "utf8", timeout: 5000 });
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain("timed out waiting for the install lock");
+  expect(existsSync(lock)).toBe(true);
+  expect(existsSync(output)).toBe(false);
+});
+
+it.skipIf(!supported)("waits for another install but fails when the sandbox denies the lock", async () => {
+  const { home, fakeBin, shim, env, output } = await firstRun(0);
+  const run = () => spawnSync(shim, ["--version"], { cwd: home, env, encoding: "utf8", timeout: 2000 });
+  mkdirSync(home);
+  // Deny the lock mkdir even when tests run as root.
+  const mkdir = join(fakeBin, "mkdir");
+  writeFileSync(mkdir, '#!/bin/sh\n[ "$1" = -p ]\n', { mode: 0o755 });
+  const denied = run();
+  expect(denied.status).toBe(1);
+  expect(denied.stderr).toContain("cannot create the install lock");
+  expect(existsSync(output)).toBe(false);
+
+  rmSync(mkdir);
+  mkdirSync(join(home, "install.lock"));
+  writeFileSync(
+    join(fakeBin, "sleep"),
+    '#!/bin/sh\nif [ "$1" = 1 ]; then rmdir install.lock && echo released; fi\n',
+    { mode: 0o755 },
+  );
+  const waited = run();
+  expect(waited.stdout).toContain("released");
+  expect(waited.stderr).toContain("uv checksum mismatch");
+  expect(readdirSync(home)).toEqual([]);
+});
 
 it.skipIf(!supported)(
   "downloads uv into the data folder, never the OS temp folder",

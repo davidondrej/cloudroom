@@ -17,6 +17,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { useAtomValue } from "jotai";
 import { useInRouterContext, useNavigate } from "react-router";
 import { formatModelId } from "@/cloud/cloud-api";
+import { isPhoneRelay } from "@/cloud/phone-relay";
 import { getSettingsRoutePath } from "@cloudroom/client-core";
 import {
   stripModelBrandPrefix,
@@ -60,6 +61,7 @@ import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
   prefetchSystemExecutionOptions,
   usePickerExecutionOptions,
+  useSystemConfig,
   type ExecutionOptionsRouting,
 } from "@/hooks/queries/system-queries";
 import {
@@ -94,6 +96,7 @@ import {
   refreshLoginModels,
   useRoutedHostId,
 } from "./ModelUnavailable";
+import { HermesAccounts, hermesLogo } from "./HermesAccounts";
 import { isLocalCapableProvider, LocalModelInstaller } from "./LocalModelInstaller";
 import {
   AntigravityCloudDialog,
@@ -775,8 +778,9 @@ export function ModelReasoningPicker({
     (activeProviderId === "pi" && activeMoreModelOptions.length > 0);
   const checkingPi = activeProviderId === "pi" && providerLogin.checkingPi;
   const allowLocalDownloads = !hideLocalOnly && !cloudModels && isLocalCapableProvider(activeProviderId);
+  const isHermes = activeProviderId === "acp-hermes-agent";
   const hermesDefaultOnly =
-    activeProviderId === "acp-hermes-agent" &&
+    isHermes &&
     activeModelOptions.length === 1 &&
     activeMoreModelOptions.length === 0 &&
     activeModelOptions[0]?.value === "acp-default" &&
@@ -966,6 +970,13 @@ export function ModelReasoningPicker({
   const activeModelSwitchDisabledReason = isPreviewing
     ? providerSwitchDisabledReason
     : modelSwitchDisabledReason;
+  // Hermes signs in on the computer the server runs on, in its browser. The plan-limit card (`customTrigger`) takes only
+  // the models it listed itself.
+  const primaryHostId = useSystemConfig({ enabled: open && isHermes }).data?.primaryHostId;
+  const showHermesAccounts =
+    isHermes && allowLocalDownloads && loginHostId === primaryHostId && !isPhoneRelay() && !customTrigger &&
+    hasActiveModelOptions && !activeModelIsLoading && !isSearching && !showLocalInstaller &&
+    !lockModelSelection && !activeModelSwitchDisabledReason;
 
   const handleModelSelect = useCallback(
     (model: string, close = true) => {
@@ -1652,6 +1663,11 @@ export function ModelReasoningPicker({
 
             <MenuHoverProvider>
               <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                {showHermesAccounts ? (
+                  <p className="shrink-0 px-3.5 pb-0.5 pt-1.5 text-[11px] text-subtle-foreground group-data-[side=top]/model-picker:hidden">
+                    Pick any model. Sign in only if it needs it.
+                  </p>
+                ) : null}
                 {lockModelSelection ? (
                   <div className="flex h-10 shrink-0 items-center gap-2 px-3 text-xs">
                     {TriggerIcon ? (
@@ -1680,7 +1696,7 @@ export function ModelReasoningPicker({
                     onScroll={isCompactViewport ? undefined : listFade.measure}
                     style={isCompactViewport ? undefined : listFade.style}
                     className={cn(
-                      "flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain [scrollbar-width:thin]",
+                      "peer/models flex min-h-0 flex-1 flex-col overflow-y-auto overscroll-contain [scrollbar-width:thin] empty:hidden",
                       isCompactViewport
                         ? cn(
                             "my-1 px-0",
@@ -1694,6 +1710,9 @@ export function ModelReasoningPicker({
                                 : hasActiveModelOptions && !activeModelIsLoading
                                   ? "pt-1"
                                   : undefined),
+                            // Opening upward, the height is fixed: the accounts below scroll before this list shrinks away.
+                            showHermesAccounts && !hermesDefaultOnly &&
+                              "group-data-[side=top]/model-picker:min-h-[calc(3*var(--model-row-height))]",
                             // Five rows plus the bottom padding, and the line above locked models, then scroll.
                             hasActiveModelOptions &&
                               !activeModelIsLoading &&
@@ -1708,14 +1727,14 @@ export function ModelReasoningPicker({
                         <Icon name="Spinner" className="size-5 animate-spin text-primary" />
                         Checking Pi models…
                       </div>
-                    ) : activeModelIsLoading && activeProviderId === "acp-hermes-agent" ? (
+                    ) : activeModelIsLoading && isHermes ? (
                       <HermesStarting />
                     ) : activeModelIsLoading ? (
                       <PickerLoadingRows
                         label="Loading models"
                         rowDataAttribute="data-model-loading-row"
                       />
-                    ) : allowLocalDownloads && (showLocalInstaller || (hermesDefaultOnly && !isSearching)) ? (
+                    ) : allowLocalDownloads && (showLocalInstaller || (hermesDefaultOnly && !isSearching && !showHermesAccounts)) ? (
                       <LocalModelInstaller
                         providerId={activeProviderId}
                         providerLabel={activeProviderLabel}
@@ -1737,7 +1756,7 @@ export function ModelReasoningPicker({
                               }
                             : {})}
                       />
-                    ) : hasActiveModelOptions ? (
+                    ) : hermesDefaultOnly && showHermesAccounts ? null : hasActiveModelOptions ? (
                       <>
                         {navRows.map((row, index) => {
                           const active = highlightedIndex === index;
@@ -1785,6 +1804,7 @@ export function ModelReasoningPicker({
                                 id={domId}
                                 role={showSearchInput ? "option" : undefined}
                                 isActive={active}
+                                logo={isHermes ? hermesLogo(option.value) : undefined}
                                 label={stripModelBrandPrefix(
                                   option.label,
                                   activeBrandPrefix,
@@ -1882,13 +1902,21 @@ export function ModelReasoningPicker({
                   </div>
                 )}
 
+                {showHermesAccounts ? (
+                  <HermesAccounts
+                    listed={activeModelOptions.map((option) => option.value)}
+                    routing={providerRouting}
+                    onPick={handleModelSelect}
+                  />
+                ) : null}
+
                 {allowLocalDownloads &&
                 !lockModelSelection &&
                 !activeModelSwitchDisabledReason &&
                 !activeModelIsLoading &&
                 hasActiveModelOptions &&
                 !showLocalInstaller &&
-                !hermesDefaultOnly ? (
+                (!hermesDefaultOnly || showHermesAccounts) ? (
                   <button
                     type="button"
                     onClick={() => setShowLocalInstaller(true)}
@@ -2025,6 +2053,7 @@ function ResetBrowseStateOnContentUnmount({
 }
 
 function MenuRowButton({
+  logo: RowLogo,
   label,
   lab,
   emphasizeLabel = false,
@@ -2042,6 +2071,7 @@ function MenuRowButton({
   local = false,
   locked = false,
 }: {
+  logo?: ComponentType<{ className?: string }> | undefined;
   label: string;
   /** Lowercase lab shown faintly after the model name (Cloudroom Design #3). */
   lab?: string;
@@ -2120,6 +2150,7 @@ function MenuRowButton({
           [label, lab, qualifier, parameterCount].filter(Boolean).join(" · ")
         }
       >
+        {RowLogo ? <RowLogo className="mr-0.5 size-3.5 shrink-0" /> : null}
         <span className={cn("truncate", locked && "opacity-55")}>
           {local ? (
             <span

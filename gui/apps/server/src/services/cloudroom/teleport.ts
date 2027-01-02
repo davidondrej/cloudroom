@@ -27,6 +27,7 @@ import {
   getProject,
   getThread,
   getThreadSpeed,
+  isGuestQueuedMessage,
   listNonDeletedChildThreads,
   listQueuedThreadMessages,
   queuedThreadMessages,
@@ -129,6 +130,12 @@ export function assertTeleportAllowed(thread: Thread | null): void {
   if (thread?.originPluginId === DIRECTOR_PLUGIN_ID)
     throw new ApiError(409, "teleport_unavailable", DIRECTOR_TELEPORT_MESSAGE);
   refuseExperiment(thread);
+}
+
+// Core assigns new IDs to this queue, which would lose the guest mark and release held messages.
+function checkGuestQueue(rows: readonly { id: string }[]): void {
+  if (rows.some((row) => isGuestQueuedMessage(row.id)))
+    throw new ApiError(409, "teleport_queue_guest", "Send or remove queued messages from teammates before moving back to Cloud.");
 }
 
 const blocksTeleport = (deps: AppDeps, child: Thread) =>
@@ -542,6 +549,7 @@ class Teleport {
     const queuedRows = sessions.flatMap((source) =>
       listQueuedThreadMessages(this.deps.db, source.threadId),
     );
+    checkGuestQueue(queuedRows);
     if (queuedRows.some((row) => row.model !== last.model))
       throw new ApiError(
         409,
@@ -1095,6 +1103,7 @@ class Teleport {
           "teleport_queue_settling",
           "Waiting for the stopped local queue to settle. Teleport will retry automatically.",
         );
+      checkGuestQueue(rows);
       if (rows.some((row) => row.model !== (state.sourceModel ?? state.model)))
         throw new ApiError(
           409,
@@ -1104,7 +1113,7 @@ class Teleport {
       state.queuedIds = rows.map((row) => row.id);
       state.queuedDisplay = await Promise.all(
         rows.map((row) =>
-          withPluginContext(JSON.parse(row.content) as PromptInput[]),
+          withPluginContext(JSON.parse(row.content) as PromptInput[], undefined, row.senderThreadId),
         ),
       );
       state.queued = rows.map((row, index) => {

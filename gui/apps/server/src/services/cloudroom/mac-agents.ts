@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { execPortableFile, findCliExecutable, findCliOnPath, hermesHome, spawnPortableProcess } from "@cloudroom/process-utils";
+import { execPortableFile, findCliExecutable, findCliOnPath, hermesHome, killPortableProcess, spawnPortableProcess } from "@cloudroom/process-utils";
 import { AGY_NO_AUTO_UPDATE } from "@cloudroom/process-utils/antigravity-status";
 import { stripLocalHermesConfigYaml } from "@cloudroom/process-utils/local-models";
 import { stripCloudroomYamlProvider } from "@cloudroom/process-utils/cloudroom-inference";
@@ -55,18 +55,31 @@ export async function macSignedInAgents(): Promise<string[]> {
   return found.filter(id => id !== null);
 }
 
+/** The Hermes sign-in still open. A new one ends it, so a closed browser tab never blocks the next try. */
+let signingIn: ReturnType<typeof spawnPortableProcess> | undefined;
+
 /** Signs Hermes in on this computer with Hermes's own command: the provider's browser sign-in (Hermes opens the page),
  *  or a pasted API key. Returns once Hermes has saved it. */
 export async function macHermesSignIn(provider: string, apiKey?: string): Promise<void> {
   const hermes = findCliExecutable("hermes");
   if (!hermes) throw new Error("Hermes isn't installed on this computer.");
   const args = ["auth", "add", provider, "--type", ...(apiKey ? ["api-key", `--api-key=${apiKey}`] : ["oauth"])];
+  // By default ChatGPT asks for a code that Hermes prints, which nobody sees here.
+  if (provider === "openai-codex" && !apiKey) args.push("--browser");
+  if (signingIn) await killPortableProcess(signingIn, "SIGTERM");
   // No input is attached: Hermes's "Import these credentials? [Y/n]" takes its default instead of waiting for 10 minutes.
-  const child = spawnPortableProcess({ command: hermes, args, stdio: ["ignore", "pipe", "pipe"], timeout: 10 * 60_000, windowsHide: true });
+  const child = signingIn = spawnPortableProcess({ command: hermes, args, stdio: ["ignore", "pipe", "pipe"], timeout: 10 * 60_000, windowsHide: true });
   let output = "";
-  for (const stream of [child.stdout, child.stderr]) stream?.on("data", (chunk: Buffer) => { output += chunk.toString(); });
+  const portBusy = () => /Port \d+ is already in use/.test(output);
+  for (const stream of [child.stdout, child.stderr]) stream?.on("data", (chunk: Buffer) => {
+    output += chunk.toString();
+    // Hermes would go on with that printed code.
+    if (portBusy()) void killPortableProcess(child, "SIGTERM");
+  });
   const code = await new Promise<number | null>((resolve) => { child.on("error", () => resolve(null)); child.on("exit", resolve); });
+  if (signingIn === child) signingIn = undefined;
   if (code === 0) return;
+  if (portBusy()) throw new Error("Another ChatGPT sign-in is still open. Finish or close it, then try again.");
   // Hermes's last line says why, without the key.
   const said = output.trim().split("\n").at(-1)?.trim().replaceAll(apiKey || "\0", "your key").replace(/[.:]+$/, "");
   throw new Error(`Hermes sign-in didn't finish${said ? `: ${said}` : ""}. Try again.`);

@@ -137,6 +137,8 @@ export default async function plugin(api: RoomPluginApi) {
     const settled = await closeAutomationRunForSettledThread(room, db, {
       threadId: thread.id,
       threadCreatedAt: thread.createdAt,
+      threadArchivedAt: thread.archivedAt,
+      executionTarget: thread.executionTarget,
       status: "idle",
     });
     if (settled) await unpinEarlierSinglePinRuns(room, db, thread);

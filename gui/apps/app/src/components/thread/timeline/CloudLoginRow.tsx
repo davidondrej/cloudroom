@@ -33,6 +33,7 @@ import {
   getProviderIconTintStyle,
 } from "@/lib/display/provider-icons";
 import { sdk } from "@/lib/net/sdk";
+import { HERMES_KEYS } from "@/components/pickers/HermesAccounts";
 import { openUrlInExternalBrowser } from "@/lib/links/open-url";
 import type { ThreadTimelineViewRow } from "@cloudroom/thread-view";
 import { FallbackAgentActions, useFallbackSwitch } from "./ErrorRecoveryRow";
@@ -264,8 +265,6 @@ export function hermesLoginRow(row: ThreadTimelineViewRow): HermesLogin | null {
   return HERMES_NO_LOCAL_LOGIN.test(text) && !text.includes(" in Cloud") ? "local" : null;
 }
 
-// A pasted key's prefix names its provider: Hermes's id for it, and the variable Hermes reads in Cloud.
-const HERMES_KEYS = [["sk-or-", "openrouter", "OPENROUTER_API_KEY"], ["sk-ant-", "anthropic", "ANTHROPIC_API_KEY"], ["sk-", "openai-api", "OPENAI_API_KEY"]] as const;
 // Threads whose login was already copied and retried without a click: once each, so a login that doesn't help can't loop.
 const healedThreads = new Set<string>();
 

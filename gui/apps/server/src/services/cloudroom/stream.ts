@@ -57,9 +57,9 @@ export class CloudStream {
   ) {}
 
   /** An opened thread whose sandbox sleeps reads its history from the website, never waking it (#237). It's shown only:
-   *  the thread's state notes where its jobs stood, and the stream that follows starts there and acts on it. A CLI retry or
-   *  archive catch-up can read past a cursor the screen already reached. */
-  readHistory(threadId: string, reason: "screen" | "archive" | "cli" = "screen"): Promise<void> {
+   *  the thread's state notes where its jobs stood, and the stream that follows starts there and acts on it. A CLI retry, an
+   *  archive or a background catch-up can read past a cursor the screen already reached. */
+  readHistory(threadId: string, reason: "screen" | "archive" | "cli" | "background" = "screen"): Promise<void> {
     const saved = binding(this.rt.host.db, threadId), session = saved?.sessionId, at = `${session}:${saved?.cursor}`;
     const entry = this.rt.state(threadId), last = entry.historyState;
     if (last === "reading") return entry.historyRead ?? Promise.resolve();
@@ -112,8 +112,9 @@ export class CloudStream {
           pageAfter = nextCursor;
           page = await this.rt.sandboxes.records(threadId, session, pageAfter);
         }
-        // The saved history may have finished messages the app still lists as queued.
-        this.rt.host.notifyStatus(threadId, [], true, true);
+        // The saved history may have finished messages the app still lists as queued. A thread nobody has open hears it once
+        // opened: this notice also has an AI write its summary, on the user's own plan (thread-purpose.ts).
+        if (reason !== "background" || this.rt.host.watching(threadId)) this.rt.host.notifyStatus(threadId, [], true, true);
       } catch (error) {
         this.rt.host.warn("A Cloud thread's history could not be read", error, { threadId });
         reached = `retry:${Date.now() + 10_000}`;
@@ -332,6 +333,7 @@ export class CloudStream {
           after: handled, signal: controller.signal,
           onConnected: async () => {
             connected = controller.connected = true;
+            this.rt.state(saved.threadId).endedAt = undefined;
             await this.onStreamConnected(saved, client, controller.signal, shared, state);
             // After the status sync, so a stream that dropped during it ends first and the list with it (#4560).
             if (!shared) void this.closeArchivedChildren(saved, client, live);
@@ -358,6 +360,7 @@ export class CloudStream {
         projecting = true; saveWaiting();
         if (!controller.signal.aborted) {
           const ended = new CloudroomConnectionError("Cloudroom event stream ended");
+          if (this.rt.host.getThread(saved.threadId)?.status === "idle") this.rt.state(saved.threadId).endedAt = Date.now();
           this.streamBroke(saved.threadId, ended);
           this.rt.setConnectionIssue(saved.threadId, "stream", ended);
         }

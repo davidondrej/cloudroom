@@ -1,6 +1,6 @@
-// Adds Note, Screenshot and Box to the app's own video player. They write into the chat box and nowhere else:
+// Adds notes, screenshots and boxes to the app's own video player. They write into the chat box and nowhere else:
 // the message is the list of notes, so there is nothing to store or to sync.
-import { useState, type PointerEvent } from "react";
+import { useEffect, useRef, useState, type PointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { definePluginApp, useComposer, useRoomContext, useSdk, type PluginFileOpenerProps } from "@cloudroom/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
@@ -35,30 +35,13 @@ function capture(video: HTMLVideoElement, box?: DOMRect): Promise<Blob> {
   return canvas.convertToBlob({ type: "image/jpeg", quality: 0.9 });
 }
 
-/** Lies over the picture while you drag. */
-function BoxLayer({ video, onDone }: { video: HTMLVideoElement; onDone: (box?: DOMRect) => void }) {
-  const [box, setBox] = useState<DOMRect>();
-  const pointer = ({ currentTarget, clientX, clientY }: PointerEvent) => {
-    const { left, top, width, height } = currentTarget.getBoundingClientRect();
-    return [(clientX - left) / width, (clientY - top) / height].map((share) => Math.min(1, Math.max(0, share)));
-  };
-  return (
-    <div
-      className="absolute cursor-crosshair touch-none"
-      style={pictureIn(video)}
-      onPointerDown={(event) => {
-        event.currentTarget.setPointerCapture(event.pointerId);
-        setBox(new DOMRect(...pointer(event)));
-      }}
-      onPointerMove={(event) => {
-        const [x, y] = pointer(event);
-        if (box) setBox(new DOMRect(box.x, box.y, x - box.x, y - box.y));
-      }}
-      onPointerUp={() => onDone(box)}
-    >
-      {box && <div className="absolute" style={{ outline: `3px solid ${RED}`, inset: [box.top, 1 - box.right, 1 - box.bottom, box.left].map((share) => `${share * 100}%`).join(" ") }} />}
-    </div>
-  );
+/** Where the pointer is on the picture, in shares from 0 to 1. */
+function pointOn(video: HTMLVideoElement, event: PointerEvent): [x: number, y: number] {
+  const { left, top } = video.getBoundingClientRect();
+  const picture = pictureIn(video);
+  const x = (event.clientX - left + video.offsetLeft - picture.left) / picture.width;
+  const y = (event.clientY - top + video.offsetTop - picture.top) / picture.height;
+  return [Math.min(1, Math.max(0, x)), Math.min(1, Math.max(0, y))];
 }
 
 /** Pauses both native playback and simulated reverse playback. */
@@ -88,7 +71,15 @@ function VideoReview({ path, Original }: PluginFileOpenerProps) {
   const { projectId } = useRoomContext();
   const { projects } = useSdk();
   const [video, setVideo] = useState<HTMLVideoElement>();
-  const [boxing, setBoxing] = useState(false);
+  /** The box on the picture. It stays while you write its note. */
+  const [box, setBox] = useState<DOMRect>();
+  const dragStart = useRef<[x: number, y: number]>(undefined);
+  const dragged = useRef(false);
+
+  // The message was sent.
+  useEffect(() => {
+    if (!composer.text) setBox(undefined);
+  }, [composer.text]);
 
   /** Starts a line with the time in the chat box, ready to type or talk. */
   async function note(video: HTMLVideoElement, frame?: { box?: DOMRect }) {
@@ -117,54 +108,96 @@ function VideoReview({ path, Original }: PluginFileOpenerProps) {
     }
   }
 
-  const row = video?.parentElement?.querySelector("[data-video-controls]");
-  const times = [...new Set(composer.text.match(TIMES))];
+  const place = (name: string) => video?.parentElement?.querySelector(`[data-video-${name}]`);
+  const [timeline, controls] = [place("timeline"), place("controls")];
+  /** Every time in the message, with its line. */
+  const notes = new Map(composer.text.split("\n").flatMap((line) => (line.match(TIMES) ?? []).map((time) => [time, line] as const)));
   const tools = video ? [
     { key: "n", label: "Note", icon: "MessageSquarePlus" as const, run: () => note(video) },
     { key: "s", label: "Screenshot", icon: "Image" as const, run: () => note(video, {}) },
-    { key: "b", label: "Box", icon: "Square" as const, run: () => { pauseVideo(video); setBoxing(!boxing); } },
   ] : [];
+  const boxTo = (video: HTMLVideoElement, event: PointerEvent, [x, y]: [x: number, y: number]) => {
+    const [toX, toY] = pointOn(video, event);
+    return new DOMRect(x, y, toX - x, toY - y);
+  };
 
   return (
     <div
-      className="contents"
-      onLoadedMetadataCapture={(event) => setVideo(event.target as HTMLVideoElement)}
+      className="contents [&_video:not([controls])]:cursor-crosshair [&_video:not([controls])]:touch-none"
+      onLoadedMetadataCapture={(event) => {
+        const loaded = event.target as HTMLVideoElement;
+        loaded.title = "Drag to mark something";
+        setVideo(loaded);
+      }}
       onKeyDown={(event) => {
         const tool = tools.find(({ key }) => key === event.key);
         if (!tool || event.metaKey || event.ctrlKey || event.altKey) return;
         event.preventDefault(); // Or the letter lands in the chat box.
         void tool.run();
       }}
+      onPointerDown={(event) => {
+        dragged.current = false;
+        // In full screen the browser's own controls lie on the picture.
+        if (!video || event.target !== video || event.button !== 0 || video.controls) return;
+        video.setPointerCapture(event.pointerId);
+        dragStart.current = pointOn(video, event);
+      }}
+      onPointerMove={(event) => {
+        if (!video || !dragStart.current) return;
+        const next = boxTo(video, event, dragStart.current);
+        if (!dragged.current) {
+          // A click may slip a little.
+          if (Math.hypot(next.width * video.offsetWidth, next.height * video.offsetHeight) < 5) return;
+          dragged.current = true;
+          pauseVideo(video);
+        }
+        setBox(next);
+      }}
+      onPointerUp={(event) => {
+        if (video && dragStart.current && dragged.current) void note(video, { box: boxTo(video, event, dragStart.current) });
+        dragStart.current = undefined;
+      }}
+      onPointerCancel={() => {
+        dragStart.current = undefined;
+        setBox(undefined);
+      }}
+      onClickCapture={(event) => {
+        // The click that ends a drag must not play the video.
+        if (dragged.current) event.stopPropagation();
+        dragged.current = false;
+      }}
+      onPlayCapture={() => setBox(undefined)}
+      onSeekingCapture={() => setBox(undefined)}
     >
       <Original />
-      {video && row && createPortal(
+      {video && timeline && createPortal(
+        [...notes].filter(([time]) => toSeconds(time) <= video.duration).map(([time, line]) => (
+          <button
+            key={time}
+            type="button"
+            title={line}
+            aria-label={`Go to ${line}`}
+            className="absolute top-1/2 size-[7px] -translate-x-1/2 -translate-y-1/2 cursor-pointer rounded-full bg-foreground ring-2 ring-sidebar before:absolute before:-inset-1.5"
+            style={{ left: `${(toSeconds(time) / video.duration) * 100}%` }}
+            onClick={() => { video.currentTime = toSeconds(time); }}
+          />
+        )),
+        timeline,
+      )}
+      {video && controls && createPortal(
         <>
-          <span className="flex-1" />
           {tools.map(({ key, label, icon, run }) => (
-            <Button key={key} variant="ghost" size="sm" aria-pressed={key === "b" ? boxing : undefined} onClick={() => void run()}>
-              <Icon name={icon} /> {label} <kbd className="font-mono uppercase text-subtle-foreground">{key}</kbd>
+            <Button key={key} variant="ghost" className="flex-1 bg-foreground/5 px-2" onClick={() => void run()}>
+              <Icon name={icon} /> {label} <kbd className="font-mono text-xs font-normal uppercase text-subtle-foreground">{key}</kbd>
             </Button>
           ))}
-          {times.length > 0 && (
-            <div className="flex basis-full flex-wrap items-center gap-1.5 px-3 pt-1 text-xs text-muted-foreground">
-              In this message
-              {times.map((time) => (
-                <Button key={time} variant="secondary" size="sm" className="h-6 px-2" onClick={() => { video.currentTime = toSeconds(time); }}>{time}</Button>
-              ))}
+          {box && (
+            <div className="pointer-events-none absolute" style={pictureIn(video)}>
+              <div className="absolute" style={{ outline: `3px solid ${RED}`, inset: [box.top, 1 - box.right, 1 - box.bottom, box.left].map((share) => `${share * 100}%`).join(" ") }} />
             </div>
           )}
-          {boxing && (
-            <BoxLayer
-              video={video}
-              onDone={(box) => {
-                setBoxing(false);
-                // A click without a drag cancels.
-                if (box && Math.abs(box.width * box.height) > 1e-4) void note(video, { box });
-              }}
-            />
-          )}
         </>,
-        row,
+        controls,
       )}
     </div>
   );

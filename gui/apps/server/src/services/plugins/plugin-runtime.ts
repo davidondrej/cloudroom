@@ -27,7 +27,7 @@ import {
 } from "node:fs";
 import { mkdir, readFile, readdir, rename, rm, stat } from "node:fs/promises";
 import { createRequire, registerHooks } from "node:module";
-import { dirname, extname, join, resolve, sep } from "node:path";
+import { basename, dirname, extname, join, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -112,6 +112,11 @@ const LEGACY_PLUGIN_SDK_SPECIFIER = "@bb/plugin-sdk";
 const currentDir = dirname(fileURLToPath(import.meta.url));
 const pluginSdkRuntimePath = join(currentDir, "plugin-sdk-runtime.js");
 const hostZodRuntimePath = join(currentDir, "zod-runtime.js");
+const hostRequire = createRequire(import.meta.url);
+const hostSqliteDir = dirname(
+  hostRequire.resolve("better-sqlite3/package.json"),
+);
+const hostSqliteUrl = pathToFileURL(hostRequire.resolve("better-sqlite3")).href;
 
 const pluginSdkAlias = existsSync(pluginSdkRuntimePath)
   ? pluginSdkAliasFor(pluginSdkRuntimePath)
@@ -148,6 +153,8 @@ interface MutableRoot {
 }
 
 const mutableRoots = new Map<string, MutableRoot>();
+// A reload can have two instances of the same plugin alive at once.
+const managedRoots = new Map<PluginApiHandle, string[]>();
 const MUTABLE_ROOT_MARKER = /[?&](?:room|bb)PluginLoad=(\d+)\.(\d+)/;
 let nextMutableRootId = 1;
 let nextMutableRootEpoch = 1;
@@ -200,8 +207,23 @@ function mutableRootDir(rootDir: string): string {
   }
 }
 
-function mutableRootUrl(canonicalDir: string): string {
-  return pathToFileURL(join(canonicalDir, "/")).href;
+function mutableRootUrl(dir: string): string {
+  return pathToFileURL(join(dir, "/")).href;
+}
+
+function managedRootUrls(row: Db.InstalledPluginRow): string[] {
+  let root = row.rootDir;
+  if (row.sourceKind === "npm") {
+    // Each npm artifact has its own node_modules, including hoisted dependencies.
+    const parent = dirname(root);
+    const modules = basename(parent).startsWith("@") ? dirname(parent) : parent;
+    if (basename(modules) === "node_modules") root = modules;
+  }
+  // jiti can keep symlinks in import.meta.url while Node resolves them.
+  const canonical = mutableRootDir(root);
+  return canonical === root
+    ? [mutableRootUrl(root)]
+    : [mutableRootUrl(root), mutableRootUrl(canonical)];
 }
 
 function findMutableRoot(url: string): MutableRoot | undefined {
@@ -219,6 +241,14 @@ function ensureMutableRootHooks(): void {
   if (mutableRootHooks !== null) return;
   mutableRootHooks = registerHooks({
     resolve(specifier, context, nextResolve) {
+      // The bundle's createRequire bypasses jiti aliases.
+      if (specifier === "better-sqlite3") {
+        for (const roots of managedRoots.values()) {
+          if (roots.some((root) => context.parentURL?.startsWith(root))) {
+            return { url: hostSqliteUrl, shortCircuit: true };
+          }
+        }
+      }
       if (specifier === HOST_ZOD_SPECIFIER) {
         return hostZodRuntimeUrl !== null
           ? { url: hostZodRuntimeUrl, shortCircuit: true }
@@ -291,7 +321,12 @@ function bumpMutableRootGeneration(rootDir: string): () => void {
 
 function releaseMutableRoots(rootUrls: Iterable<string>): void {
   for (const rootUrl of rootUrls) mutableRoots.delete(rootUrl);
-  if (mutableRoots.size > 0 || mutableRootHooks === null) return;
+  releaseUnusedHooks();
+}
+
+function releaseUnusedHooks(): void {
+  if (mutableRoots.size || managedRoots.size || mutableRootHooks === null)
+    return;
   mutableRootHooks.deregister();
   mutableRootHooks = null;
 }
@@ -458,6 +493,7 @@ function hungServicesDetail(hung: ReadonlySet<string>): string {
 }
 
 function discardCandidateHandle(handle: PluginApiHandle): void {
+  if (managedRoots.delete(handle)) releaseUnusedHooks();
   for (const database of handle.databaseHandles.splice(0)) {
     try {
       database.close();
@@ -1572,6 +1608,12 @@ async function runPluginServerFactory(
   hasRollbackGeneration: boolean,
 ): Promise<void> {
   const entry = await resolveServerEntry(ctx, row, manifest);
+  let alias = pluginSdkAlias;
+  if (row.sourceKind === "git" || row.sourceKind === "npm") {
+    ensureMutableRootHooks();
+    managedRoots.set(handle, managedRootUrls(row));
+    alias = { ...pluginSdkAlias, "better-sqlite3": hostSqliteDir };
+  }
   const loadsNatively =
     hasRollbackGeneration &&
     isPackagedArtifact(
@@ -1585,7 +1627,7 @@ async function runPluginServerFactory(
     : (await import("jiti"))
         .createJiti(import.meta.url, {
           moduleCache: false,
-          ...(pluginSdkAlias !== undefined && { alias: pluginSdkAlias }),
+          ...(alias !== undefined && { alias }),
         })
         .import(entry))) as { default?: unknown };
   if (typeof mod.default !== "function") {
@@ -1867,6 +1909,7 @@ async function disposePluginInstance(
       }
     }
   } finally {
+    if (managedRoots.delete(plugin.handle)) releaseUnusedHooks();
     plugin.handle.invalidate();
     ctx.store.setFlag(id, "disposing", false);
     ctx.store.clearHandlerFailureLog(id);

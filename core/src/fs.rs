@@ -733,6 +733,8 @@ fn write(request: &Value) -> Result<Value> {
         Ok(info) if info.is_dir() => {
             return refuse("invalid_path", "Path is a directory, not a file");
         }
+        // An overwrite needs no old content, so a link swapped in meanwhile can't make it read anything.
+        Ok(info) if expected.is_none() => (None, Some(permissions(&info))),
         Ok(info) => (Some(fs::read(&target.path)?), Some(permissions(&info))),
         Err(error) if error.kind() == io::ErrorKind::NotFound => (None, None),
         Err(error) => return Err(error.into()),
@@ -756,16 +758,72 @@ fn write(request: &Value) -> Result<Value> {
         },
         _ => error.into(),
     };
+    let written =
+        json!({"outcome": "written", "sha256": sha256_hex(&contents), "sizeBytes": contents.len()});
     if expected.is_none() {
         let mut options = OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        // Truncated below, once the file is known to be safe to write in place.
+        options.write(true).create(true).truncate(false);
         set_mode(&mut options, mode);
-        options
-            .open(&target.path)
-            .and_then(|mut file| file.write_all(&contents))
+        // With a root, the open follows no link (see NO_LINKS). Not on Windows, which has no such flag (and doesn't run
+        // `cloudroom fs`).
+        #[cfg(unix)]
+        if root.is_some() {
+            std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, NO_LINKS);
+        }
+        let open_failed = |error: io::Error| {
+            #[cfg(unix)]
+            if root.is_some() && error.raw_os_error() == Some(ELOOP) {
+                return Refusal {
+                    code: "invalid_path".to_owned(),
+                    message: format!("Path \"{shown}\" escapes write root"),
+                    expected: false,
+                };
+            }
+            failed(error)
+        };
+        // With a root, a finished copy is renamed over the file, as below, so the save never writes through a link to a
+        // file elsewhere. Only a folder the user can't write (or a mounted single file) saves in place instead.
+        if root.is_some() {
+            // A file the user can't write is refused as in place, before anything replaces it. A replaced file keeps its
+            // own mode; `mode` is for a new file.
+            let mut replaces = current_mode.is_some();
+            if replaces && let Err(error) = options.clone().create(false).open(&target.path) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    return Err(open_failed(error));
+                }
+                replaces = false; // Deleted meanwhile: a new file.
+            }
+            let copy_mode = if replaces { current_mode } else { mode };
+            let replaced = Temporary::create(&target.path, &contents, copy_mode, replaces)
+                .and_then(|temporary| fs::rename(&temporary.0, &target.path));
+            match replaced {
+                Ok(()) => return Ok(written),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::PermissionDenied
+                            | io::ErrorKind::ReadOnlyFilesystem
+                            | io::ErrorKind::ResourceBusy
+                            | io::ErrorKind::InvalidFilename
+                    ) => {}
+                Err(error) => return Err(failed(error)),
+            }
+        }
+        // In place with a root, a file with another name is refused: that name can be a file outside the root.
+        let mut file = options.open(&target.path).map_err(open_failed)?;
+        #[cfg(unix)]
+        if root.is_some() && std::os::unix::fs::MetadataExt::nlink(&file.metadata()?) > 1 {
+            return refuse(
+                "invalid_path",
+                format!("Path \"{shown}\" has more than one name (a hard link)"),
+            );
+        }
+        file.set_len(0)
+            .and_then(|()| file.write_all(&contents))
             .map_err(failed)?;
     } else {
-        let temporary = Temporary::create(&target.path, &contents, mode).map_err(failed)?;
+        let temporary = Temporary::create(&target.path, &contents, mode, false).map_err(failed)?;
         if expected.is_some_and(Value::is_null) {
             // A hard link never replaces a file, so a file made meanwhile is a conflict, not lost.
             if let Err(error) = fs::hard_link(&temporary.0, &target.path) {
@@ -784,14 +842,16 @@ fn write(request: &Value) -> Result<Value> {
             fs::rename(&temporary.0, &target.path).map_err(failed)?;
         }
     }
-    Ok(json!({"outcome": "written", "sha256": sha256_hex(&contents), "sizeBytes": contents.len()}))
+    Ok(written)
 }
 
 /// A finished copy beside the target, removed when dropped unless it was renamed into place.
 struct Temporary(PathBuf);
 
 impl Temporary {
-    fn create(target: &Path, contents: &[u8], mode: Option<u32>) -> io::Result<Self> {
+    /// `exact`: give the copy exactly `mode`, set through its handle once written. Created with `mode` lowered by the
+    /// umask, so the contents never sit in a file anyone else may read.
+    fn create(target: &Path, contents: &[u8], mode: Option<u32>, exact: bool) -> io::Result<Self> {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -804,6 +864,12 @@ impl Temporary {
         set_mode(&mut options, mode);
         let mut file = options.open(&temporary.0)?;
         file.write_all(contents)?;
+        #[cfg(not(unix))]
+        let _ = exact;
+        #[cfg(unix)]
+        if exact && let Some(mode) = mode {
+            file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))?;
+        }
         file.sync_all()?;
         Ok(temporary)
     }

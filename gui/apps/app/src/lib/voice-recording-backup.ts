@@ -28,6 +28,8 @@ export function subscribeVoiceRecordingActive(
 export interface VoiceRecordingMeta {
   draftScope?: PromptDraftScope;
   label?: string;
+  /** Its text goes above the message box under this message ID, never in it: it wasn't recorded there. */
+  aside?: string;
 }
 
 export interface SavedVoiceRecording {

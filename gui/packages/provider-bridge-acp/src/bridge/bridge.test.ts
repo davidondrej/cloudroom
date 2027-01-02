@@ -1673,6 +1673,27 @@ describe("acp bridge", () => {
     ]);
   });
 
+  it("offers the Hermes default only after a successful session probe (#3470)", async () => {
+    const hermes = {
+      dialectId: "hermes",
+      agent: { command: process.execPath, args: [FAKE_AGENT_PATH, "acp"] },
+    };
+    const failed = await waitForResponse(
+      sendModelList({
+        ...hermes,
+        envVars: {
+          FAKE_ACP_SESSION_NEW_ERROR: "Gateway disconnected: private detail",
+        },
+      }),
+    );
+    expect(failed.result).toBeUndefined();
+    expect(failed.error?.message).toBe(
+      "Hermes could not start a session to list models. Check the Hermes gateway and try again.",
+    );
+    const empty = await waitForResponse(sendModelList(hermes));
+    expect(empty.result).toMatchObject({ models: [{ id: "acp-default" }] });
+  });
+
   it("names Hermes' configured default model when session discovery finds no list", async () => {
     const hermes = {
       dialectId: "hermes",

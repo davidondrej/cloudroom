@@ -658,6 +658,8 @@ export interface CloudroomArea {
   org(input: { action: string } & Record<string, unknown>): Promise<unknown>;
   /** Needs the user's own click in the app. */
   answerTeamScript(input: { id: string; approve: boolean }): Promise<unknown>;
+  /** An admin's edit of the team's setup script. Needs the user's own click in the app. Answers the Settings view. */
+  setTeamSetup(input: { setup: string }): Promise<unknown>;
   /** Team API keys (docs/scopes/organizations.md#api-keys). Needs the user's own click in the app. `copy` answers the key. */
   teamKey(input: TeamKeyRequest): Promise<unknown>;
   /** Connectors (docs/scopes/connectors.md): cloud-native MCP auth & tool gateway. */
@@ -1101,6 +1103,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     snippets: (input) => transport.readJson(request("/snippets", input)),
     org: (input) => transport.readJson(request("/org", input)),
     answerTeamScript: (input) => transport.readJson(request("/team-script", input)),
+    setTeamSetup: (input) => transport.readJson(request("/team-setup", input)),
     teamKey: (input) => transport.readJson(request("/team-key", input)),
     connectors: (input, signal) => transport.readJson(request("/connectors", input, signal)),
     projectShares: (input) => transport.readJson(request("/project-shares", input)),

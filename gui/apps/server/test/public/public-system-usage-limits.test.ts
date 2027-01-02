@@ -330,6 +330,48 @@ describe("GET /api/v1/system/usage-limits", () => {
     });
   });
 
+  it("shares saved Cursor usage with Grok but keeps a named machine's own login (#6322)", async () => {
+    await withTestHarness(async (harness) => {
+      const primary = seedHostSession(harness.deps, { id: "host-primary" });
+      seedPrimaryHost(harness.deps, primary.host.id);
+      registerHostRpcResponder(harness, {
+        hostId: primary.host.id,
+        sessionId: primary.session.id,
+        handle: handleUsageRequest,
+      });
+      const windows = [{ label: "Plan usage", usedPercent: 24, resetsAt: null }];
+      const account = {
+        id: "work", email: "work@example.com", plan: "Pro", inUse: true,
+        limitedUntil: null, error: null, credits: null, localSignedOut: false, windows,
+      };
+      vi.spyOn(harness.pluginService, "list").mockReturnValue([
+        { id: "accounts", source: "builtin:accounts" },
+      ] as ReturnType<typeof harness.pluginService.list>);
+      vi.spyOn(harness.pluginService, "getRpcHandler").mockReturnValue({
+        outcome: "found",
+        value: {} as never,
+      });
+      vi.spyOn(harness.pluginService, "invokeRpcHandler").mockImplementation(
+        async (_id, _method, _handler, input) => ({
+          ok: true,
+          result: (input as { provider: string }).provider === "acp-cursor" ? [account] : [],
+        }),
+      );
+
+      const path = "/api/v1/system/usage-limits";
+      const saved = {
+        status: "ok", accountEmail: account.email, planLabel: "Pro", windows, credits: null,
+      };
+      expect(await readJson(await harness.app.request(path))).toEqual({
+        ...USAGE_RESPONSE,
+        "acp-cursor": saved,
+        "acp-grok": saved,
+      });
+      const named = await harness.app.request(`${path}?hostId=${primary.host.id}`);
+      expect(await readJson(named)).toEqual(USAGE_RESPONSE);
+    });
+  });
+
   it("routes an explicit machine selection to that host daemon", async () => {
     await withTestHarness(async (harness) => {
       const primary = seedHost(harness.deps, { id: "host-primary" });

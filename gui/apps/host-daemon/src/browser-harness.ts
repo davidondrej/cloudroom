@@ -63,9 +63,25 @@ if ! ready; then
     *) echo "browser-harness: $(uname -sm) is not supported" >&2; exit 1 ;;
   esac
   mkdir -p "$home"
-  # One installer at a time; a lock left by a killed install expires after 10 minutes.
+  # A new launch can clear a lock older than 10 minutes. Bound the wait even if cleanup was denied.
   find "$home" -maxdepth 1 -name install.lock -mmin +10 -exec rmdir {} + 2>/dev/null || true
-  until mkdir "$home/install.lock" 2>/dev/null; do sleep 1; done
+  waited=0
+  until mkdir "$home/install.lock" 2>/dev/null; do
+    if [ ! -d "$home/install.lock" ]; then
+      # Another installer may have released the lock between mkdir and the check.
+      mkdir "$home/install.lock" 2>/dev/null && break
+      if [ ! -d "$home/install.lock" ]; then
+        echo "browser-harness: cannot create the install lock. Check write access to the browser-harness folder and retry." >&2
+        exit 1
+      fi
+    fi
+    if [ "$waited" -ge 120 ]; then
+      echo "browser-harness: timed out waiting for the install lock. Retry later or check write access to the browser-harness folder." >&2
+      exit 1
+    fi
+    sleep 1
+    waited=$((waited + 1))
+  done
   # uv runs from this download outside any sandbox, so it stays in the data folder, never the OS temp folder, which
   # Read-only Mac commands and sandboxed agents can change. A stopped install removes it too.
   tmp=$(mktemp -d "$home/install.XXXXXX")

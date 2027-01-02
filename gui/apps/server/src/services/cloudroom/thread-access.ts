@@ -90,6 +90,9 @@ export function reachLookup(rt: { host: { db: DbQueryConnection }; sandboxes: { 
 }
 export type ReachLookup = ReturnType<typeof reachLookup>;
 
+/** A tell from a subagent a teammate may steer to its parent on this computer. Like the website's (web/lib/mobile/tree.ts). */
+export const GUEST_UP = "A teammate typed in this thread, so it can't message its parent: that thread runs on the user's computer, which takes no teammate's words. Do not retry. Its own subagents still work.";
+
 /** Whether a teammate may steer the sandbox `childId` runs in (#5871); a child without one (a VM's) has no mark. The
  *  website signed in here answers only for its own account, with no row for any other: another account's child rejects,
  *  so its mark never reads as none. */

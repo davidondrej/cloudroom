@@ -320,6 +320,7 @@ export function registerSystemSettingsAndThemeRoutes(
       providerAutoUpdate:
         incoming.providerAutoUpdate ?? before.providerAutoUpdate,
       showDiagnosticEvents: resolvedDiagnostic,
+      showThinking: incoming.showThinking ?? before.showThinking,
       stripAiCoAuthorsEnabled:
         incoming.stripAiCoAuthorsEnabled ?? before.stripAiCoAuthorsEnabled,
       systemPromptEnabled:

@@ -108,6 +108,7 @@ interface SendThreadMessageArgs {
    */
   retryOf?: TurnRequestRetryMarker;
   queueDelivered?: string;
+  guest?: boolean;
   environment: EnvironmentRow;
   historyReplacement?: {
     forkSourceProviderThreadId: string | null;
@@ -169,6 +170,7 @@ interface AppendAndQueueSendThreadMessageArgs {
   /** Retry provenance; absent for an original dispatch. */
   retryOf?: TurnRequestRetryMarker;
   queueDelivered?: string;
+  guest?: boolean;
   beforeAppendInTransaction?: SendThreadMessageTransactionPreflight;
   db: DbConnection;
   environmentId: string | null;
@@ -373,19 +375,22 @@ export function formatAgentThreadInput(
 export function appendPluginMentionContext(
   prompt: GroupedPrompt,
   plan?: string | null,
+  senderThreadId?: string | null,
 ): Promise<GroupedPrompt>;
 export function appendPluginMentionContext(
   prompt: PromptWithGroups,
   plan?: string | null,
+  senderThreadId?: string | null,
 ): Promise<PromptWithGroups>;
 export async function appendPluginMentionContext(
   prompt: PromptWithGroups,
   plan: string | null = null,
+  senderThreadId?: string | null,
 ): Promise<PromptWithGroups> {
   // A plugin command's rules lead the message; mention context follows it. On a paid plan a Local /swarm runs in Cloud;
   // Free and signed-out accounts keep it on this computer (David, 2026-12-26).
   const [rules, context] = await Promise.all([
-    resolvePluginCommandInputs(prompt.input, plan !== null && plan !== "free"),
+    resolvePluginCommandInputs(prompt.input, plan !== null && plan !== "free", senderThreadId),
     resolvePluginMentionContextInputs(prompt.input),
   ]);
   if (rules.length + context.length === 0) return prompt;
@@ -457,6 +462,7 @@ export function captureUserMessageSentTelemetry(
 function appendAndQueueSendThreadMessageInTransaction({
   retryOf,
   queueDelivered,
+  guest,
   beforeAppendInTransaction,
   db,
   environmentId,
@@ -484,6 +490,7 @@ function appendAndQueueSendThreadMessageInTransaction({
             type: "client/turn/requested",
             ...(retryOf !== undefined ? { retryOf } : {}),
             ...(queueDelivered ? { queueDelivered } : {}),
+            ...(guest ? { guest: true } : {}),
             input,
             ...(inputGroups !== undefined ? { inputGroups } : {}),
             ...planStamp(thread.providerId, promptMode),
@@ -601,6 +608,7 @@ async function sendThreadMessageWithoutContextClear(
       ...(inputGroups !== undefined ? { inputGroups } : {}),
     },
     cloudroom(deps).sandboxes.currentPlan(),
+    senderThreadId,
   ));
   const isCommand = !takesInstructions(input);
   const deferredFirstTurnContext = resolveDeferredFirstTurnContext(
@@ -714,6 +722,7 @@ async function sendThreadMessageWithoutContextClear(
   // conversation, not new work a limiter admits.
   if (
     await dispatchTurnDuringReprovision({
+      guest: args.guest,
       beforeRequestAppendInTransaction: beforeAppendInTransaction,
       deps,
       environment,
@@ -795,6 +804,7 @@ async function sendThreadMessageWithoutContextClear(
     const queuedRequest = appendAndQueueSendThreadMessageInTransaction({
       ...(args.retryOf !== undefined ? { retryOf: args.retryOf } : {}),
       ...(args.queueDelivered ? { queueDelivered: args.queueDelivered } : {}),
+      ...(args.guest ? { guest: true } : {}),
       beforeAppendInTransaction: ({ tx, requestId }) => {
         beforeAppendInTransaction({ tx, requestId });
         ensureThreadCanStartRequest(thread);
@@ -892,6 +902,7 @@ async function sendThreadMessageWithoutContextClear(
   const queuedRequest = appendAndQueueSendThreadMessageInTransaction({
     ...(args.retryOf !== undefined ? { retryOf: args.retryOf } : {}),
     ...(args.queueDelivered ? { queueDelivered: args.queueDelivered } : {}),
+    ...(args.guest ? { guest: true } : {}),
     beforeAppendInTransaction,
     db: deps.db,
     environmentId: thread.environmentId,

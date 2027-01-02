@@ -6,6 +6,7 @@ import {
   listQueuedThreadMessages,
   reorderQueuedThreadMessage,
   updateQueuedThreadMessage,
+  type DbQueryConnection,
   type QueuedThreadMessageRow,
 } from "@cloudroom/db";
 import { isStandaloneBuiltinCompactCommand, type PromptInput } from "@cloudroom/domain";
@@ -23,6 +24,15 @@ type Deps = Pick<AppDeps, "db" | "hub">;
 
 export function holdCompactFollowUp(threadId: string, queuedMessageId: string): void {
   held.set(threadId, queuedMessageId);
+}
+
+/** A Goal can win the start after --then is already queued. Retry before that follow-up (#2640). */
+export function compactRetryQueuedAt(db: DbQueryConnection, threadId: string, requestedAt: number): number {
+  const id = held.get(threadId);
+  if (id === undefined) return requestedAt;
+  const followUp = getQueuedThreadMessage(db, id);
+  if (followUp?.threadId !== threadId || followUp.claimedAt !== null) return requestedAt;
+  return Math.min(requestedAt, followUp.createdAt);
 }
 
 /** True while this thread has a queued `/compact`. */

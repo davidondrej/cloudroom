@@ -1,5 +1,6 @@
 import { Buffer } from "node:buffer";
 import { randomUUID } from "node:crypto";
+import { constants } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { HostDaemonOnlineRpcResult } from "@cloudroom/host-daemon-contract";
@@ -18,6 +19,16 @@ import {
 import { resolveNonSymlinkDirectoryPath } from "./root-path.js";
 
 const writeQueuesByPath = new Map<string, Promise<void>>();
+// In-place saves with a root. O_NOFOLLOW: a link swapped in for the file after its real path was checked fails the open
+// (not on Windows, which has no such flag). O_NONBLOCK: a FIFO can't hang it.
+const IN_PLACE_FLAGS =
+  constants.O_WRONLY |
+  constants.O_CREAT |
+  (constants.O_NOFOLLOW ?? 0) |
+  (constants.O_NONBLOCK ?? 0);
+/** Why a copy can't be renamed over a file that can still be written in place: a folder the user can't write, or a
+ *  mounted single file. */
+const IN_PLACE_CODES = ["EACCES", "EPERM", "EROFS", "EBUSY", "ENAMETOOLONG"];
 
 export interface ResolvedWriteTarget {
   readonly writePath: string;
@@ -83,10 +94,13 @@ async function writeTempDurableFile(
   tempPath: string,
   data: Buffer,
   mode: number | undefined,
+  exact = false,
 ): Promise<void> {
   const handle = await fs.open(tempPath, "wx", mode);
   try {
     await handle.writeFile(data);
+    // Exactly `mode`, through the handle: created lowered by the umask, so the data never sits in a wider file.
+    if (exact && mode !== undefined) await handle.chmod(mode);
     await handle.sync();
   } finally {
     await handle.close();
@@ -119,7 +133,7 @@ class HostFileWriter {
     }
 
     const mode = this.command.mode ?? snapshot.mode;
-    const conflict = await this.performWrite(mode);
+    const conflict = await this.performWrite(mode, snapshot.mode);
     if (conflict !== null) return conflict;
 
     return {
@@ -173,15 +187,24 @@ class HostFileWriter {
         "Path is a directory, not a file",
       );
     }
+    const mode = info.mode & 0o777;
+    // An overwrite needs no old content, so a link swapped in meanwhile can't make it read anything.
+    if (this.command.expectedSha256 === undefined)
+      return { sha256: null, mode };
     const content = await fs.readFile(this.target.writePath);
-    return { sha256: sha256Hex(content), mode: info.mode & 0o777 };
+    return { sha256: sha256Hex(content), mode };
   }
 
   private async performWrite(
     mode: number | undefined,
+    currentMode: number | undefined,
   ): Promise<{ outcome: "conflict"; currentSha256: string | null } | null> {
     try {
       if (this.command.expectedSha256 === undefined) {
+        if (this.command.rootPath !== undefined) {
+          await this.overwriteWithinRoot(mode, currentMode);
+          return null;
+        }
         await fs.writeFile(
           this.target.writePath,
           this.payload,
@@ -201,6 +224,72 @@ class HostFileWriter {
         throw new CommandDispatchError(
           "invalid_path",
           `Cannot write file at ${this.command.path}`,
+        );
+      }
+      throw error;
+    }
+  }
+
+  // A finished copy is renamed over the file, as in writeCompareAndSwap, so the save never writes through a link to a
+  // file elsewhere. A replaced file keeps its own mode. Only when the copy can't be renamed is it written in place.
+  private async overwriteWithinRoot(
+    mode: number | undefined,
+    currentMode: number | undefined,
+  ): Promise<void> {
+    // A file the user can't write is refused as in place, before anything replaces it.
+    if (currentMode !== undefined) {
+      try {
+        await (
+          await this.openInPlace(IN_PLACE_FLAGS & ~constants.O_CREAT)
+        ).close();
+      } catch (error) {
+        if (!isFsErrorWithCode(error, "ENOENT")) throw error;
+        currentMode = undefined; // Deleted meanwhile: a new file.
+      }
+    }
+    const tempPath = `${this.target.writePath}.room-write-${randomUUID()}`;
+    try {
+      await writeTempDurableFile(
+        tempPath,
+        this.payload,
+        currentMode ?? mode,
+        currentMode !== undefined,
+      );
+      await fs.rename(tempPath, this.target.writePath);
+      return;
+    } catch (error) {
+      await fs.rm(tempPath, { force: true }).catch(() => undefined);
+      if (!IN_PLACE_CODES.some((code) => isFsErrorWithCode(error, code))) {
+        throw error;
+      }
+    }
+    // A file with another name is refused in place: that name can be a file outside the root.
+    const handle = await this.openInPlace(IN_PLACE_FLAGS, mode);
+    try {
+      if ((await handle.stat()).nlink > 1) {
+        throw new CommandDispatchError(
+          "invalid_path",
+          `Path "${this.command.path}" has more than one name (a hard link)`,
+        );
+      }
+      await handle.truncate(0);
+      await handle.writeFile(this.payload);
+    } finally {
+      await handle.close();
+    }
+  }
+
+  private async openInPlace(
+    flags: number,
+    mode?: number,
+  ): Promise<fs.FileHandle> {
+    try {
+      return await fs.open(this.target.writePath, flags, mode);
+    } catch (error) {
+      if (isFsErrorWithCode(error, "ELOOP")) {
+        throw new CommandDispatchError(
+          "invalid_path",
+          `Path "${this.command.path}" escapes write root`,
         );
       }
       throw error;

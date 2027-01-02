@@ -724,6 +724,7 @@ impl Manager {
                             | runtime::Kind::Antigravity
                             | runtime::Kind::Hermes
                             | runtime::Kind::Dsh
+                            | runtime::Kind::Grok
                             | runtime::Kind::A0Lite
                     ) {
                         harness["prompt_reasoning"] = json!(true);
@@ -847,7 +848,6 @@ impl Manager {
                     | runtime::Kind::OpenClaw
                     | runtime::Kind::AgentZero
                     | runtime::Kind::Omp
-                    | runtime::Kind::Grok
             ) && session.reasoning.as_deref() != Some(reasoning)
             {
                 return Err(Error::Conflict("invalid reasoning effort"));

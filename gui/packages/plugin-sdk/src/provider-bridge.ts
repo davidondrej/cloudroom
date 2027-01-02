@@ -289,6 +289,14 @@ export {
   privateDataPaths as experimental_privateDataPaths,
 } from "@cloudroom/process-utils";
 
+/**
+ * Opens a file an agent can change, like a project's skill, once: with no link
+ * anywhere in its path, and only a regular file with one name. The caller
+ * reads only from the handle and closes it.
+ * Experimental: see docs/api_to_audit.md.
+ */
+export { openFileWithoutLinks as experimental_openFileWithoutLinks } from "@cloudroom/process-utils";
+
 /** The user's own Claude Code and Codex MCP servers for some folders, to block those a project leaves out. */
 export { listLocalMcpServers as experimental_listLocalMcpServers } from "@cloudroom/process-utils";
 

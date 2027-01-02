@@ -325,6 +325,18 @@ export function parseAgentEnd(raw: unknown): ParsedAgentEnd | null {
   };
 }
 
+/** The finished assistant message of a `message_end`. */
+export function parseAssistantMessageEnd(
+  raw: unknown,
+): PiAssistantMessage | undefined {
+  const rec = asRecord(raw);
+  const message =
+    rec?.["type"] === "message_end"
+      ? readConversationMessage(rec["message"])
+      : null;
+  return message ? findFinalAssistant([message]) : undefined;
+}
+
 export function parseMessageUpdate(raw: unknown): ParsedMessageUpdate | null {
   const rec = asRecord(raw);
   if (!rec || rec["type"] !== "message_update") return null;
@@ -472,6 +484,13 @@ export function isAssistantFailure(
     typeof assistant.errorMessage === "string" &&
     assistant.errorMessage.trim().length > 0
   );
+}
+
+/** Pi runs no tools of a failed or aborted message. */
+export function callsTools(assistant: PiAssistantMessage | undefined): boolean {
+  if (assistant?.stopReason === "error" || assistant?.stopReason === "aborted")
+    return false;
+  return assistant?.content.some((block) => block.type === "toolCall") ?? false;
 }
 
 export function containsThinkingBlock(

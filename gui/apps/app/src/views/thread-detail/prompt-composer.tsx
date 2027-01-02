@@ -1251,6 +1251,7 @@ export function ThreadDetailPromptArea(props: ThreadDetailPromptAreaProps) {
 
   usePublishPluginComposerHost(
     queuedPluginHost && activeQueued ? queuedPluginHost : normalPluginHost,
+    hasBlockingInteraction ? null : normalPluginHost,
   );
 
   const promptTextEffects = useComposerTextEffects(drafts.promptDraft.storageKey);
@@ -1344,6 +1345,7 @@ export function ThreadDetailPromptArea(props: ThreadDetailPromptAreaProps) {
           composerId={`${COMPOSER_ID}-queued-${activeQueued.queuedMessageId}`}
           draft={drafts.activeComposerDraft}
           execution={inlineExecConfig}
+          hideExecutionControls
           focusEndKey={`${activeQueued.editSessionId}:${editFocusNonce}`}
           historyResetKey={`${thread.id}:${activeQueued.editSessionId}`}
           isSubmitting={queueActions.isUpdateQueuedMessagePending}
@@ -2022,7 +2024,10 @@ export function ThreadDetailPromptArea(props: ThreadDetailPromptAreaProps) {
                 <CloudMcpSignInNotice key={cloudEnvId} envId={cloudEnvId} />
               )}
             {!isCloud && !shouldHideComposer && sessionMissing && (
-              <MissingSessionNotice threadId={thread.id} />
+              <MissingSessionNotice
+                threadId={thread.id}
+                providerId={thread.providerId}
+              />
             )}
             {!shouldHideComposer && (
               <FailedMessageNotice storageKey={drafts.promptDraft.storageKey} />

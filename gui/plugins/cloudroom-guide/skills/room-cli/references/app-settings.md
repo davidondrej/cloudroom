@@ -151,6 +151,15 @@ This blocks common catastrophic shell commands; it is not a sandbox.
   editing has the same switch (`collapseFinishedTurns`). The setting applies to
   existing threads, the conversation outline, and `room-cli thread log`.
 
+## Show thinking
+
+- A running Uncensored or Cloudroom thread keeps the agent's latest thought open
+  at the bottom. The next thought replaces it. Older ones fold to one line and
+  open on click. Other harnesses keep thoughts folded.
+- On by default (`showThinking`).
+  The switch is in Settings → General → Threads & editing, or run
+  `room-cli settings general showThinking <true|false>`.
+
 ## Message edits
 
 - Eligible accepted root user messages can be edited without enabling an

@@ -7,7 +7,7 @@ import { ApiError } from "../../errors.js";
 import type { CloudAccountAuth } from "./account-auth.js";
 import { antigravitySignInRequired, CloudroomClient, CloudroomError } from "./client.js";
 import type { CloudChildren } from "./children.js";
-import { appRequestId } from "./cloud-threads.js";
+import { appRequestId, byGuest } from "./cloud-threads.js";
 import { CLOUD_HARNESSES, HARNESS_NAMES, isCloudProvider, projectFollowUp, projectInitialPrompt, startStepRunning, type StartStep } from "./events.js";
 import { CHILD_HINT, cloudForkOf, codeFromOf, FORK_HINT, holdForkSource, isPermanentForkError, LOCAL_CHILD_HINT, startCloudFork, threadCode } from "./fork.js";
 import { macHarnessVersions } from "./harness-versions.js";
@@ -41,7 +41,7 @@ import { BUDGET_LIMIT, CLOUD_REGION, SANDBOX_PREFIX, SandboxAsleep, SIGNED_OUT, 
 import { forgetSentMessage } from "./host-bridge.js";
 import type { CloudStatusPreviews } from "./status-previews.js";
 import { baseBranch, binding, command, commands, isRetryOfFirst, openBinding, projectCopyProgress, saveBinding, saveCommandState, saveSlowStartTold, slowStartTold, unfinishedBindings, unsentDeletes, type Binding, type Command } from "./store.js";
-import { needsDelivery, pickDeliveries } from "./delivery-pick.js";
+import { catchUp, needsDelivery, pickDeliveries } from "./delivery-pick.js";
 import { autoCompactOption, promptContext, sessionSystemPrompt } from "./delivery-notes.js";
 import { startCapabilities } from "./start-models.js";
 import type { CloudStream } from "./stream.js";
@@ -75,6 +75,8 @@ export class CloudDelivery {
     if (this.rt.stopped) return;
     const row = openBinding(this.rt.host.db, threadId);
     if (row) {
+      const entry = this.rt.peek(threadId);
+      if (entry && entry.historyState !== "reading") entry.historyState = undefined; // Opening it reads what came since.
       if (needsDelivery(this.rt, (id) => this.stream.readHistory(id), row)) void this.deliver(row.threadId).catch(() => {});
       return;
     }
@@ -115,6 +117,7 @@ export class CloudDelivery {
       void this.rt.sandboxes.discover().catch(() => {});
       void this.statusPreviews.reportMacAccess().catch(() => {});
       for (const id of pickDeliveries(this.rt, (thread) => this.stream.readHistory(thread))) void this.deliver(id).catch(() => {});
+      catchUp(this.rt, (id) => this.stream.readHistory(id, "background"));
     }, 1500);
     this.timer.unref();
     const epoch = this.rt.epoch;
@@ -637,7 +640,7 @@ export class CloudDelivery {
     if (pending.command === "steer") {
       // Usually its turn just ended. It queues ahead of anything sent after it; the same ID makes a repeat harmless.
       const { text, content, attachments, sender_thread_id } = z.object({ text: z.string(), content: z.unknown().optional(), attachments: z.array(z.unknown()).optional(), sender_thread_id: z.string().optional() }).parse(JSON.parse(pending.input));
-      const id = appRequestId(await this.rt.me(), `queued-${createHash("sha256").update(pending.id).digest("hex").slice(0, 32)}`);
+      const id = appRequestId(await this.rt.me(), `${byGuest(pending.id) ? "guest_" : ""}queued-${createHash("sha256").update(pending.id).digest("hex").slice(0, 32)}`);
       this.queue.enqueue(threadId, id, "prompt", { text, ...(content === undefined ? {} : { content }), ...(attachments?.length ? { attachments } : {}), ...(sender_thread_id ? { sender_thread_id } : {}) }, pending.createdAt);
       saveCommandState(this.rt.host.db, threadId, pending.id, "failed");
       if (this.rt.host.db.transaction((tx) => projectFollowUp(tx, threadId, id))) this.rt.notify(threadId, ["client/turn/requested"]);

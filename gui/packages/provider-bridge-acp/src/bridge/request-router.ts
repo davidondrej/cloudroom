@@ -664,6 +664,7 @@ export function createAcpBridgeRouter(deps: AcpBridgeRouterDeps): {
           request.id,
           -32000,
           `${agent} can't change its permission mode in the middle of a turn. Wait for the turn to finish or stop it, then send your message again.`,
+          { reason: "steer_mode_rejected" },
         );
         return;
       }

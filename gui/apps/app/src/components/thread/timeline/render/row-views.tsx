@@ -25,7 +25,7 @@ import {
   TOP_LEVEL_TIMELINE_ROW_INTRINSIC_SIZE_CLASS_NAME, useArmTopLevelTimelineRowContainment,
 } from "../model/display-helpers.js";
 import type { ThreadTimelineImageViewSrcResolver, ThreadTimelineUnreadDividerPlacement } from "../model/timeline-contracts.js";
-import { TimelineReasoningDetail } from "../primitives/status-widgets.js";
+import { LiveThinkingCtx, TimelineReasoningDetail, TimelineReasoningPreview } from "../primitives/status-widgets.js";
 import { TimelineDetailScroll } from "../scroll/detail-scroll.js";
 import { useScrollToSearchedMessage } from "../scroll/search-jump.js";
 import {
@@ -242,6 +242,8 @@ const MemoizedExpandableRowView = memo(
     );
     const iconUrl = usePluginIconUrl(row.kind === "work" ? workRowPluginGlyph(row) : undefined);
     const memoryOffer = useMemoryOffer(row.id);
+    const liveThinking = useContext(LiveThinkingCtx);
+    const thought = row.kind === "system" && row.systemKind === "operation" && row.operationKind === "reasoning" ? row : null;
     const chip = memoryOffer ? (
       <MemoryOffer threadId={row.threadId} offer={memoryOffer} className="ml-0.5" />
     ) : row.kind === "work" && row.workKind === "command" && row.status === "pending" && row.approvalStatus !== "waiting_for_approval" ? (
@@ -253,7 +255,8 @@ const MemoizedExpandableRowView = memo(
 
     return (
       <ExpandableTimelineRow
-        reasoningExpansionKey={row.kind === "system" && row.systemKind === "operation" && row.operationKind === "reasoning" ? (row.reasoningId ?? row.id) : undefined}
+        reasoningExpansionKey={thought ? (thought.reasoningId ?? thought.id) : undefined}
+        collapsedHint={liveThinking && thought?.detail ? <TimelineReasoningPreview text={thought.detail} /> : undefined}
         title={title}
         titleContent={
           chip ? (

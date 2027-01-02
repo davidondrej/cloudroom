@@ -20,6 +20,8 @@ import {
   type RoomDesktopBrowserRevealRequest,
   roomDesktopInfoSchema,
   roomDesktopWindowStateSchema,
+  roomDesktopTalkBarActionSchema,
+  type RoomDesktopTalkBarAction,
   type RoomDesktopApi,
   type RoomDesktopAppCommandHandler,
   type RoomDesktopBrowserApi,
@@ -112,6 +114,11 @@ import {
   resolveRoomDesktopPlatform,
 } from "./desktop-platform.js";
 import { STARTUP_RETRY_CHANNEL } from "./local-view.js";
+import {
+  TALK_BAR_ACTION_CHANNEL,
+  TALK_BAR_LEVEL_CHANNEL,
+  TALK_BAR_STATE_CHANNEL,
+} from "./talk-bar-ipc.js";
 
 function createInitialDesktopInfo(): RoomDesktopInfo {
   return {
@@ -403,8 +410,31 @@ function browserImportApi(): Pick<
   };
 }
 
+const talkBarListeners = new Set<(action: RoomDesktopTalkBarAction) => void>();
+/** What came before the app was there to listen, for the newest opening. */
+let earlyTalkBarActions: RoomDesktopTalkBarAction[] = [];
+ipcRenderer.on(TALK_BAR_ACTION_CHANNEL, (_event, payload: unknown) => {
+  const action = roomDesktopTalkBarActionSchema.safeParse(payload);
+  if (!action.success) return;
+  if (talkBarListeners.size === 0) {
+    if (action.data.type === "open") earlyTalkBarActions = [];
+    earlyTalkBarActions.push(action.data);
+    if (action.data.type === "cancel") earlyTalkBarActions = [];
+  }
+  for (const listener of talkBarListeners) listener(action.data);
+});
+
 const roomDesktopApi: RoomDesktopApi = {
   browser: roomBrowserApi,
+  talkBar: {
+    onAction(listener) {
+      const stop = addListener(talkBarListeners, listener);
+      for (const action of earlyTalkBarActions.splice(0)) listener(action);
+      return stop;
+    },
+    update: (state) => ipcRenderer.send(TALK_BAR_STATE_CHANNEL, state),
+    level: (level) => ipcRenderer.send(TALK_BAR_LEVEL_CHANNEL, level),
+  },
   get lastCheckedAt() {
     return currentInfo.lastCheckedAt;
   },

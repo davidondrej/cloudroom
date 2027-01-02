@@ -8,7 +8,8 @@ import { useEffect, useSyncExternalStore, type CSSProperties } from "react";
 /** Every card that may use the corner, most important first.
  *  `wait`: it shows only once the account's record says yes (once per month for Wrapped; every 14 days for Partner,
  *  plus one final showing 30 days after a click; the quiet days and 45 days for Scan; 3 days after the call ticket
- *  was closed or clicked; once per gift of credits; once per plan for a checkout they left).
+ *  was closed or clicked; once per gift of credits; once per plan for a checkout they left; once
+ *  ever for Talk).
  *  `phone`: also shows on a phone. The others are desktop only. */
 export const CORNER_CARDS = [
   { id: "invite", phone: true },
@@ -17,6 +18,7 @@ export const CORNER_CARDS = [
   { id: "call", wait: true },
   { id: "checklist" },
   { id: "wrapped", wait: true },
+  { id: "talk", wait: true },
   { id: "loop", wait: true },
   { id: "partner", wait: true },
   { id: "scan", wait: true },

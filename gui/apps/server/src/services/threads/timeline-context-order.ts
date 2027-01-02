@@ -288,7 +288,7 @@ function foldOrderingContextRows(
   for (const row of rows) {
     if (
       row.type === "client/turn/requested" &&
-      row.initiator === "user" &&
+      (row.initiator === "user" || row.initiator === "agent") &&
       row.requestId !== null
     ) {
       userRequests ??= [...base!.userRequests];
@@ -610,7 +610,10 @@ export function orderTimelineRowsUsingContext(
   for (const { event, meta } of events) {
     if (meta.seq < prevSeq) inOrder = false;
     prevSeq = meta.seq;
-    if (event.type === "client/turn/requested" && event.initiator === "user") {
+    if (
+      event.type === "client/turn/requested" &&
+      (event.initiator === "user" || event.initiator === "agent")
+    ) {
       requests.push({ sequence: meta.seq, requestId: event.requestId });
     }
     if (event.scope.kind !== "turn") continue;

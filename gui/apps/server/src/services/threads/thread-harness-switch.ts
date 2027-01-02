@@ -55,6 +55,7 @@ import {
   appendThreadEvent,
   appendThreadEventInTransaction,
   getLastProviderThreadId,
+  parseStoredTurnRequestEvent,
 } from "./thread-events.js";
 import { resolveHarnessSwitchOverride } from "./thread-execution-override.js";
 import { resolveExistingThreadPermissionMode } from "./thread-execution-plan.js";
@@ -65,7 +66,9 @@ import { loadFailedTurn, retryChain, type FailedTurnRecord } from "./turn-failed
 import {
   ANTIGRAVITY_MEDIA_BUDGET_ERROR,
   lastTurnReasoningLevel,
+  claudeLostSession,
   lostSession,
+  unrunClaudeChain,
   messagesFromRows,
   sessionMayHoldHistory,
   threadMessageRows,
@@ -497,8 +500,9 @@ async function resendAfterSwitch(
 }
 
 /**
- * Retry a refused resume with the transcript. A missing Codex rollout may still hold native history (#335),
- * so wait for user confirmation in that case. dsh explicitly rejects a missing session or a changed directory.
+ * Retry a refused resume with the transcript. A missing Codex rollout or Claude session may still hold native history
+ * (#335), for example under another account profile or folder, so wait for user confirmation in that case.
+ * dsh explicitly rejects a missing session or a changed directory.
  * Only retry the latest failed turn once its reservation and native session have been checked.
  */
 export async function continueInFreshSession(
@@ -520,7 +524,8 @@ export async function continueInFreshSession(
   const refuse = (message: string) =>
     new ApiError(409, "no_failed_turn", message);
   const dsh = thread.providerId === DSH.providerId;
-  if (!dsh && thread.providerId !== "codex") throw refuse("This provider cannot restart a lost session.");
+  const claude = thread.providerId === "claude-code";
+  if (!dsh && !claude && thread.providerId !== "codex") throw refuse("This provider cannot restart a lost session.");
   // A newer send or recovery may move on while the history file is written; it wins.
   const unchanged = (failed: FailedTurnRecord) => {
     const current = getThread(deps.db, threadId);
@@ -547,7 +552,13 @@ export async function continueInFreshSession(
     const reason = rejection
       ? (JSON.parse(rejection.data) as { message?: unknown }).message
       : null;
-    if (typeof reason !== "string" || !lostSession(current.providerId, reason)) {
+    // Claude accepts the turn, then fails it; Codex and dsh refuse the request.
+    if (
+      claude
+        ? // Only the user may start fresh on an error saved before the bridge's code (#5307).
+          !claudeLostSession(deps.db, threadId, failed.requestSequence, automatic ? undefined : session)
+        : typeof reason !== "string" || !lostSession(current.providerId, reason)
+    ) {
       throw refuse("This thread's last failure wasn't a lost session.");
     }
     return current;
@@ -570,10 +581,20 @@ export async function continueInFreshSession(
               "This session may hold history, so it waits for Start fresh.",
             );
           }
+          // When Claude never ran the message, it comes once, as itself with its files, not in the history too.
+          const original = retryChain(failed.request).originalRequestId;
+          const unrun =
+            claude && session !== null ? unrunClaudeChain(deps.db, threadId, original, session) : null;
           const seed = await historySeed(
             deps,
             before,
             `[Cloudroom] ${before.providerId} couldn't reopen this conversation's session, so you continue it in a new one.`,
+            before.projectId,
+            historyRows(deps, before).filter((row) => {
+              if (!unrun || row.type !== "client/turn/requested") return true;
+              const data = JSON.parse(row.data) as { requestId?: unknown; retryOfRequestId?: unknown };
+              return data.requestId !== original && data.retryOfRequestId !== original;
+            }),
           );
           const current = unchanged(failed);
           appendThreadEvent(deps, {
@@ -593,6 +614,9 @@ export async function continueInFreshSession(
               },
             },
           });
+          return unrun
+            ? { replay: { request: parseStoredTurnRequestEvent(unrun), requestSequence: unrun.sequence, requestedAt: failed.requestedAt } }
+            : undefined;
         },
         "This thread is starting a new session. Try again in a moment.",
       ),

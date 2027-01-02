@@ -44,47 +44,87 @@ interface ParsedCli {
   flags: Set<string>;
 }
 
-const VALUE_OPTS = new Set([
-  "name",
-  "prefix",
-  "folder",
-  "link-room-project",
-  "link-bb-project",
-  "color",
-  "rename-prefix",
-  "parent",
-  "project",
-  "title",
-  "description",
-  "description-file",
-  "status",
-  "priority",
-  "label",
-  "due",
-  "attach",
-  "machine",
-  "search",
-  "sort",
-  "limit",
-  "cursor",
-  "add-label",
-  "remove-label",
-  "body",
-  "body-file",
-  "author",
-  "file",
-  "out",
-  "provider",
-  "model",
-  "reasoning",
-  "permission",
-  "service-tier",
-  "environment",
-  "base-branch",
-  "instructions",
-  "preset",
-  "thread",
-]);
+type OptSpec = { args?: string; values?: readonly string[]; flags?: readonly string[] };
+
+// Options each subcommand reads. Drives parsing, unknown-option errors, and `<command> --help`.
+const PRESET_VALUES = ["name", "provider", "model", "reasoning", "permission", "service-tier", "environment", "base-branch", "machine", "instructions"];
+const CLI_OPTS: Record<string, OptSpec> = {
+  status: {},
+  "project create": { values: ["name", "prefix", "color", "folder", "link-room-project", "link-bb-project"] },
+  "project list": {},
+  "project show": { args: "<prefix-or-id>" },
+  "project update": {
+    args: "<prefix-or-id>",
+    values: ["name", "color", "rename-prefix", "folder", "link-room-project", "link-bb-project"],
+    flags: ["no-folder", "unlink-room-project", "unlink-bb-project"],
+  },
+  "folder create": { values: ["name", "parent"] },
+  "folder list": {},
+  "folder update": { args: "<id-or-name>", values: ["name", "parent"], flags: ["no-parent"] },
+  "folder delete": { args: "<id-or-name>" },
+  create: {
+    values: ["title", "project", "description", "description-file", "status", "priority", "label", "due", "parent", "attach", "machine"],
+  },
+  list: { values: ["project", "status", "priority", "label", "search", "sort", "limit", "cursor"], flags: ["active"] },
+  show: { args: "<key-or-id>" },
+  update: {
+    args: "<key-or-id>",
+    values: ["title", "description", "description-file", "status", "priority", "due", "parent", "add-label", "remove-label", "machine"],
+    flags: ["no-due", "no-parent"],
+  },
+  comment: { args: "<key-or-id>", values: ["body", "body-file", "author", "machine"], flags: ["notify"] },
+  "label create": { values: ["project", "name", "color"] },
+  "label list": { values: ["project"] },
+  "label delete": { args: "<name-or-id>", values: ["project"] },
+  "attachment add": { args: "<key-or-comment-id>", values: ["file", "name", "machine"] },
+  "attachment get": { args: "<attachment-id>", values: ["out", "machine"] },
+  "attachment list": { args: "<key>" },
+  "attachment remove": { args: "<attachment-id>", flags: ["remove-references"] },
+  "preset list": {},
+  "preset show": { args: "<name-or-id>" },
+  "preset create": { values: PRESET_VALUES },
+  "preset update": { args: "<name-or-id>", values: PRESET_VALUES },
+  "preset delete": { args: "<name-or-id>" },
+  dispatch: { args: "<key>", values: ["preset", "instructions"] },
+  attach: { args: "<key>", values: ["thread"] },
+  detach: { args: "<key>", values: ["thread"] },
+  threads: { args: "<key>" },
+  "seed-demo": { flags: ["yes"] },
+};
+const COMMON_FLAGS = ["json", "help"];
+const HIDDEN_OPTS = new Set(["link-bb-project", "unlink-bb-project"]);
+const VALUE_OPTS = new Set(Object.values(CLI_OPTS).flatMap((s) => s.values ?? []));
+
+const specKey = (cmd: string, pos: readonly string[]): string => (cmd in CLI_OPTS ? cmd : `${cmd} ${pos[0] ?? ""}`);
+
+function commandHelp(cmd: string, pos: readonly string[]): string | undefined {
+  const key = specKey(cmd, pos);
+  const spec = CLI_OPTS[key];
+  if (!spec) {
+    const subs = Object.keys(CLI_OPTS).filter((k) => k.startsWith(`${cmd} `));
+    if (!subs.length) return undefined;
+    return [`Usage: room-cli tasks ${cmd} <command> [options]`, "", "Commands:", ...subs.map((k) => `  ${k}`), "", `Run room-cli tasks ${cmd} <command> --help for options.`].join("\n");
+  }
+  const visible = (names: readonly string[] = []) => names.filter((n) => !HIDDEN_OPTS.has(n));
+  const lines = [...visible(spec.values).map((n) => `  --${n} <value>`), ...visible([...(spec.flags ?? []), ...COMMON_FLAGS]).map((n) => `  --${n}`)];
+  return [`Usage: room-cli tasks ${key}${spec.args ? ` ${spec.args}` : ""} [options]`, "", "Options:", ...lines].join("\n");
+}
+
+function checkOptions(cmd: string, parsed: ParsedCli): void {
+  const key = specKey(cmd, parsed.pos);
+  const spec = CLI_OPTS[key];
+  if (!spec) return; // Unknown command or subcommand: the dispatcher reports it.
+  const flags = new Set([...(spec.flags ?? []), ...COMMON_FLAGS]);
+  const values = new Set(spec.values ?? []);
+  const hint = `Run room-cli tasks ${key} --help for options.`;
+  for (const name of parsed.values.keys()) {
+    if (flags.has(name)) throw new CliInputError(`--${name} does not take a value. ${hint}`);
+    if (!values.has(name)) throw new CliInputError(`Unknown option --${name} for tasks ${key}. ${hint}`);
+  }
+  for (const name of parsed.flags) {
+    if (!flags.has(name)) throw new CliInputError(`Unknown option --${name} for tasks ${key}. ${hint}`);
+  }
+}
 
 function parseCli(argv: readonly string[]): ParsedCli {
   const pos: string[] = [];
@@ -236,6 +276,8 @@ const ROOT_HELP = [
   "  detach <key> [--thread ID]     Detach a thread from a task",
   "  threads <key>                  List attached threads",
   "  seed-demo --yes                Create sample data",
+  "",
+  "Run room-cli tasks <command> --help for its options.",
 ].join("\n");
 
 export function registerTasksCli(
@@ -320,6 +362,7 @@ export function registerTasksCli(
   api.cli.register({
     name: "tasks",
     summary: "Manage Cloudroom Tasks projects, tasks, comments, attachments, and agent delegation",
+    rendersHelp: true,
     commands: [
       { name: "status", summary: "Show Tasks plugin status", usage: "room-cli tasks status [--json]" },
       { name: "project", summary: "Manage task projects", usage: "room-cli tasks project create|list|show|update" },
@@ -340,12 +383,17 @@ export function registerTasksCli(
     ],
     async run(argv, ctx): Promise<PluginCliResult> {
       const [cmd, ...rest] = argv;
-      if (!cmd || cmd === "help" || cmd === "--help" || cmd === "-h") return fmtText(ROOT_HELP);
+      // Any help token prints help and never runs the command. The CLI proxy skips stdin on the same rule.
+      const isHelp = (t: string) => t === "-h" || t === "--help";
+      if (!cmd || cmd === "help" || isHelp(cmd)) return fmtText(ROOT_HELP);
+      if (rest.some(isHelp)) {
+        return fmtText(commandHelp(cmd, rest.filter((t) => !t.startsWith("-"))) ?? ROOT_HELP);
+      }
 
       try {
         const parsed = parseCli(rest);
         const asJson = parsed.flags.has("json");
-        if (parsed.flags.has("help")) return fmtText(ROOT_HELP);
+        checkOptions(cmd, parsed);
 
         if (cmd === "status") {
           const payload = { name: "Tasks", version: TASKS_VERSION };

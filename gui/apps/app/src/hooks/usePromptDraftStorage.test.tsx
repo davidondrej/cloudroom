@@ -3,6 +3,8 @@
 import { act, cleanup, render, renderHook } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  clearStaleTalkDrafts,
+  createSpokenMessageId,
   getPromptDraftAccessor,
   holdPendingPromptMessage,
   useFailedPromptMessages,
@@ -478,6 +480,64 @@ describe("usePromptDraftStorage restoreFailedSend", () => {
     act(() => result.current.draft.restoreFailedSend({ ...sent, text: "second" }, { cleared: true, refused: false }));
     render(<FailedMessageNotice storageKey={result.current.draft.storageKey} />);
     expect(document.body.textContent).toContain("2 messages may not have been sent");
+  });
+
+  it("cleans up old talk sessions without touching plugin drafts", () => {
+    const plugin = getPromptDraftAccessor({ kind: "plugin-new-thread", key: "cloudroom-talk-bar-2" });
+    const old = getPromptDraftAccessor({ kind: "talk-bar", id: 2 });
+    plugin.setDraft(sent);
+    old.setDraft(sent);
+    clearStaleTalkDrafts(Date.now());
+    expect(plugin.getCurrent()).toEqual(sent);
+    expect(old.getCurrent().text).toBe("");
+  });
+
+  it("keeps a second window's corrected transcript when the talk bar sends the original", async () => {
+    const scope = uniqueScope();
+    const { storageKey } = getPromptDraftAccessor(scope);
+    const id = createSpokenMessageId();
+    const release = holdPendingPromptMessage(storageKey, sent, undefined, id);
+    vi.resetModules();
+    const other = await import("./usePromptDraftStorage");
+    other.getPromptDraftAccessor(scope).setTextAside(id, "Corrected", sent.text);
+    release();
+    vi.resetModules();
+    const reopened = await import("./usePromptDraftStorage");
+    const { result } = renderHook(() => reopened.useFailedPromptMessages(storageKey));
+    expect(result.current.message?.draft.text).toBe("Corrected");
+  });
+
+  it("keeps the edited words visible when only the old copy fits on disk", () => {
+    const home = getPromptDraftAccessor(uniqueScope());
+    const id = createSpokenMessageId();
+    home.setTextAside(id, "First");
+    const write = vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => {
+      throw new DOMException("full", "QuotaExceededError");
+    });
+    try {
+      home.failPendingMessage({ id, draft: sent, uncertain: false });
+      const { result } = renderHook(() => useFailedPromptMessages(home.storageKey));
+      expect(result.current.message?.draft.text).toBe(sent.text);
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it("sending a restored voice message leaves an identical typed failure alone", () => {
+    const scope = uniqueScope();
+    const home = getPromptDraftAccessor(scope);
+    home.setTextAside(createSpokenMessageId(), "Yes");
+    const { result } = renderHook(() => ({
+      draft: usePromptDraftStorage(scope),
+      failed: useFailedPromptMessages(home.storageKey),
+    }));
+    const typed = { text: "Yes", mentions: [], attachments: [] };
+    act(() => result.current.draft.restoreFailedSend(typed, { cleared: true, refused: false }));
+    expect(result.current.failed.count).toBe(2);
+    act(() => void result.current.failed.restore());
+    act(() => void result.current.draft.clearIfCurrentMatches(result.current.draft.getCurrent()));
+    expect(result.current.failed.message?.draft.text).toBe("Yes");
+    expect(result.current.failed.message?.uncertain).toBe(true);
   });
 
   it("persists pending in-flight messages across a reload while hiding them in the current tab", async () => {

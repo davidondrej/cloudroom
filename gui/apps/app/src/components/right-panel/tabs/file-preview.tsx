@@ -1,4 +1,4 @@
-import { type ReactNode, useContext, useEffect, useState } from "react";
+import { type ReactNode, useContext, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Button } from "@cloudroom/shared-ui/button";
 import { COARSE_POINTER_HEADER_ICON_BUTTON_CLASS } from "@cloudroom/shared-ui/coarse-pointer-sizing";
@@ -164,6 +164,7 @@ function FileActions({
   onOpenInEditor,
   onRevealInFinder,
   onDownload,
+  onPictureInPicture,
   saveTarget,
   onRefresh,
   isRefreshing,
@@ -181,6 +182,7 @@ function FileActions({
   onOpenInEditor?: (path: string) => void;
   onRevealInFinder?: (path: string) => void;
   onDownload?: (path: string) => void;
+  onPictureInPicture?: () => void;
   saveTarget?: SaveTarget;
   onRefresh?: () => void;
   isRefreshing: boolean;
@@ -212,7 +214,10 @@ function FileActions({
   const isRaw = viewMode === "source";
   const isWrapped = lineOverflowMode === "wrap";
   const hasViewItems =
-    toggleKind !== null || showWrapToggle || Boolean(plugin?.items?.length);
+    toggleKind !== null ||
+    showWrapToggle ||
+    onPictureInPicture !== undefined ||
+    Boolean(plugin?.items?.length);
 
   return createPortal(
     // In React these buttons sit inside the file's viewer, so a viewer's own keys must not hear what is typed in the menu.
@@ -298,6 +303,12 @@ function FileActions({
               <Icon name="TextWrap" />
               Wrap lines
             </DropdownMenuCheckboxItem>
+          ) : null}
+          {onPictureInPicture ? (
+            <DropdownMenuItem onSelect={onPictureInPicture}>
+              <Icon name="PictureInPicture" />
+              Picture in picture
+            </DropdownMenuItem>
           ) : null}
           {hasViewItems ? <DropdownMenuSeparator /> : null}
           {onOpenInEditor ? (
@@ -466,6 +477,7 @@ export function FilePreview({
     refreshMedia();
   };
 
+  const rootRef = useRef<HTMLDivElement>(null);
   const actions = headerMode === "file" && (
     <FileActions
       path={path}
@@ -475,6 +487,14 @@ export function FilePreview({
       onOpenInEditor={onOpenInEditor}
       onRevealInFinder={onRevealInFinder}
       onDownload={onDownload}
+      onPictureInPicture={
+        state.kind === "video" && document.pictureInPictureEnabled
+          ? () => {
+              const video = rootRef.current?.querySelector("video");
+              void video?.requestPictureInPicture().catch(() => {});
+            }
+          : undefined
+      }
       saveTarget={
         state.kind === "not-found" || isSourceCode(state, path)
           ? undefined
@@ -493,7 +513,7 @@ export function FilePreview({
   if (isPluginView) return actions;
 
   return (
-    <div className={rootClass}>
+    <div ref={rootRef} className={rootClass}>
       {notice}
       {actions}
       <FilePreviewBody

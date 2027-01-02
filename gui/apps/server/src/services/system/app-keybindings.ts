@@ -401,6 +401,8 @@ export const DEFAULT_APP_KEYBINDINGS: AppDefaultKeybindings = [
       desktopOnly: true,
     },
   ),
+  // Works over any app, so nobody gets it without asking (ADR 20270101-120000). A card in the app turns it on.
+  unassignedBinding("talkBar.open", { all: ["mainSurface"], desktopOnly: true }),
   unassignedBinding("logs.openServerDaemon", {
     all: ["mainSurface", "macPlatform"],
     desktopOnly: true,

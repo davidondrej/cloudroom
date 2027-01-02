@@ -120,6 +120,7 @@ and the `room-cli tasks` command. Common agent operations are:
 
 Run `room-cli tasks --help` for project, folder, task, label, attachment, and demo-data
 commands, plus preset management, delegation, and attached-thread inspection.
+`room-cli tasks <command> --help` lists that command's options; unknown options fail.
 Delegated threads are attached automatically; use `room-cli tasks attach` only when
 work started outside Tasks, and `room-cli tasks detach` when a thread is done with a
 task or a respawned worker replaced it. `room-cli tasks threads <key>` lists live

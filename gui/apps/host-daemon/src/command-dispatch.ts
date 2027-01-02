@@ -89,6 +89,7 @@ import {
 import {
   ProviderInstallationInProgressError,
   streamProviderInstallation,
+  withBundledInstaller,
   withPrivateInstallTemp,
   withWindowsGitShell,
 } from "./provider-installation.js";
@@ -298,12 +299,16 @@ class ProviderInstallCoordinator {
     const events = await withPrivateInstallTemp(
       this.options.dataDir,
       env,
-      async (installEnv) => {
-        const shellPlan = await withWindowsGitShell({ env: installEnv, plan });
-        return this.readNdjsonEvents(
-          streamFn({ providerId: this.command.providerId, ...shellPlan }),
-        );
-      },
+      async (installEnv) =>
+        withBundledInstaller(this.options.dataDir, plan, async (local) => {
+          const shellPlan = await withWindowsGitShell({
+            env: installEnv,
+            plan: local,
+          });
+          return this.readNdjsonEvents(
+            streamFn({ providerId: this.command.providerId, ...shellPlan }),
+          );
+        }),
     );
     if (!this.hasCompletedSuccessfully(events)) return { events };
 

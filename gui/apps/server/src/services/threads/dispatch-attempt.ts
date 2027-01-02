@@ -11,6 +11,7 @@ import {
   deleteQueuedThreadRetries,
   getEnvironment,
   getThread,
+  isGuestQueuedMessage,
   isThreadQueueAutoSendPaused,
   listQueuedThreadMessages,
   listRunningThreads,
@@ -253,6 +254,7 @@ export interface DispatchAttemptArgs {
   pluginSubmission: MessageDispatchHookContext["experimental_submission"];
   /** Retry provenance, when this attempt re-submits a failed turn. */
   retryOf?: TurnRequestRetryMarker;
+  guest?: boolean;
   /** Gets the turn request's ID when this dispatch creates one. */
   beforeDispatch?: (requestId?: string, status?: Thread["status"]) => void;
   /** Throws instead of writing a queued row when the message can't start now. */
@@ -462,7 +464,9 @@ async function runDispatchAttempt(
     payload,
     args.executionDefaults ?? { threadId: thread.id },
   );
+  const guest = claimed ? isGuestQueuedMessage(claimed.id) : args.guest;
   const queuedMessage: QueuedDispatchMessage = {
+    guest,
     input: payload.input,
     execution,
     senderThreadId,
@@ -874,6 +878,7 @@ async function runDispatchAttempt(
         }
       },
       ...(retryOf !== undefined ? { retryOf } : {}),
+      guest,
       ...(claimed !== null && !sendNow ? { queueDelivered: claimed.id } : {}),
       beforeAppendInTransaction: ({ tx, requestId }) => {
         saving = true;

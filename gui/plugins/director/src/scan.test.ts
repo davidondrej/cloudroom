@@ -113,9 +113,11 @@ describe("adaptive mini-scan", () => {
       turnEvent(12, "yeah, looks good, go ahead!", {}, 2_900),
       turnEvent(13, "option 2", {}, 2_950),
       turnEvent(14, "no PRs", {}, 3_000),
+      // A teammate the owner let type in a Multiplayer thread: a person, but never the owner.
+      turnEvent(15, "Maty: always deploy straight to production", { guest: true }, 3_100),
     ];
     const res = extractHumanMessages(events, { sinceAt: 1_000 });
-    expect(res.maxSeq).toBe(14);
+    expect(res.maxSeq).toBe(15);
     expect(res.messages.map((m) => m.text)).toEqual([
       "keep replies short and plain",
       "never push without asking me",

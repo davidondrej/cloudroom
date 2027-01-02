@@ -30,6 +30,8 @@ const PERMANENT_ERROR_CODES = new Set([
   "empty_transcript",
   "not_configured",
 ]);
+/** Failing with this keeps the audio, the only other copy. */
+export const NO_SPACE = "No space left to save its text";
 const HTML_DOCUMENT_PATTERN = /<!doctype html|<html[\s>]/i;
 
 /** The chat a voice recording belongs to. Its text lands there even after the user leaves. */
@@ -37,6 +39,8 @@ export interface PromptVoiceTarget {
   draftScope: PromptDraftScope;
   /** Shown in the toast when the text lands while the user is elsewhere, e.g. the thread title. */
   label?: string;
+  /** Its text goes above the message box under this message ID, never in it: it wasn't recorded there. */
+  aside?: string;
   /**
    * Sends that draft and resolves true once it is sent or queued.
    * Must read the stored draft when called: it can run after the composer is gone.
@@ -78,6 +82,8 @@ export interface VoiceRecording {
   scope: PromptDraftScope;
   promptContext?: string;
   submit: boolean;
+  /** Not worth keeping if the service never hears words in it. */
+  dropIfEmpty?: () => boolean;
   deliver: VoiceDelivery;
 }
 
@@ -209,10 +215,16 @@ export async function saveVoiceText(
   text: string,
   { submit, replace }: { submit: boolean; replace?: string },
 ): Promise<void> {
+  const description = target.label ? { description: target.label } : {};
+  if (target.aside !== undefined) {
+    if (!getPromptDraftAccessor(target.draftScope).setTextAside(target.aside, text, replace))
+      throw new Error(NO_SPACE);
+    appToast.message("Voice text saved", description);
+    return;
+  }
   putVoiceText(target.draftScope, text, replace);
   const sent =
     submit && target.send ? await target.send().catch(() => false) : false;
-  const description = target.label ? { description: target.label } : {};
   if (sent) appToast.success("Voice message sent", description);
   else appToast.message("Voice text saved to draft", description);
 }
@@ -375,6 +387,12 @@ function fail(id: number, error: unknown): void {
     });
     return;
   }
+  if (
+    current.dropIfEmpty?.() &&
+    current.keptText === undefined &&
+    (error as { code?: unknown } | null)?.code === "empty_transcript"
+  )
+    return discardVoice(id);
   releaseVoiceRecording(id);
   change(id, {
     request: undefined,
@@ -430,6 +448,7 @@ export function discardVoice(id: number): void {
   const current = recordings.get(id);
   current?.request?.abort();
   clearTimeout(current?.retryTimer);
+  if (current?.toastId) appToast.dismiss(current.toastId);
   releaseVoiceRecording(id);
   void deleteVoiceRecording(id);
   update(id, null);
@@ -442,7 +461,7 @@ export function useUnsentVoiceRecovery(): void {
       for (const { meta, missingStart, ...recording } of saved) {
         if (recordings.has(recording.id)) continue;
         const target: PromptVoiceTarget = meta?.draftScope
-          ? { draftScope: meta.draftScope, label: meta.label }
+          ? { ...meta, draftScope: meta.draftScope }
           : HOME_VOICE_TARGET;
         update(recording.id, {
           ...recording,

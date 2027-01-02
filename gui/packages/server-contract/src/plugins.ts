@@ -112,6 +112,8 @@ export const installedPluginSchema = z.object({
   alwaysEnabled: flag.default(false),
   /** Whether a preinstalled plugin starts enabled. Older servers omit it. */
   defaultEnabled: maybeFlag,
+  /** Whether it ever ran on this computer. Only sent for Director. */
+  ranBefore: maybeFlag,
   description: orNull,
   name: orNull,
   ...category,

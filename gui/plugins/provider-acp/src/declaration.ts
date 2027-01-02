@@ -127,6 +127,9 @@ export function acpProviderDeclaration(
                       : {
                           powershellEnv: { ...agent.installer.powershellEnv },
                         }),
+                    ...(agent.installer.httpsOnlyDownloads === undefined
+                      ? {}
+                      : { httpsOnlyDownloads: true }),
                     ...(agent.installer.windowsNpmPackage === undefined
                       ? {}
                       : {

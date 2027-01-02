@@ -280,6 +280,12 @@ Agents that can be installed but are not appear under "Not installed" with an
 Install button. Settings → Updates covers Cloudroom itself and other machines'
 CLIs; it links here for this Mac's agents.
 
+The "Show thinking" switch in Settings → General → Threads & editing keeps the
+agent's latest thought open at the bottom of a running Uncensored or Cloudroom
+thread (stored in `showThinking`, default `true`). Other harnesses ignore it. The next
+thought replaces it, and the answer clears it. Older thoughts fold to one line
+and open on click. Off, every thought stays folded until clicked.
+
 The "Collapse finished turns" switch in Settings → General → Threads & editing
 chooses how finished turns appear in the thread timeline across all harnesses
 (stored in `collapseFinishedTurns`, default `true`). Collapsed, a turn's work
@@ -382,6 +388,7 @@ delayed shortcut badges without disabling any shortcuts.
 | Layout    | Maximize / restore chat pane              | `Mod+Shift+E`                     | While split              |
 | Layout    | Close focused chat pane                   | `Mod+Shift+X`                     | While split              |
 | Window    | New window                                | `Mod+Shift+N`                     | Desktop                  |
+| Window    | Talk from any app (works system-wide)     | Unassigned                        | Desktop                  |
 | Window    | Settings                                  | `Mod+,`                           | All clients              |
 | Layout    | Toggle sidebar                            | `Mod+\`                           | All clients              |
 | Panel     | New tab / close tab / toggle              | `Mod+T` / Unassigned / `Mod+J`    | All clients              |

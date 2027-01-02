@@ -75,7 +75,11 @@ async function openSiteFile(full: string) {
 export async function listSiteFiles(root: string, folder = ".", only?: readonly string[]): Promise<ListedFile[]> {
   const base = await realpath(root), dir = join(base, folder), inside = relative(base, dir);
   if (inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)) throw new Error(`${folder} is not inside ${root}`);
-  const found: LocalFile[] = (only ?? []).map((rel) => ({ rel, full: join(dir, rel), size: 0, changedAt: 0, contentType: mimeFor(rel) }));
+  const found: LocalFile[] = (only ?? []).map((rel) => {
+    const full = join(dir, rel), fileInside = relative(dir, full);
+    if (fileInside === ".." || fileInside.startsWith(`..${sep}`) || isAbsolute(fileInside)) throw new Error(`${rel} is not inside ${dir}`);
+    return { rel, full, size: 0, changedAt: 0, contentType: mimeFor(rel) };
+  });
   if (!only) await collectFiles(dir, dir, found);
   const files: ListedFile[] = [];
   for (const file of found) {

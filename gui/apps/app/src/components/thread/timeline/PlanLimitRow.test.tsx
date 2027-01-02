@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 
@@ -51,7 +51,7 @@ vi.mock("./plan-limit-agents", () => ({
   UNCENSORED_AGENT_ID: "uncensored",
   usePlanLimitAgents: () => ({
     thread: thread(),
-    self: { name: "Uncensored" },
+    self: { name: "Uncensored", icon: () => null },
     selfLimit: "plan limit",
     agents: [],
     agentsLoaded: true,
@@ -60,7 +60,7 @@ vi.mock("./plan-limit-agents", () => ({
     uncensoredAgent: null,
   }),
 }));
-vi.mock("./plan-limit-accounts", () => ({ usePlanLimitAccounts: () => ({ inUse: null, others: [], loaded: true }), reportLimitCardViewed: vi.fn(), switchAccount: vi.fn() }));
+vi.mock("./plan-limit-accounts", () => ({ nextAccount: () => null, usePlanLimitAccounts: () => ({ inUse: null, others: [], loaded: true }), reportLimitCardViewed: vi.fn(), switchAccount: vi.fn() }));
 vi.mock("@/hooks/queries/thread-queries", () => ({ useThread: () => ({ data: thread() }) }));
 vi.mock("@/hooks/queries/environment-queries", () => ({ useEnvironment: () => ({ data: undefined }) }));
 vi.mock("@/hooks/queries/system-queries", () => ({
@@ -76,9 +76,19 @@ vi.mock("@/hooks/mutations/settings-mutations", () => ({
 }));
 vi.mock("@/components/pickers/ModelUnavailable", () => ({ useProviderCliFix: () => null, restartProviderModels: vi.fn() }));
 vi.mock("@/lib/plugins/sdk-hooks", () => ({ callPluginRpc: vi.fn() }));
+vi.mock("@/hooks/queries/cloudroom-queries", () => ({ useCloudroomAccount: () => ({ data: { account: { id: "test" } } }) }));
+vi.mock("@/lib/links/open-url", () => ({ openUrlInExternalBrowser: vi.fn() }));
+vi.mock("@/lib/antigravity-cloud", () => ({
+  useAntigravityCloud: () => ({ data: { connected: true } }),
+  agyLoginQueryKey: () => ["test-login"],
+  antigravityLogin: async ({ action }: { action: string }) =>
+    action === "begin" ? { ticket: "test", url: "https://example.invalid" } : { connected: action === "complete" },
+}));
+vi.mock("@/lib/net/sdk", () => ({ sdk: { threads: { retry: vi.fn().mockRejectedValue(new Error("thread retry is for Local threads")) } } }));
 vi.mock("react-router", () => ({ useNavigate: () => vi.fn(), useInRouterContext: () => false }));
 
 import { callPluginRpc } from "@/lib/plugins/sdk-hooks";
+import { sdk } from "@/lib/net/sdk";
 import { PlanLimitRow } from "./PlanLimitRow";
 import { WaitingWakes } from "./WaitingWakes";
 
@@ -107,6 +117,22 @@ it("shows Uncensored's own rate-limit guidance on the card, and only for Uncenso
   h.providerId = "claude-code";
   show();
   expect(screen.queryByText(hint)).toBeNull();
+});
+
+it("leaves Cloud Antigravity continuation to Core after switching accounts (#3586)", async () => {
+  h.providerId = "acp-antigravity";
+  h.executionTarget = "cloud";
+  show();
+  fireEvent.click(screen.getByRole("button", { name: "Switch account" }));
+  await screen.findByLabelText("Google sign-in code");
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  expect(sdk.threads.retry).not.toHaveBeenCalled();
+
+  fireEvent.click(screen.getByRole("button", { name: "Switch account" }));
+  fireEvent.change(await screen.findByLabelText("Google sign-in code"), { target: { value: "test" } });
+  fireEvent.click(screen.getByRole("button", { name: "Connect" }));
+  await waitFor(() => expect(screen.queryByText("Switch Google account")).toBeNull());
+  expect(sdk.threads.retry).not.toHaveBeenCalled();
 });
 
 it("omits inherited reasoningLevel on Local plan-limit switches and keeps it on Cloud", () => {

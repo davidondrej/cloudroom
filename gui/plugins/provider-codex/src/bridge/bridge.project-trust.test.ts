@@ -302,6 +302,26 @@ it("restarts Codex with the folder untrusted when a Full thread switches to Manu
   ]);
 }, 30_000);
 
+// On resume, Codex makes the folders saved in the chat file writable unless the client names them. After Teleport to
+// Local, that file comes from a Cloud sandbox, where the agent can save any folder in it.
+it("resumes a Manual thread with only its own folder writable", async () => {
+  harness.sendRequest(1, "thread/resume", {
+    threadId: THREAD_ID,
+    providerThreadId: "codex-teleported",
+    cwd: repoDir,
+    instructionMode: "append",
+    options: MANUAL_SESSION_OPTIONS,
+  });
+  expect((await harness.waitForResponse(1)).error).toBeUndefined();
+
+  const resume = readFileSync(requestLogPath, "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line))
+    .find((request) => request.method === "thread/resume");
+  expect(resume?.params.runtimeWorkspaceRoots).toEqual([repoDir]);
+});
+
 it("does not duplicate AGENTS.md when a Full thread switches to Manual after turn 1", async () => {
   harness.sendRequest(1, "thread/start", {
     threadId: THREAD_ID,

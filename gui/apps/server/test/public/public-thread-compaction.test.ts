@@ -6,6 +6,7 @@ import {
 } from "@cloudroom/domain";
 import type { ClientTurnRequestId, ThreadEvent } from "@cloudroom/domain";
 import { applyTurnCompletedEvent } from "../../src/internal/turn-completed-events.js";
+import { applyLoggedThreadLifecycleEvent } from "../../src/services/threads/lifecycle-outcome.js";
 import { sendNextQueuedMessageIfPresent } from "../../src/services/threads/queued-messages.js";
 import {
   registerHostRpcResponder,
@@ -22,7 +23,12 @@ import {
   seedTurnStarted,
 } from "../helpers/seed.js";
 import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
-import { createTestDaemonEventEnvelope, internalAuthHeaders } from "../helpers/commands.js";
+import {
+  createTestDaemonEventEnvelope,
+  internalAuthHeaders,
+  reportQueuedCommandError,
+  waitForQueuedCommand,
+} from "../helpers/commands.js";
 import { groupHostDaemonEvents } from "@cloudroom/host-daemon-contract";
 
 function seedCompactableThread(
@@ -362,6 +368,31 @@ describe("public thread compaction", () => {
         [{ type: "text", text: "Older message" }],
       ]);
       expect((await post("compact", {})).status).toBe(409);
+    });
+  });
+
+  it.each(["Keep going", undefined])("retries a busy compact before its own follow-up (then: %s)", async (then) => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedCompactableThread(harness, {
+        providerId: "codex", providerThreadId: "provider-goal", status: "active",
+      });
+      const threadId = thread.id;
+      const post = (path: string, body: object) =>
+        harness.app.request(`/api/v1/threads/${threadId}/${path}`, {
+          method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body),
+        });
+      await post("send", { mode: "queue-if-active", input: [{ type: "text", text: "Older" }] });
+      expect((await post("compact", { then })).status).toBe(200);
+      applyLoggedThreadLifecycleEvent(harness.deps, { threadId, event: { type: "run.succeeded" } });
+      await sendNextQueuedMessageIfPresent(harness.deps, { threadId });
+      const compact = await waitForQueuedCommand(harness, ({ command }) => command.type === "turn.submit");
+      seedTurnStarted(harness.deps, { threadId, turnId: "goal", providerThreadId: "provider-goal" });
+      await reportQueuedCommandError(harness, compact, { errorCode: "turn_busy", errorMessage: "Busy" });
+
+      const retry = createStandaloneBuiltinCompactCommandInput();
+      const older = [{ text: "Older" }];
+      expect(listQueuedThreadMessages(harness.db, threadId).map((row) => JSON.parse(row.content)))
+        .toMatchObject(then ? [retry, [{ text: then }], older] : [older, retry]);
     });
   });
 

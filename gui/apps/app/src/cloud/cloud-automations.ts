@@ -227,7 +227,8 @@ export class CloudAutomations {
       automations: list.filter((loop) => loop.kind !== "wake").map((loop) => {
         const home = loop.thread_id.startsWith("proj_") ? loop.thread_id : null;
         const summary = home ? undefined : this.deps.getThreadSummary(loop.thread_id);
-        const threadAgent = summary
+        // With the computer off a shared child's thread_id only identifies its parent.
+        const threadAgent = summary && !loop.session_id?.startsWith("cr_child_")
           ? {
               providerId: summary.harness ?? null,
               model: summary.model ?? null,

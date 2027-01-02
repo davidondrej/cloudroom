@@ -2,6 +2,7 @@ import { useEffect, useRef } from "react";
 import { usePrefersReducedMotion } from "@cloudroom/shared-ui/hooks/use-media-query";
 import { usePointerCoarse } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { listenToTrack } from "@/lib/mic-loudness";
 
 interface WaveformVisualizerProps {
   stream: MediaStream | null;
@@ -14,33 +15,7 @@ const BAR_GAP = 2;
 const BAR_PITCH = BAR_WIDTH + BAR_GAP;
 // One bar per ~33 ms (150 px/s), the old 60 Hz speed, at any frame rate.
 const BAR_INTERVAL_MS = 1000 / 30;
-const NOISE_FLOOR = 0.006;
-const AMPLITUDE_GAIN = 8;
-const AMPLITUDE_GAMMA = 0.6;
 const IDLE_AMPLITUDE = 0.06;
-
-// One context for all recordings: a new one per recording reopens the audio device, slowly on Windows (#3570).
-let sharedAudioContext: AudioContext | null = null;
-let audioContextUsers = 0;
-
-function acquireAudioContext(): AudioContext {
-  if (!sharedAudioContext || sharedAudioContext.state === "closed") {
-    sharedAudioContext = new AudioContext();
-    // Waveforms still holding the closed context no longer count toward this one.
-    audioContextUsers = 0;
-  }
-  audioContextUsers += 1;
-  return sharedAudioContext;
-}
-
-/** The last waveform suspends it, so it stops rendering until the next recording resumes it. */
-function releaseAudioContext(audioCtx: AudioContext): void {
-  if (audioCtx !== sharedAudioContext) return;
-  audioContextUsers -= 1;
-  if (audioContextUsers === 0 && audioCtx.state !== "closed") {
-    void audioCtx.suspend().catch(() => {});
-  }
-}
 
 export function WaveformVisualizer({
   stream,
@@ -144,32 +119,15 @@ export function WaveformVisualizer({
       barsRef.current = Array.from({ length: barCount }, () => IDLE_AMPLITUDE);
     }
 
-    const audioCtx = acquireAudioContext();
-    void audioCtx.resume().catch(() => {});
-    const analysisTrack = audioTrack.clone();
-    const source = audioCtx.createMediaStreamSource(
-      new MediaStream([analysisTrack]),
-    );
-    const analyser = audioCtx.createAnalyser();
-    analyser.fftSize = 1024;
-    source.connect(analyser);
+    const { audioCtx, readLoudness, stop } = listenToTrack(audioTrack);
 
-    const timeData = new Uint8Array(analyser.fftSize);
     let rafId = 0;
     let lastBarAt: number | undefined;
     let peak = 0;
 
     const tick = (now: number) => {
       if (audioCtx.state === "suspended") void audioCtx.resume();
-      analyser.getByteTimeDomainData(timeData);
-      let sumSquares = 0;
-      for (let i = 0; i < timeData.length; i++) {
-        const centered = (timeData[i] - 128) / 128;
-        sumSquares += centered * centered;
-      }
-      const rms = Math.sqrt(sumSquares / timeData.length);
-      const boosted = Math.max(0, rms - NOISE_FLOOR) * AMPLITUDE_GAIN;
-      const amp = Math.min(1, boosted ** AMPLITUDE_GAMMA);
+      const amp = readLoudness();
       const ambient = isPointerCoarse
         ? IDLE_AMPLITUDE * (1.5 + 0.5 * Math.sin(now / 400))
         : 0;
@@ -195,10 +153,7 @@ export function WaveformVisualizer({
     return () => {
       cancelAnimationFrame(rafId);
       observer?.disconnect();
-      source.disconnect();
-      analyser.disconnect();
-      analysisTrack.stop();
-      releaseAudioContext(audioCtx);
+      stop();
     };
   }, [stream, active, prefersReducedMotion, isPointerCoarse]);
 

@@ -1,6 +1,7 @@
 import { memo, useCallback, useContext } from "react";
 import type { PromptInput } from "@cloudroom/domain";
 import type { ThreadChatMessageReference } from "@cloudroom/plugin-sdk";
+import { useMessageHostReader } from "@/components/plugin/plugin-composer-host";
 import { PublishPagesContext } from "@/components/ui/markdown-link-routing";
 // Imported via top-level path so `vi.mock("./ConversationMessageContent.js")` intercepts cleanly.
 import { ConversationMessageContent } from "../ConversationMessageContent.js";
@@ -35,6 +36,7 @@ const ConversationRowLeaf = memo(function ConversationRowLeaf({
   streaming: boolean;
 }) {
   const ctx = useTimelineRendererStaticContext();
+  const getMessageHost = useMessageHostReader();
   if (row.role === "user" && ctx.inlineMessageEditor?.messageId === row.id) {
     return <InlineEditorHost editor={ctx.inlineMessageEditor} />;
   }
@@ -52,6 +54,7 @@ const ConversationRowLeaf = memo(function ConversationRowLeaf({
     sourceSeqEnd: row.sourceSeqEnd, experimental_messageSeq: row.sourceSeqEnd,
   };
   const slotActions = buildRowPluginMessageActions({
+    getMessageHost,
     slots: ctx.pluginMessageActions, timelineThreadId: ctx.threadId, message: ref, openThreadPanel: ctx.onOpenPluginPanel,
   });
   const consumerActions = ctx.consumerMessageActions.length > 0

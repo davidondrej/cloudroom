@@ -64,6 +64,7 @@ export {
 export {
   buildThreadTimelineFromEvents,
   buildThreadTimelineTurnDetailsFromEvents,
+  showsLiveThinking,
   type ThreadTimelineFromEventsResult,
 } from "./fold.js";
 export type {

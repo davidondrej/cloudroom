@@ -4,6 +4,7 @@ import { createWriteStream, openSync } from "node:fs";
 import {
   access,
   constants,
+  lstat,
   mkdir,
   mkdtemp,
   open,
@@ -12,6 +13,7 @@ import {
   rename,
   rm,
   stat,
+  unlink,
   writeFile,
 } from "node:fs/promises";
 import { connect, type Socket } from "node:net";
@@ -511,6 +513,28 @@ export async function shotToFile(tool: string, args: Record<string, unknown>, sh
   await mkdir(shotsDir, { recursive: true, mode: 0o700 });
   const ext = read.screenshot_format === "jpeg" ? "jpg" : "png";
   target.screenshot_out_file = join(shotsDir, `screenshot-${randomUUID().slice(0, 8)}.${ext}`);
+}
+
+// Local screenshots go in this plugin's data folder, which agent sandboxes can read but not write. In the OS temp
+// folder another thread's agent could replace them, or plant a link that sent the driver's and our writes anywhere
+// (#6145). The OS doesn't empty this folder, so at most once an hour the screenshots older than a day go: only files
+// with our names, and never through a link, the folder's own included (lstat and unlink don't follow one).
+const SHOT_NAME = /^screenshot-[0-9a-f]{8}\.(?:png|jpg)$/;
+const prunedAt = new Map<string, number>();
+export async function screenshotFolder(dataDir: string) {
+  const dir = join(dataDir, "screenshots");
+  const now = Date.now();
+  if (now - (prunedAt.get(dir) ?? 0) < 60 * 60_000) return dir;
+  prunedAt.set(dir, now);
+  if (!(await lstat(dir).catch(() => null))?.isDirectory()) return dir;
+  const names = await readdir(dir).catch(() => []);
+  for (const name of names.filter((name) => SHOT_NAME.test(name))) {
+    const file = join(dir, name);
+    const info = await lstat(file).catch(() => null);
+    if (info?.isFile() && now - info.mtimeMs > 24 * 60 * 60_000)
+      await unlink(file).catch(() => {});
+  }
+  return dir;
 }
 
 const INLINE_SHOT_KEYS = ["screenshot_png_b64", "screenshot_jpeg_b64", "screenshot_jpg_b64"] as const;
@@ -1177,7 +1201,7 @@ export function createHostEntry() {
         const args = withoutFilteredSince(input.tool, { ...input.args });
         delete args.session;
         if (SESSION_TOOLS.has(input.tool)) args.session = input.session;
-        const shotsDir = join(tmpdir(), "cloudroom-computer-use", input.shotsKey);
+        const shotsDir = await screenshotFolder(paths!.dataDir);
         const mac = process.platform === "darwin";
         if (mac) notePixelClicks(input.tool, args);
         if (!input.inline) await shotToFile(input.tool, args, shotsDir);
@@ -1351,5 +1375,10 @@ export function createHostEntry() {
 }
 
 export default process.platform === "win32"
-  ? createWindowsHostEntry({ saveImages, shotToFile, pruneOldVersions })
+  ? createWindowsHostEntry({
+      saveImages,
+      shotToFile,
+      screenshotFolder,
+      pruneOldVersions,
+    })
   : createHostEntry();

@@ -17,7 +17,7 @@ import { defuseInstructions } from "./host-bridge.js";
 import { AGENT_FORK_WAIT, AGENT_FORKS, feature, harnessProfile, isCloudThread, LABEL_FIELDS, LOOP_RUN_SESSION, LOOPS_PLUGIN_ID, publicError, takesNoEffort, WEBSITE_CHILD, type Capabilities, type LabelChange } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { SANDBOX_PREFIX, SandboxAsleep, sandboxThread, type AutomationRun } from "./sandboxes.js";
-import { accessRefusal, ancestorsHold, chatAnswer, directorRefusal, guestMark, handleThreadQueueRequest, isThreadWriteAction, NARROWER_PARENT, OTHER_ENVIRONMENT, pathHolds, reachLookup, searchAnswer, SEARCH_LIMIT, THREAD_MESSAGES, THREAD_REQUEST_MS, THREAD_STOP_REQUEST_MS, tellModeSchema, threadAccessSettingSchema, threadRequestSchema, UNCONFIRMED_ENVIRONMENT, underHolds, type CloudQueueAccess, type ReachLookup, type ThreadRequest } from "./thread-access.js";
+import { accessRefusal, ancestorsHold, chatAnswer, directorRefusal, GUEST_UP, guestMark, handleThreadQueueRequest, isThreadWriteAction, NARROWER_PARENT, OTHER_ENVIRONMENT, pathHolds, reachLookup, searchAnswer, SEARCH_LIMIT, THREAD_MESSAGES, THREAD_REQUEST_MS, THREAD_STOP_REQUEST_MS, tellModeSchema, threadAccessSettingSchema, threadRequestSchema, UNCONFIRMED_ENVIRONMENT, underHolds, type CloudQueueAccess, type ReachLookup, type ThreadRequest } from "./thread-access.js";
 import { binding, command, commands, localTeleports, teleportBlocked, type Binding, type Command } from "./store.js";
 
 export interface ChildrenHooks {
@@ -731,7 +731,7 @@ export class CloudChildren {
   private async outsideRefusal(caller: Binding, action: ThreadRequest["action"], target: Thread | null, look = reachLookup(this.rt, caller)): Promise<string | null> {
     if (action !== "stop" && target && look.sandbox(caller.threadId) && look.sandbox(target.id) === look.sandbox(caller.threadId)) return null;
     // Up its own tree (its parent and the threads under it) needs no Thread access, as on the website. A tell to its
-    // parent always works; a read still needs every key and the Mac, since that parent may hold them (ADR 0342).
+    // parent works at any level; a read still needs every key and the Mac, since that parent may hold them (ADR 0342).
     // A stop is downward-only without Full access; outside threads need Director or Full + full sandbox reach.
     // The user's own Cloud Director thread is also allowed to read and unblock Local threads (ADR 20261201-155723),
     // while still requiring every sandbox key and the Mac (`accessRefusal`).
@@ -739,10 +739,12 @@ export class CloudChildren {
     const isDirector = Boolean(callerThread && callerThread.originPluginId === DIRECTOR_PLUGIN_ID && callerThread.visibility === "hidden" && callerThread.parentThreadId === null);
     const up = callerThread?.parentThreadId;
     const parent = Boolean(up && target?.id === up);
-    // A sibling only while its sandbox is held by their parent's, as on the website (#5045). Only a tell or a read
-    // asks; each sandbox is looked up once per request (`look`), and one the website couldn't answer is unconfirmed.
-    const tree = Boolean(up && target && (action === "tell" || !isThreadWriteAction(action)) && (target.id === up || (target.parentThreadId === up && await pathHolds(look, [target.id, up]).catch(() => false))));
-    if (parent && action === "tell") return null;
+    // A sibling only while its sandbox is held by their parent's and the caller's own, as on the website (#5045, #6267).
+    // Only a tell or a read asks; each sandbox is looked up once per request (`look`), and one the website couldn't
+    // answer is unconfirmed.
+    const tree = Boolean(up && target && (action === "tell" || !isThreadWriteAction(action)) && (target.id === up || (target.parentThreadId === up && await pathHolds(look, [target.id, up]).catch(() => false) && await pathHolds(look, [target.id, caller.threadId]).catch(() => false))));
+    // Nor is a parent on this computer told what a teammate may steer, as with a `parent_tell` (`steeredHome`, #5871).
+    if (parent && action === "tell") return isCloudThread(target!) ? null : guestMark(this.rt, caller.threadId).then((steered) => steered ? GUEST_UP : null, () => accessRefusal("full", action, undefined));
     // Past its parent and the threads under it at any depth (mobile.ts `under`), only threads of its own Cloud
     // environment (ADR 20261201-163000), as on the website: a Local thread (all a search here finds) counts as Default,
     // and a Cloud thread sharing another sandbox as that sandbox's. The Director watches them all.

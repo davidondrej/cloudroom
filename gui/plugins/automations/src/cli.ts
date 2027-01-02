@@ -2332,6 +2332,9 @@ export function registerAutomationCli(args: {
           return { exitCode: 0, stdout: optionalJson(parsed, templates) ?? printTemplates(templates) };
         }
         if (command === "settings") return await runSettingsCommand(bb, parsed);
+        if (command === "update" && boolFlag(parsed, "webhook")) {
+          throw new Error("--webhook works only with loop create.");
+        }
         if (command === "create" || command === "update") {
           await applyPromptFile(bb, parsed, ctx);
         }
@@ -2362,6 +2365,9 @@ export function registerAutomationCli(args: {
           const result = await runCloudCommand(bb, parsed, ctx, wake).finally(forgetCloud);
           await trackScanLoop(true);
           return result;
+        }
+        if ((command === "create" || command === "update") && parsed.flags.has("thread")) {
+          throw new Error("--thread is for Cloud loops. Use --target-thread <id> for a Local loop.");
         }
         // Anyone with a webhook URL runs its loop, so `hook` counts as a run.
         if (savedLimited.includes(command)) {

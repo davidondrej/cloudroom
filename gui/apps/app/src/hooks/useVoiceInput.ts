@@ -68,6 +68,10 @@ interface UseVoiceInputOptions {
   onTranscript: TranscriptDelivery;
   getPromptContext?: () => string | undefined;
   recordingMeta?: VoiceRecordingMeta;
+  /** In seconds. A shorter recording is dropped if the service hears no words in it. */
+  dropEmptyUnder?: number;
+  /** Shows errors itself, instead of a toast in this window. */
+  onError?: (message: string) => void;
 }
 
 /** The recording this composer is capturing right now. */
@@ -147,15 +151,17 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [liveText, setLiveText] = useState<LiveText | null>(null);
 
+  const onTranscriptRef = useLatestRef(options.onTranscript);
+  const onErrorRef = useLatestRef(options.onError);
+
   const showError = useCallback((message: string, recordingId?: number) => {
     // A recording that ends in the background must not flag the composer the user moved to.
     if (recordingId === undefined || shownIdRef.current === recordingId) {
       setState("error");
     }
-    appToast.error("Voice input failed", { description: message });
-  }, []);
-
-  const onTranscriptRef = useLatestRef(options.onTranscript);
+    if (onErrorRef.current) onErrorRef.current(message);
+    else appToast.error("Voice input failed", { description: message });
+  }, [onErrorRef]);
 
   const stopMediaStream = useCallback((target: MediaStream | null) => {
     target?.getTracks().forEach((track) => track.stop());
@@ -269,7 +275,10 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
     if (openingRef.current || (state !== "idle" && state !== "error")) {
       return;
     }
-    if (micRecorder?.state === "recording") return;
+    if (micRecorder?.state === "recording") {
+      onErrorRef.current?.("Cloudroom is already recording");
+      return;
+    }
 
     const promptContext = options.getPromptContext?.();
     const opening = {};
@@ -283,7 +292,9 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
       const microphone = navigator.mediaDevices.getUserMedia(
         buildAudioInputConstraints(preferredAudioInputDeviceId),
       );
+      let hasLiveWords = false;
       stopLiveVoice = startLiveVoice(microphone, promptContext, (text) => {
+        hasLiveWords ||= /\S/.test(text.settled + text.changing);
         if (shownIdRef.current === recordingId) setLiveText(text);
       });
       mediaStream = await microphone;
@@ -395,6 +406,9 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
           scope: recordingMeta?.draftScope ?? HOME_VOICE_TARGET.draftScope,
           promptContext,
           submit: recording.submit,
+          // Live words can still come in after the recording stopped.
+          dropIfEmpty: () =>
+            !hasLiveWords && seconds < (options.dropEmptyUnder ?? 0),
           deliver: (text, how) =>
             recording.deliver(text, { ...how, isShown, finish }),
         };
@@ -455,6 +469,7 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
     }
   }, [
     isSupported,
+    onErrorRef,
     onTranscriptRef,
     options,
     unsupportedReason,
@@ -519,6 +534,8 @@ export function useVoiceInput(options: UseVoiceInputOptions) {
     unsupportedReason,
     stream,
     liveText,
+    /** This composer's latest recording. */
+    getRecordingId: () => shownIdRef.current,
     isRecording: state === "recording",
     isProcessing: state === "transcribing",
     isListening: state === "recording" || state === "transcribing",

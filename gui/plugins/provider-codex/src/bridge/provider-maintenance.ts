@@ -40,7 +40,7 @@ const CODEX_PACKAGE_NAME = "@openai/codex";
 const POSIX_INSTALL_SCRIPT = `curl -fsSL ${CURL_HTTPS_ONLY} https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh`;
 
 // Windows has no sh and often no Node (#475); preserve user Path registry type around install.ps1.
-const WINDOWS_INSTALL_DISPLAY = `${POWERSHELL_TLS12} $env:CODEX_NON_INTERACTIVE='1'; irm https://chatgpt.com/codex/install.ps1 | iex`;
+const WINDOWS_INSTALL_DISPLAY = `${POWERSHELL_TLS12} $ProgressPreference = 'SilentlyContinue'; $env:CODEX_NON_INTERACTIVE='1'; irm https://chatgpt.com/codex/install.ps1 | iex`;
 
 const WINDOWS_SAFE_INSTALL_SCRIPT = [
   "$k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')",

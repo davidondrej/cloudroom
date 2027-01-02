@@ -124,6 +124,7 @@ import {
 import { NotificationBuffer } from "../lib/notification-buffer.js";
 import {
   discardHeldChildThreadReport,
+  queueChildThreadListNotice,
   queueChildThreadTurnNotificationBestEffort,
   releaseHeldChildThreadReport,
 } from "./child-thread-notifications.js";
@@ -922,15 +923,49 @@ function settleThreadCommandFailure(
   if (hasExpectedTurnCompletedEvent(args.deps, args.command)) {
     return { postCommitActions: modelRefresh };
   }
+  // A refused mode switch leaves the turn running. A thread_command_failed
+  // event would also suppress the parent's notice if that turn later fails.
+  const modeRejected =
+    args.command.type === "turn.submit" &&
+    args.report.errorCode === "steer_mode_rejected";
+  const message = modeRejected
+    ? "Your message was not sent. The agent can't change modes during a turn."
+    : `Command ${args.report.type} failed`;
   appendSystemErrorEventInTransaction(args.deps, {
     threadId: thread.id,
     environmentId: thread.environmentId,
-    code: "thread_command_failed",
+    code: modeRejected ? args.report.errorCode : "thread_command_failed",
     cause: args.report.errorCode,
-    message: `Command ${args.report.type} failed`,
+    message,
     detail: errorMessage,
     scope: getThreadFailureCommandErrorScope(args.command),
   });
+  if (modeRejected) {
+    if (
+      isParentNotifiableChildThread(thread) &&
+      thread.archivedAt === null &&
+      !(thread.visibility === "hidden" &&
+        getThread(args.deps.db, thread.parentThreadId)?.visibility === "visible") &&
+      hasStoredEvent(
+        args.deps.db,
+        eq(events.threadId, thread.id),
+        eq(events.type, "client/turn/requested"),
+        sql`json_extract(${events.data}, '$.requestId') = ${args.command.requestId}`,
+        sql`json_extract(${events.data}, '$.senderThreadId') = ${thread.parentThreadId}`,
+      )
+    ) {
+      postCommitActions.push({
+        run: (deps) =>
+          queueChildThreadListNotice(
+            deps,
+            thread.parentThreadId,
+            [{ child: thread, text: " could not switch modes during its turn." }],
+            "Your message was not sent. Send it again after the turn ends.",
+          ),
+      });
+    }
+    return { postCommitActions };
+  }
   // Stop ended the send: the notice says the message was not sent, and the Stop settles the thread, not a failure.
   if (args.report.errorCode === "stopped_before_send") {
     return { postCommitActions };

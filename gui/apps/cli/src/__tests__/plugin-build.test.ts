@@ -356,6 +356,28 @@ describe("buildPluginApp", () => {
     expect(result.jsPath).toBe(join(root, "dist", "app.js"));
   });
 
+  it("scans plugin sources under an ignored parent but still skips dist", async () => {
+    await writeFile(join(root, ".gitignore"), "*\n");
+    const dir = join(root, "plugin [test]");
+    await scaffoldPlugin({
+      targetDir: dir,
+      packageName: "bb-plugin-scaffolded",
+      roomVersion: TEST_ROOM_VERSION,
+    });
+    await linkScaffoldDeps(dir, ["@hugeicons/core-free-icons"]);
+    await mkdir(join(dir, "dist"));
+    await writeFile(join(dir, "dist", "old.js"), '"line-clamp-6"');
+
+    const { cssPath } = await buildPluginApp(
+      dir,
+      TEST_ROOM_VERSION,
+      await testToolchain(),
+    );
+    const css = await readFile(cssPath, "utf8");
+    expect(css).toContain(".rounded-md");
+    expect(css).not.toContain(".line-clamp-6");
+  });
+
   it("builds the `room-cli plugin new` scaffold end to end", async () => {
     const targetDir = join(root, "bb-plugin-scaffolded");
     await scaffoldPlugin({

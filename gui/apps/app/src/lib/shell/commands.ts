@@ -70,6 +70,7 @@ thread.lastPinned | Last pinned thread | Open the bottom thread in the Pinned se
       ...commands(`
 - palette.open | Open quick palette | Search and run Cloudroom commands from the keyboard.
 window.new | New window | Open another Cloudroom desktop window.
+- talkBar.open | Talk from any app | Hold to talk to your Director, or double-tap to talk hands-free. Enter changes where it goes (Shift while you hold Ctrl + Win).
 app.back | Back to app | Return from Settings, Plugins, or Skills to the app.
 history.back | Go back | Return to the previous screen, usually your last thread.
 history.forward | Go forward | Go forward to the screen you just left.

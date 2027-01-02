@@ -1,6 +1,7 @@
 import { lazy } from "react";
 import { viewingOtherMac } from "@/cloud/mac-connection";
 import { isPhoneRelay } from "@/cloud/phone-relay";
+import { getRoomDesktopInfo } from "@/lib/room-desktop";
 import { OptionalLazy } from "./AppErrorBoundary";
 import { ActivationChecklist } from "./ActivationChecklist";
 import { CallTicket } from "./CallTicket";
@@ -31,8 +32,12 @@ import { ProviderLoginListener } from "./settings/ProviderLoginButton";
 import { SharedThreadOpener } from "./SharedThreadOpener";
 import { StarPrompt } from "./StarPrompt";
 import { StrikeWarning } from "./StrikeWarning";
+import { TalkCard } from "./TalkCard";
 import { Wrapped } from "./Wrapped";
 
+const LazyTalkBar = lazy(() =>
+  import("./TalkBar").then((m) => ({ default: m.TalkBar })),
+);
 const LazyOnboarding = lazy(() =>
   import("./Onboarding").then((m) => ({ default: m.Onboarding })),
 );
@@ -81,6 +86,14 @@ export function AppOverlays() {
           <StarPrompt />
           <ReleaseNotesCard />
           <SharedThreadOpener />
+          {getRoomDesktopInfo()?.talkBar ? (
+            <>
+              <OptionalLazy>
+                <LazyTalkBar />
+              </OptionalLazy>
+              <TalkCard />
+            </>
+          ) : null}
         </>
       ) : null}
       <CreditsExplainer />

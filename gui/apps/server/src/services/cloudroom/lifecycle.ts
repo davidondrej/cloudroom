@@ -83,7 +83,8 @@ export class CloudLifecycle {
       const deferred = last && this.rt.archiveDeferred(sandbox);
       const session = saved.sessionId;
       if ((!last || deferred) && session) {
-        const stop = randomUUID(), sleep = randomUUID();
+        // Core distinguishes this follow-up to /archive from a user's Stop after restore.
+        const stop = `archive_${randomUUID()}`, sleep = randomUUID();
         this.hooks.enqueue(threadId, stop, "stop", { archivedAt });
         this.hooks.enqueue(threadId, sleep, "sleep", { archivedAt });
         // Let the synchronous family archive finish first. Individual stop retries never hold up the whole sandbox.

@@ -14,6 +14,7 @@ import { classifyPiErrorDetail } from "./delta-error-classifier.js";
 import {
   buildUnhandledForRaw,
   translateAgentEndEvent,
+  translateAssistantMessageEndEvent,
   translateCompactionEndEvent,
   translateCompactionStartEvent,
   translateCustomBoundaryEvent,
@@ -49,7 +50,10 @@ interface PerThreadDeltaState {
 class ThreadDeltaStateStore implements DeltaThreadStore {
   private readonly records = new Map<string, PerThreadDeltaState>();
 
-  constructor(readonly resolveContextWindow: PiModelContextWindowResolver) {}
+  constructor(
+    readonly resolveContextWindow: PiModelContextWindowResolver,
+    readonly closeTextBeforeTools: boolean,
+  ) {}
 
   resetThread(threadId: string): void {
     this.records.delete(threadId);
@@ -230,8 +234,11 @@ function translateEnvelopeOrSdk(
     case "agent_start":
       return [{ kind: "turn.open" }];
     case "message_start":
-    case "message_end":
       return translateCustomBoundaryEvent(event, context);
+    case "message_end":
+      return store.closeTextBeforeTools
+        ? translateAssistantMessageEndEvent(event, context)
+        : translateCustomBoundaryEvent(event, context);
     case "compaction_start":
       return translateCompactionStartEvent(store, event, context);
     case "compaction_end":
@@ -253,8 +260,12 @@ function translateEnvelopeOrSdk(
 
 export function createPiDeltaTranslator(options: {
   resolveModelContextWindow: PiModelContextWindowResolver;
+  closeTextBeforeTools?: boolean;
 }) {
-  const store = new ThreadDeltaStateStore(options.resolveModelContextWindow);
+  const store = new ThreadDeltaStateStore(
+    options.resolveModelContextWindow,
+    options.closeTextBeforeTools ?? false,
+  );
 
   function translate(
     event: unknown,

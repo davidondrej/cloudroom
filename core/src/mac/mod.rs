@@ -49,6 +49,9 @@ const LIMIT: usize = 16 * 1024 * 1024;
 const BODY: usize = 5 * LIMIT;
 /// A connected helper must confirm each job quickly; a sleeping Mac must not hang agents.
 const ACK: Duration = Duration::from_secs(10);
+/// A confirmed command this long without a result says so once on stderr, and is checked with its helper that often:
+/// one that no longer holds it will never send its result (#382). One that doesn't answer keeps waiting, as before.
+const CHECK: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 /// Older helpers get a job's stdin inside the job event, before they can confirm it, so big inputs (`push`) get extra
 /// time at this many hex bytes per second, a slow link's speed (feedback #386). Newer helpers download it after (#576).
 const SLOW_LINK: usize = 32 * 1024;
@@ -87,6 +90,13 @@ fn titled(os: Option<&str>) -> (&'static str, &'static str) {
 }
 /// The Mac's helper process restarted while running this command, so its result never arrives (#569).
 const LOST: &str = "The Mac app restarted while this command was running, so its output is lost. It may have finished: check its effects before running it again.";
+/// The helper no longer holds a command it confirmed, and its result never came (`Mac::check`, #382).
+fn gone(os: Option<&str>) -> String {
+    format!(
+        "The {} no longer runs this command, but its result never reached this sandbox, so its output is lost. It may have run, fully or in part: check its effects before running it again.",
+        noun(os)
+    )
+}
 /// Core keeps jobs in memory, so a Core restart (update, crash, sandbox wake) forgets them (#1952).
 const RESTARTED: &str = "Cloudroom restarted in this sandbox after this command started, so its result is lost. It may have run, fully or in part: check its effects before running it again.";
 /// The helper connection changed while this command waited for it to confirm the command.
@@ -127,6 +137,9 @@ pub struct Run {
     /// Set once the computer takes the command (`away::show_wait`).
     #[serde(skip)]
     taken: Notify,
+    /// The room-cli process that asked, so its `/card` checks get its own command's progress (#382).
+    #[serde(skip)]
+    pid: Option<i32>,
 }
 /// What a `push` copies, for the Mac helper's own unpack: the item's `name`, its place as typed (`to`), and the Mac
 /// temp folder holding a copy over 16 MiB (`staged`), whose SHA-256 is the job's input. The helper places only that
@@ -153,6 +166,8 @@ pub struct Report {
     /// A `part` report's position in its stream's hex text. Some sandbox proxies drop requests over about 8 MB,
     /// so the helper sends large output in parts before a final `done` report (`upload_parts`).
     offset: Option<usize>,
+    /// A `pong` to a check that asked about jobs: those the helper still holds. Older helpers send none (#382).
+    jobs: Option<Vec<String>>,
 }
 #[derive(Deserialize)]
 pub struct Device {
@@ -192,6 +207,9 @@ struct Job {
     /// The helper process that took the job; its replacement marks the job lost.
     boot: Option<String>,
     acked: bool,
+    /// When the helper confirmed it, and the room-cli process still waiting for it (`progress`, #382).
+    picked: Option<Instant>,
+    pid: Option<i32>,
     result: Option<Value>,
     at: Instant,
     /// Hex output received in parts so far: stdout, stderr.
@@ -228,9 +246,10 @@ struct DeviceState {
     stream: Option<StreamConn>,
     /// When its current stream missed a command and was asked to reconnect. Ends with that stream or a confirmed command.
     missed: Option<Instant>,
-    /// Why its helper refused this sandbox's last command because its check with the website failed, as its last pong
-    /// said (#5682). Older helpers say nothing.
-    refused: Option<String>,
+    /// How long its last command waited to be picked up, and when, for `mac status` (#382).
+    pickup: Option<(Duration, Instant)>,
+    /// Each pending status ping keeps its own answer. A late reply to another ping must not overwrite it (#5682).
+    pings: BTreeMap<String, Option<Probe>>,
 }
 
 pub struct Mac {
@@ -400,7 +419,8 @@ impl Mac {
                 standby,
                 stream: None,
                 missed: None,
-                refused: None,
+                pickup: None,
+                pings: BTreeMap::new(),
             });
         entry.computer = computer;
         while devices.len() > 32 {
@@ -475,28 +495,37 @@ impl Mac {
         }
     }
     /// Sends a zero-side-effect probe over `device`'s open SSE stream and waits up to `timeout` for a real answer.
-    /// Older helpers without standby SSE (no open stream) stay eligible while `seen` is fresh.
-    pub(super) async fn probe(&self, device: &str, timeout: Duration) -> bool {
+    /// Older helpers without standby SSE (no open stream) stay eligible while `seen` is fresh. `recheck` (`mac status`)
+    /// lets a newer helper first ask the website again about a failed check it holds (#5682); older ones ignore it. Only
+    /// the answer to that ping counts then.
+    async fn probe(&self, device: &str, timeout: Duration, recheck: bool) -> Option<Probe> {
         let mut changed = self.changed.subscribe();
+        let id = self.job_id();
         let (generation, events, ping, fetch, stale) = {
-            let devices = self.devices.lock().unwrap();
-            let Some(d) = devices.get(device) else {
-                return false;
-            };
+            let mut devices = self.devices.lock().unwrap();
+            let d = devices.get_mut(device)?;
             match &d.stream {
-                Some(s) => (s.generation, s.events.clone(), s.ping, s.fetch, s.stale),
-                None => return !d.standby && d.seen.elapsed() < pick::ONLINE,
+                Some(s) => {
+                    if recheck && s.ping {
+                        d.pings.insert(id.clone(), None);
+                    }
+                    (s.generation, s.events.clone(), s.ping, s.fetch, s.stale)
+                }
+                None => {
+                    return (!d.standby && d.seen.elapsed() < pick::ONLINE)
+                        .then_some(Probe::Answered);
+                }
             }
         };
         if !ping && !fetch {
-            return !stale;
+            return (!stale).then_some(Probe::Answered);
         }
         let asked = Instant::now();
-        let id = self.job_id();
+        let own = (recheck && ping).then(|| StatusPing(self, device, &id));
         let event = if ping {
             Event::default()
                 .event("ping")
-                .data(json!({"id": id}).to_string())
+                .data(json!({"id": id, "recheck": recheck}).to_string())
         } else {
             Event::default()
                 .event("job")
@@ -507,21 +536,28 @@ impl Mac {
         let deadline = asked + timeout;
         loop {
             {
-                let devices = self.devices.lock().unwrap();
-                let Some(d) = devices.get(device) else {
-                    return false;
-                };
-                if d.answered.is_some_and(|at| at >= asked) {
-                    return true;
+                let mut devices = self.devices.lock().unwrap();
+                let d = devices.get_mut(device)?;
+                let answered = d.answered.is_some_and(|at| at >= asked);
+                if own.is_some() {
+                    if let Some(reply) = d.pings.get_mut(&id)?.take() {
+                        return Some(reply);
+                    }
+                } else if answered {
+                    return Some(Probe::Answered);
                 }
                 let same = d
                     .stream
                     .as_ref()
                     .is_some_and(|s| s.generation == generation);
                 if !sent || !same || Instant::now() >= deadline {
+                    // It answered something else: still connected, so its stream stays as it is.
+                    if sent && answered && same {
+                        return Some(Probe::Late);
+                    }
                     drop(devices);
                     self.unanswered(device, generation);
-                    return false;
+                    return None;
                 }
             }
             tokio::select! {
@@ -557,15 +593,68 @@ impl Mac {
             ago(at)
         ))
     }
-    /// Why `mac status` doesn't say connected though `device` answers checks: its helper couldn't check this sandbox with
-    /// the website at the last command (#5682). Only a text: the next command checks again.
-    fn refused_why(&self, device: &str) -> Option<String> {
+    /// Every `CHECK` without a result (`due`), asks the helper behind `device`'s stream `generation`, which confirmed job
+    /// `id` at `picked`, whether it still holds it, and `report` ends one it doesn't (#382). Only a helper that answers
+    /// `ping`, and never in more than half its stream, so jobs, stops and `pair` always find room.
+    fn check(
+        &self,
+        device: &str,
+        (generation, id, picked): (u64, &str, Instant),
+        due: &mut Option<Instant>,
+    ) {
+        let now = Instant::now();
+        if now < *due.get_or_insert(picked + CHECK) {
+            return;
+        }
+        *due = Some(now + CHECK);
+        let devices = self.devices.lock().unwrap();
+        if let Some(s) = (devices.get(device).and_then(|d| d.stream.as_ref())).filter(|s| {
+            s.generation == generation
+                && s.ping
+                && s.events.capacity() > s.events.max_capacity() / 2
+        }) {
+            let ping = json!({"id": id, "jobs": [id]}).to_string();
+            let _ = (s.events).try_send(Ok(Event::default().event("ping").data(ping)));
+        }
+    }
+    /// What room-cli process `pid` says once about its command that has had no result for `CHECK` (#382): when the
+    /// computer picked it up, or that it hasn't yet, with its job ID. Only that: it may still wait for approval there.
+    pub(super) fn progress(&self, pid: Option<i32>) -> Option<String> {
+        let (id, device, picked, at) = {
+            let jobs = self.jobs.lock().unwrap();
+            let (id, job) =
+                (jobs.iter()).find(|(_, j)| pid.is_some() && j.pid == pid && j.result.is_none())?;
+            (id.clone(), job.device.clone(), job.picked, job.at)
+        };
+        let since = picked.unwrap_or(at);
+        if since.elapsed() < CHECK {
+            return None;
+        }
+        let (name, os) = (self.name_of(&device), self.os_of(&device));
+        let computer = match name {
+            Some(name) => format!("{} \"{name}\"", noun(os.as_deref())),
+            None => noun(os.as_deref()).to_owned(),
+        };
+        let clock = clock(since);
+        Some(match picked {
+            Some(_) => format!(
+                "The {computer} picked up this command at {clock} UTC (job {id}). Waiting for its result (it may first need the user's approval there); stopping this command asks it to stop there too."
+            ),
+            None => format!(
+                "Sent to the {computer} at {clock} UTC (job {id}), which hasn't picked it up yet."
+            ),
+        })
+    }
+    /// `mac status`'s note when `device`'s last command waited a while to be picked up, like a busy or slow computer (#382).
+    fn slow(&self, device: &str) -> Option<String> {
         let devices = self.devices.lock().unwrap();
         let d = devices.get(device)?;
-        let why = d.refused.as_deref()?;
+        let (waited, at) = d.pickup.filter(|(waited, _)| *waited >= away::SLOW)?;
         Some(format!(
-            "{} connected, but it refused the last command: {why}",
-            titled(d.os.as_deref()).0
+            "The last command waited {} s for the {} to pick it up, {} ago.",
+            waited.as_secs(),
+            noun(d.os.as_deref()),
+            ago(at)
         ))
     }
     /// This exact stream left a job or probe unanswered: a paired one goes stale, a standby one is dropped.
@@ -801,6 +890,14 @@ fn ago(at: Instant) -> String {
     }
 }
 
+/// `at`'s time of day in UTC.
+fn clock(at: Instant) -> String {
+    let now = std::time::SystemTime::now().checked_sub(at.elapsed());
+    let unix = now.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    let day = unix.unwrap_or_default().as_secs() % 86_400;
+    format!("{:02}:{:02}:{:02}", day / 3600, day / 60 % 60, day % 60)
+}
+
 fn computer_name(name: &str) -> bool {
     !name.is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control)
 }
@@ -867,14 +964,19 @@ fn validate(run: &Run) -> Result<Vec<u8>> {
     unhex(&run.stdin).ok_or(conflict("stdin must be hex"))
 }
 
-/// Cancels the Mac command when its waiting agent disappears, for example after Stop.
+/// Cancels the Mac command when its waiting agent disappears, for example after Stop. Either way its room-cli no longer
+/// waits for it, so `/card` stops reporting its progress (#382).
 struct Cancel {
+    m: Arc<Manager>,
     id: String,
     events: Events,
     armed: bool,
 }
 impl Drop for Cancel {
     fn drop(&mut self) {
+        if let Some(job) = self.m.mac.jobs.lock().unwrap().get_mut(&self.id) {
+            job.pid = None;
+        }
         if self.armed {
             let data = json!({"id":self.id}).to_string();
             let _ = self
@@ -886,6 +988,25 @@ impl Drop for Cancel {
 
 /// How long a finished Mac command still counts as waiting: the gap before a big copy's next piece, retries included.
 const GRACE: Duration = Duration::from_secs(5);
+
+#[derive(Debug, PartialEq)]
+enum Probe {
+    Answered,
+    Refused(String),
+    /// The computer answered other requests, but not this ping in time.
+    Late,
+}
+
+/// Remove the pending ping on completion, timeout or cancellation.
+struct StatusPing<'a>(&'a Mac, &'a str, &'a str);
+impl Drop for StatusPing<'_> {
+    fn drop(&mut self) {
+        if let Some(d) = self.0.devices.lock().unwrap().get_mut(self.1) {
+            d.pings.remove(self.2);
+        }
+    }
+}
+
 /// Counts one command as waiting on the Mac until its `mac run` returns: done, refused, disconnected, or stopped.
 struct Waiting<'a>(&'a Mac);
 impl<'a> Waiting<'a> {
@@ -1061,14 +1182,30 @@ async fn report(
     if let Some(d) = m.mac.devices.lock().unwrap().get_mut(&input.device)
         && let Some(s) = d.stream.as_mut()
     {
-        if pong {
-            d.refused = refused.map(|why| why.chars().take(1000).collect());
+        if pong && let Some(reply) = d.pings.get_mut(&id) {
+            *reply = Some(match refused {
+                Some(why) => Probe::Refused(why.chars().take(1000).collect()),
+                None => Probe::Answered,
+            });
         }
         s.stale = false;
         d.answered = Some(Instant::now());
         m.mac.touch();
     }
     if pong {
+        // A check on a confirmed command (`Mac::check`): a helper that no longer holds it will never send its result.
+        if input.jobs.is_some_and(|held| !held.contains(&id)) {
+            let os = m.mac.os_of(&input.device);
+            let mut jobs = m.mac.jobs.lock().unwrap();
+            if let Some(job) = (jobs.get_mut(&id))
+                .filter(|j| j.device == input.device && j.acked && j.result.is_none())
+            {
+                job.result = Some(json!({"state":"lost","message":gone(os.as_deref())}));
+                (job.stdin, job.at) = (Bytes::new(), Instant::now());
+                drop(jobs);
+                m.mac.touch();
+            }
+        }
         return Ok(Json(json!({"accepted":true})));
     }
     let mut jobs = m.mac.jobs.lock().unwrap();
@@ -1084,6 +1221,8 @@ async fn report(
         return Err(conflict("Invalid Mac job report"));
     }
     let taken = !job.acked;
+    // How long it waited to be picked up: `job.at` is still when it was sent.
+    let waited = taken.then(|| job.at.elapsed());
     match (input.state.as_str(), input.offset) {
         ("running", None) => job.acked = true,
         ("part", Some(offset)) => {
@@ -1114,10 +1253,15 @@ async fn report(
         }
         _ => return Err(conflict("Invalid Mac job report")),
     }
+    if taken {
+        job.picked = Some(Instant::now());
+    }
     drop(jobs);
-    // It took a command from its stream: `mac status` no longer says it didn't.
-    if taken && let Some(d) = m.mac.devices.lock().unwrap().get_mut(&input.device) {
-        d.missed = None;
+    // It took a command from its stream: `mac status` no longer says it didn't, and says if it was slow (#382).
+    if let Some(waited) = waited
+        && let Some(d) = m.mac.devices.lock().unwrap().get_mut(&input.device)
+    {
+        (d.missed, d.pickup) = (None, Some((waited, Instant::now())));
     }
     m.mac.touch();
     Ok(Json(json!({"accepted":true})))
@@ -1310,9 +1454,11 @@ async fn dispatch_job(
         jobs.insert(
             id.clone(),
             Job {
-                device,
+                device: device.clone(),
                 boot,
                 acked: false,
+                picked: None,
+                pid: run.pid,
                 result: None,
                 at: Instant::now(),
                 parts: Default::default(),
@@ -1337,16 +1483,20 @@ async fn dispatch_job(
     // A helper that stopped reading fills its stream: past the pickup window the job is never sent, so it never runs,
     // and it ends below as unanswered instead of waiting for the dead connection to drop (#382).
     let job = Ok(Event::default().event("job").data(data));
-    let sent = events.send_timeout(job, ACK).await;
+    // From here on, so its room-cli's progress mark ends on every path (`Cancel`).
+    let mut cancel = Cancel {
+        m: m.clone(),
+        id: id.clone(),
+        events,
+        armed: false,
+    };
+    let sent = cancel.events.send_timeout(job, ACK).await;
     if let Err(mpsc::error::SendTimeoutError::Closed(_)) = sent {
         mac.jobs.lock().unwrap().remove(&id);
         return Err(refused(m, started));
     }
-    let mut cancel = Cancel {
-        id: id.clone(),
-        events,
-        armed: true,
-    };
+    cancel.armed = true;
+    let mut due = None;
     let slow = if fetch {
         0
     } else {
@@ -1359,6 +1509,7 @@ async fn dispatch_job(
     };
     loop {
         let connected = mac.connected(generation);
+        let mut picked = None;
         let gave_up = {
             let mut jobs = mac.jobs.lock().unwrap();
             let job = jobs.get(&id).ok_or_else(|| refused(m, started))?;
@@ -1389,6 +1540,7 @@ async fn dispatch_job(
                     None,
                 ));
             } else {
+                picked = job.picked;
                 None
             }
         };
@@ -1405,6 +1557,9 @@ async fn dispatch_job(
             })
             .await);
         }
+        if let Some(picked) = picked {
+            mac.check(&device, (generation, &id, picked), &mut due);
+        }
         tokio::select! {
             _ = changed.changed() => {},
             _ = tokio::time::sleep(Duration::from_secs(1)) => {},
@@ -1415,10 +1570,11 @@ async fn dispatch_job(
 async fn local_run(
     State(m): State<Arc<Manager>>,
     ConnectInfo(peer): ConnectInfo<Peer>,
-    Json(run): Json<Run>,
+    Json(mut run): Json<Run>,
 ) -> Result<Json<Value>> {
     local_auth(&m, peer)?;
     let stdin = validate(&run)?;
+    run.pid = peer.1;
     let started = Instant::now();
     let mac = &m.mac;
     // Counted from before the wait for the Mac, under the drain's lock: a drain that begins later sees it, and a sandbox
@@ -1523,16 +1679,22 @@ async fn local_status(
             Ok(wait) => {
                 let device = attach(&m, mac.until(Instant::now(), wait)).await;
                 let device = device.map(|(_, device, ..)| device);
-                let connected = match &device {
-                    Some(device) => mac.probe(device, ACK).await,
-                    None => false,
+                let answer = match &device {
+                    Some(device) => mac.probe(device, ACK, true).await,
+                    None => None,
                 };
                 *name.lock().unwrap() = current(&m).and_then(|d| pick::name(&m, &d));
-                if connected {
+                if let Some(reply) = answer {
                     // An answer to a check, after a command it didn't pick up (#4371) or refused at its check with the
-                    // website (#5682): say so, and don't wait.
-                    let why =
-                        device.and_then(|d| mac.missed_why(&d).or_else(|| mac.refused_why(&d)));
+                    // website (#5682), or answers only to other things in time (#5682): say so, and don't wait.
+                    let why = device.and_then(|d| mac.missed_why(&d).or_else(|| {
+                        let title = titled(mac.os_of(&d).as_deref()).0;
+                        match reply {
+                            Probe::Answered => None,
+                            Probe::Refused(why) => Some(format!("{title} connected, but it refused the last command: {why}")),
+                            Probe::Late => Some(format!("{title} connected, but it didn't answer this check in time. Try `room-cli mac status` again.")),
+                        }
+                    }));
                     return match why {
                         Some(why) => Err(Failure(StatusCode::CONFLICT, naming(&m, why))),
                         None => Ok(()),
@@ -1553,6 +1715,9 @@ async fn local_status(
     let current = current(&m);
     if let Some(os) = current.as_ref().and_then(|d| mac.os_of(d)) {
         status["os"] = json!(os);
+    }
+    if let Some(slow) = current.as_ref().and_then(|d| mac.slow(d)) {
+        status["slow"] = json!(slow);
     }
     if let Some(computers) = pick::others(&m, current.as_deref()) {
         status["computers"] = json!(computers);
@@ -1879,14 +2044,38 @@ pub(crate) async fn send_job(socket: &str, body: Value) -> io::Result<Value> {
     request(socket, "POST", "/jobs", Some(body)).await
 }
 
-/// Report a waiting card once on stderr. Long commands stop checking after three minutes (#4739).
+/// A computer command's room-cli said once that its computer picked it up (`show_card`); later copy pieces don't.
+static RUNNING: AtomicBool = AtomicBool::new(false);
+/// How often room-cli asks Core for a card, or whether its computer command runs (`show_card`).
+const CARD: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 5000 });
+/// Report a waiting card once on stderr. Long commands stop checking after three minutes (#4739). A computer command
+/// also says once, per room-cli run, that its computer picked it up and its job ID (#382), so it keeps checking until
+/// then, also after a pick card's 5 minutes; no card can follow that. Older Cores never say it.
 async fn show_card(socket: &str, field: &str) {
-    for _ in 0..36 {
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        let card = request_within(socket, "GET", "/card", None, Some(QUICK)).await;
-        if let Some(line) = card.ok().as_ref().and_then(|c| c[field].as_str()) {
-            use std::io::Write;
+    use std::io::Write;
+    let (mut card, mut running) = (true, field == "line" && !RUNNING.load(Ordering::Relaxed));
+    for asked in 0.. {
+        if asked >= 36 && !running {
+            break;
+        }
+        tokio::time::sleep(CARD).await;
+        let Ok(reply) = request_within(socket, "GET", "/card", None, Some(QUICK)).await else {
+            // A Core without `/card` never says it runs: 3 minutes, as for a card.
+            running &= asked + 1 < 36;
+            continue;
+        };
+        running &= reply.get("running").is_some();
+        if let Some(line) = reply[field].as_str().filter(|_| card) {
             let _ = writeln!(io::stderr(), "{line}");
+            card = false;
+        }
+        if let Some(line) = reply["running"].as_str().filter(|_| running) {
+            if !RUNNING.swap(true, Ordering::Relaxed) {
+                let _ = writeln!(io::stderr(), "{line}");
+            }
+            break;
+        }
+        if !card && !running {
             break;
         }
     }
@@ -2703,18 +2892,29 @@ mod tests {
             stale: false,
         });
         // It answers every ping, but takes commands only once `takes` is set. Its pongs say why its last check with the
-        // website failed, while `refusing` holds one (#5682).
-        let (helper, takes, pairs, refusing) = (
+        // website failed, while `refusing` holds one (#5682), and `rechecks` counts the pings that may ask again. Those it
+        // answers 300 ms late, after a command it picked up meanwhile, as when it asks the website first.
+        let (helper, takes, pairs, refusing, rechecks) = (
             m.clone(),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicUsize::new(0)),
             Arc::new(Mutex::new(String::new())),
+            Arc::new(AtomicUsize::new(0)),
         );
-        let (taking, paired, refuses) = (takes.clone(), pairs.clone(), refusing.clone());
+        let (taking, paired, refuses, asks) = (
+            takes.clone(),
+            pairs.clone(),
+            refusing.clone(),
+            rechecks.clone(),
+        );
         tokio::spawn(async move {
             while let Some(Ok(event)) = got.recv().await {
                 let event = format!("{event:?}");
-                let mut answers = vec![("ping".to_owned(), "pong")];
+                let mut answers = vec![(ping_id(&event), "pong")];
+                let late = event.contains(r#"\"recheck\":true"#);
+                if late {
+                    asks.fetch_add(1, Ordering::Relaxed);
+                }
                 if event.contains("event: pair") {
                     paired.fetch_add(1, Ordering::Relaxed);
                 } else if event.contains("event: job") && taking.load(Ordering::Relaxed) {
@@ -2736,6 +2936,22 @@ mod tests {
                         )
                         .unwrap(),
                     );
+                    if late && state == "pong" {
+                        let other = json!({"device":"a".repeat(32),"state":"running"});
+                        let other = Json(serde_json::from_value(other).unwrap());
+                        let _ =
+                            report(State(helper.clone()), RoutePath("other".into()), other).await;
+                        let helper = helper.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            let _ = report(State(helper.clone()), RoutePath(id), input).await;
+                            // An older ping's clean answer arrives before status reads its own refusal.
+                            let old = json!({"device":"a".repeat(32),"state":"pong"});
+                            let old = Json(serde_json::from_value(old).unwrap());
+                            let _ = report(State(helper), RoutePath("old".into()), old).await;
+                        });
+                        continue;
+                    }
                     let _ = report(State(helper.clone()), RoutePath(id), input).await;
                 }
             }
@@ -2758,13 +2974,39 @@ mod tests {
         takes.store(true, Ordering::Relaxed);
         assert_eq!(ran(&m).await.unwrap(), a);
         assert_eq!(status(&m).await["connected"], true);
-        // #5682: it refused the last command at its check with the website, so status says so until a check passes.
+        // #382: a pickup that took a while shows too, so slow pickups can be seen before they become misses.
+        assert!(status(&m).await["slow"].is_null());
+        m.mac.devices.lock().unwrap().get_mut(&a).unwrap().pickup =
+            Some((Duration::from_secs(6), Instant::now()));
+        let slow = status(&m).await;
+        assert_eq!(slow["connected"], true);
+        assert_eq!(
+            slow["slow"],
+            "The last command waited 6 s for the computer to pick it up, less than a minute ago."
+        );
+        // #5682: it refused the last command at its check with the website, so status says so until a check passes. Its
+        // check lets it ask the website again first.
         *refusing.lock().unwrap() = "Cloudroom did not confirm access in time.".into();
+        let before = rechecks.load(Ordering::Relaxed);
         let refused = status(&m).await;
+        assert!(rechecks.load(Ordering::Relaxed) > before);
         assert_eq!(refused["connected"], false);
         assert!(refused["reason"].as_str().unwrap().starts_with(
             "Computer connected, but it refused the last command: Cloudroom did not confirm access"
         ));
+        // Its own answer came too late, after another one: connected to Core, so its stream stays usable.
+        assert_eq!(
+            m.mac.probe(&a, Duration::from_millis(100), true).await,
+            Some(Probe::Late)
+        );
+        assert!(
+            !m.mac.devices.lock().unwrap()[&a]
+                .stream
+                .as_ref()
+                .unwrap()
+                .stale
+        );
+        assert!(m.mac.devices.lock().unwrap()[&a].pings.is_empty());
         refusing.lock().unwrap().clear();
         assert_eq!(status(&m).await["connected"], true);
         // The mark ends with the stream that missed: a fresh one clears it, and a miss on an old one never sets it.
@@ -2781,6 +3023,111 @@ mod tests {
             .and_then(|d| Some(d.stream.as_ref()?.generation));
         m.mac.missed(&a, at.unwrap());
         assert!(old.is_ok() && m.mac.missed_why(&a).is_none());
+        std::fs::remove_dir_all(config.state_dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_command_says_it_runs_and_ends_once_its_helper_no_longer_holds_it() {
+        // #382: a helper confirmed a command, then never reported it, and `mac run` waited silently for good.
+        use super::*;
+        let config = pick_config();
+        let m = Manager::open(config.clone()).unwrap();
+        let (a, key) = ("a".repeat(32), format!("ssh-ed25519 {}", "A".repeat(68)));
+        m.previews
+            .pair(serde_json::from_value(json!({"device":a,"public_key":key})).unwrap())
+            .unwrap();
+        m.mac
+            .record_seen(&a, None, Some("PC"), Some("windows"), true);
+        // It confirms each job. It holds the first through one check, then drops it. It never answers the second one's
+        // checks.
+        let (events, mut got) = mpsc::channel(8);
+        let stream = |generation, events| StreamConn {
+            generation,
+            boot: None,
+            fetch: true,
+            ping: true,
+            back: false,
+            paired: true,
+            events,
+            stale: false,
+        };
+        m.mac.devices.lock().unwrap().get_mut(&a).unwrap().stream = Some(stream(0, events));
+        let (helper, seen) = (m.clone(), Arc::new(Mutex::new(Vec::new())));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            let (mut jobs, mut checks) = (0, 0);
+            while let Some(Ok(event)) = got.recv().await {
+                let event = format!("{event:?}");
+                log.lock().unwrap().push(event.clone());
+                let id = (helper.mac.jobs.lock().unwrap().iter())
+                    .find(|(_, j)| j.result.is_none())
+                    .map(|(id, _)| id.clone())
+                    .unwrap_or_default();
+                let (state, held) = if event.contains("event: job") {
+                    jobs += 1;
+                    ("running", None)
+                } else if event.contains("event: ping") && jobs == 1 {
+                    checks += 1;
+                    ("pong", Some(vec![id.clone(); usize::from(checks == 1)]))
+                } else {
+                    continue;
+                };
+                let input = json!({"device":"a".repeat(32),"state":state,"jobs":held});
+                let input = Json(serde_json::from_value(input).unwrap());
+                let _ = report(State(helper.clone()), RoutePath(id), input).await;
+            }
+        });
+        let mut run: Run = serde_json::from_value(json!({"command":"true"})).unwrap();
+        run.pid = Some(7);
+        let soon = || m.mac.until(Instant::now(), Duration::ZERO);
+        let mut job = std::pin::pin!(dispatch_job(&m, &run, &[], Instant::now(), soon()));
+        // After a `CHECK` without its result, its own room-cli, and only that one, hears when it was picked up.
+        assert!(tokio::time::timeout(CHECK * 3 / 2, &mut job).await.is_err());
+        let running = m.mac.progress(Some(7)).expect("silent");
+        assert!(
+            running.starts_with("The computer \"PC\" picked up this command at "),
+            "{running}"
+        );
+        assert!(running.contains("UTC (job ") && m.mac.progress(Some(8)).is_none());
+        // A helper that no longer holds it will never send its result.
+        let (lost, _) = tokio::time::timeout(CHECK * 5, job).await.unwrap().unwrap();
+        assert_eq!(
+            (&lost["state"], &lost["message"]),
+            (&json!("lost"), &json!(gone(Some("windows"))))
+        );
+        assert!(lost["job"].is_string() && m.mac.progress(Some(7)).is_none());
+        // One that doesn't answer keeps waiting, with its stream left alone, and still gets its late result.
+        let mut job = std::pin::pin!(dispatch_job(&m, &run, &[], Instant::now(), soon()));
+        assert!(tokio::time::timeout(CHECK * 5, &mut job).await.is_err());
+        let id = (m.mac.jobs.lock().unwrap().iter())
+            .find_map(|(id, j)| j.result.is_none().then(|| id.clone()));
+        let done = json!({"device":a,"state":"done","code":0,"stdout":"6f6b"});
+        let done = Json(serde_json::from_value(done).unwrap());
+        let done = report(State(m.clone()), RoutePath(id.unwrap()), done);
+        assert!(done.await.is_ok());
+        assert_eq!(job.await.unwrap().0["stdout"], "6f6b");
+        let seen = seen.lock().unwrap().clone();
+        let stale = (m.mac.devices.lock().unwrap()[&a].stream.as_ref()).is_none_or(|s| s.stale);
+        assert!(
+            !stale
+                && !seen
+                    .iter()
+                    .any(|e| e.contains("event: pair") || e.contains("event: cancel"))
+        );
+        // A stream more than half full gets no check, so its jobs, stops and `pair` still find room.
+        let (events, mut unread) = mpsc::channel(8);
+        m.mac.devices.lock().unwrap().get_mut(&a).unwrap().stream = Some(stream(1, events.clone()));
+        for _ in 0..4 {
+            events.try_send(Ok(Event::default().event("job"))).unwrap();
+        }
+        let checked = || {
+            m.mac
+                .check(&a, (1, "1-1", Instant::now() - CHECK), &mut None);
+            events.capacity()
+        };
+        assert_eq!(checked(), 4);
+        unread.recv().await;
+        assert_eq!(checked(), 4);
         std::fs::remove_dir_all(config.state_dir).unwrap();
     }
 
@@ -2926,7 +3273,7 @@ mod tests {
             .streamed = true;
         let (m, device) = (m.clone(), device.to_owned());
         tokio::spawn(async move {
-            while got.recv().await.is_some() {
+            while let Some(Ok(event)) = got.recv().await {
                 let jobs = m
                     .mac
                     .jobs
@@ -2936,7 +3283,10 @@ mod tests {
                     .map(|(id, j)| (id.clone(), j.device == device && j.result.is_none()))
                     .collect::<Vec<_>>();
                 let mine = jobs.into_iter().filter(|j| j.1).map(|(id, _)| (id, "done"));
-                for (id, state) in [("ping".to_owned(), "pong")].into_iter().chain(mine) {
+                for (id, state) in [(ping_id(&format!("{event:?}")), "pong")]
+                    .into_iter()
+                    .chain(mine)
+                {
                     let input = serde_json::from_value(json!({"device":device,"state":state}));
                     let _ = report(State(m.clone()), RoutePath(id), Json(input.unwrap())).await;
                 }
@@ -2974,6 +3324,15 @@ mod tests {
         let until = m.mac.until(began, wait.unwrap_or_default());
         let done = dispatch_job(m, &run, &[], Instant::now(), until).await?;
         Ok(done.1.unwrap())
+    }
+
+    /// The ID a `ping` event asks about, which a helper's answer names.
+    fn ping_id(event: &str) -> String {
+        let id = event
+            .split(r#"\"id\":\""#)
+            .nth(1)
+            .and_then(|id| id.split('\\').next());
+        id.unwrap_or("ping").to_owned()
     }
 
     async fn status(m: &std::sync::Arc<super::Manager>) -> serde_json::Value {
@@ -3467,6 +3826,63 @@ mod tests {
         };
         let (reply, _pending_card) = tokio::join!(timeout(Duration::from_secs(10), call), core);
         assert_eq!(reply.unwrap().unwrap()["bytes"], 12);
+    }
+
+    #[tokio::test]
+    async fn a_computer_command_says_once_that_it_still_runs() {
+        // #382: `mac run` printed nothing at all while its command ran for minutes on the user's computer.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let socket = std::env::temp_dir().join(format!("running-{}.sock", std::process::id()));
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let (asked, old) = (
+            AtomicUsize::new(0),
+            std::sync::atomic::AtomicBool::new(true),
+        );
+        let core = async {
+            loop {
+                let (mut card, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(card.read_u8().await.unwrap());
+                }
+                assert!(head.starts_with(b"GET /card "));
+                // It starts only after the 36 asks (3 minutes) a card gets, as after a long pick.
+                let (status, reply) = if old.load(Ordering::Relaxed) {
+                    asked.fetch_add(1, Ordering::Relaxed);
+                    ("404 Not Found", r#"{"error":"Not found"}"#)
+                } else if asked.fetch_add(1, Ordering::Relaxed) < 36 {
+                    ("200 OK", r#"{"line":null,"unlock":null,"running":null}"#)
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"line":null,"unlock":null,"running":"The Mac picked up this command at 10:00:00 UTC (job 1-2)."}"#,
+                    )
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\n\r\n",
+                    reply.len()
+                );
+                let _ = card.write_all(format!("{head}{reply}").as_bytes()).await;
+            }
+        };
+        let mut core = std::pin::pin!(core);
+        let card = || {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                super::show_card(socket.to_str().unwrap(), "line"),
+            )
+        };
+        // A Core without `/card` (an older one) never says it: room-cli asks 36 times (3 minutes), as for a card.
+        let none = tokio::select! { none = card() => none, () = &mut core => unreachable!() };
+        assert!(none.is_ok() && !super::RUNNING.load(Ordering::Relaxed));
+        assert_eq!(asked.swap(0, Ordering::Relaxed), 36);
+        old.store(false, Ordering::Relaxed);
+        let shown = tokio::select! { shown = card() => shown, () = &mut core => unreachable!() };
+        std::fs::remove_file(&socket).unwrap();
+        // It stops checking once said, and a big copy's later pieces don't say it again.
+        assert!(shown.is_ok() && super::RUNNING.load(Ordering::Relaxed));
+        assert_eq!(asked.load(Ordering::Relaxed), 37);
     }
 
     /// #5750: a Cloud agent tried to turn on App control and Chrome scripting itself while its approval card waited.

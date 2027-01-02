@@ -23,7 +23,7 @@ const LATER: &str = "Continue cloud work and try again later.";
 const GAVE_UP: &str = "Cloudroom already waited for it several times in a row and this thread never reached it, so it won't wait again. Tell the user what is left to do.";
 
 /// A command its computer hasn't taken by now shows as waiting in the chat. Most are taken within a second.
-const SLOW: Duration = Duration::from_secs(3);
+pub(super) const SLOW: Duration = Duration::from_secs(3);
 
 /// Each session's failed tries in a row, and when the last one ended.
 pub(super) type Tries = Mutex<HashMap<String, (u32, Instant)>>;

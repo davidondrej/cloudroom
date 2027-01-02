@@ -22,7 +22,8 @@ export function formatModelName(model: string): string {
       part === "gpt" || part === "glm" ? part.toUpperCase() : part.charAt(0).toUpperCase() + part.slice(1),
     )
     .join(" ")
-    .replace(/(\d) (?=\d)/gu, "$1.")
+    .replace(/^Deepseek/u, "DeepSeek")
+    .replace(/(\d) (?=\d{1,2}\b)/gu, "$1.")
     .replace(/^GPT /u, "GPT-");
   return context === undefined ? name : `${name} (${context.toUpperCase()})`;
 }

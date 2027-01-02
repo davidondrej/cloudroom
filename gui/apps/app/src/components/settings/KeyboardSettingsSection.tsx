@@ -46,6 +46,8 @@ import {
   isAppCommandAvailableForClient,
   resetCommandShortcutOverride,
   setCommandShortcutOverride,
+  talkKeyFromInput,
+  talkKeyShortcut,
 } from "@/lib/settings/shortcuts";
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
 
@@ -155,6 +157,7 @@ const ShortcutRecorder = memo(
     shortcut: AppShortcut | null;
   }) {
     const [error, setError] = useState<string | null>(null);
+    const loneKey = useRef<string | null>(null);
     const presentation =
       shortcut === null ? null : presentAppShortcut(shortcut, platform);
     const visibleError = recording ? error : null;
@@ -169,6 +172,12 @@ const ShortcutRecorder = memo(
         return;
       }
       const next = appShortcutFromInput(event, platform);
+      // The talk bar can use a modifier alone. Its release tells it from the start of a longer shortcut.
+      loneKey.current =
+        next === null && command === "talkBar.open"
+          ? talkKeyFromInput(event, platform)
+          : null;
+      if (loneKey.current !== null) return;
       if (next === null) {
         setError("Press a non-modifier key.");
         return;
@@ -179,6 +188,16 @@ const ShortcutRecorder = memo(
       }
       setError(null);
       onChange(command, next);
+      onRecordingChange(null);
+    }
+
+    function handleKeyUp(event: KeyboardEvent<HTMLButtonElement>) {
+      const key = loneKey.current;
+      if (!recording || key === null) return;
+      if (key !== "ControlMeta" && key !== event.code) return;
+      loneKey.current = null;
+      setError(null);
+      onChange(command, talkKeyShortcut(key));
       onRecordingChange(null);
     }
 
@@ -206,6 +225,7 @@ const ShortcutRecorder = memo(
             onRecordingChange(command);
           }}
           onKeyDown={handleKeyDown}
+          onKeyUp={handleKeyUp}
           size="sm"
           type="button"
           variant="outline"

@@ -130,24 +130,42 @@ def windows_job_env(command, base=None):
     return env
 
 
-def bash_tmp(path):
-    """Windows (#2667): a push to /tmp/... as Git Bash itself resolves it, `..` and mounts included, so it lands where
-    `mac run` reads it, not in C:/tmp: C:/Users/me/AppData/Local/Temp/x, or //server/share/x for a network temp folder.
-    None for other paths, such as \\tmp\\x, and when Git Bash can't tell, so the push goes where it went before."""
-    bash = WINDOWS and (path == '/tmp' or path.startswith('/tmp/')) and git_bash()
-    with contextlib.suppress(OSError, subprocess.SubprocessError, UnicodeError, ValueError):
-        # The path travels in the environment, as job commands do, so Windows' command line rules never touch it. UTF-8
-        # whatever the user's locale: `cygpath -C UTF8` under a Latin-1 one encodes it twice.
-        done = bash and subprocess.run([bash, '-c', '/usr/bin/cygpath -m -- "$CLOUDROOM_COMMAND"'], capture_output=True, timeout=10,
-                                       env={**windows_job_env(path), 'LC_ALL': 'C.UTF-8'}, creationflags=NO_WINDOW)
-        # Only a clean answer: exit 0, one line. A long path comes as //?/C:/... or //?/UNC/server/...; drop that prefix.
-        lines = done.stdout.decode().replace('\\', '/').splitlines() if done and done.returncode == 0 else []
-        out = lines[0] if len(lines) == 1 else ''
-        out = '/' + out[7:] if out.startswith('//?/UNC/') else out[4:] if out.startswith('//?/') else out
-        # Cygwin writes names Windows can't store (a:b, a?b, a tab) as U+F000-U+F0FF; refused, so the push refuses as before.
-        if out and not any('\uf000' <= c <= '\uf0ff' for c in out) and ((out[1:3] == ':/' and out[0].isascii() and out[0].isalpha()) or (out[:2] == '//' and out[2:3] not in ('', '/', '?'))):
-            return out + ('/' if path.endswith('/') and not out.endswith('/') else '')
-    return None
+def bash_tmp(path, root=None, full=False):
+    """Windows (#2667): a push to /tmp/... where Git Bash, so `mac run`, reads it, not in C:/tmp: C:/Users/me/AppData/Local/
+    Temp/x, or //server/share/Temp/x for a temp folder on a share. At Full, Git Bash's cygpath resolves the whole path,
+    `..`, mounts and links included. Below Full it only says where /tmp itself is (`root`: its answer from before), and the
+    rest counts by name, `.` and `..` as in Git Bash: cygpath runs in the user's own sign-in and follows Cygwin's link
+    files, which read-only commands can make, so through one an agent's path could sign the user in to any server. None
+    for other paths, such as \\tmp\\x, below Full for one with a \\ (Git Bash reads it as a Windows path) or one `..` takes
+    out of /tmp, and when Git Bash can't tell, so the push goes where it went before."""
+    if not WINDOWS or not (path == '/tmp' or path.startswith('/tmp/')) or not full and '\\' in path:
+        return None
+    parts = []
+    for part in path.split('/'):
+        if part == '..':
+            del parts[-1:]
+        elif part not in ('', '.'):
+            parts.append(part)
+    if not full and parts[:1] != ['tmp']:
+        return None
+    if full or root is None:
+        root, bash = None, git_bash()
+        with contextlib.suppress(OSError, subprocess.SubprocessError, UnicodeError, ValueError):
+            # The path travels in the environment, as job commands do, so Windows' command line rules never touch it. UTF-8
+            # whatever the user's locale: `cygpath -C UTF8` under a Latin-1 one encodes it twice.
+            done = bash and subprocess.run([bash, '-c', '/usr/bin/cygpath -m -- "$CLOUDROOM_COMMAND"'], capture_output=True, timeout=10,
+                                           env={**windows_job_env(path if full else '/tmp'), 'LC_ALL': 'C.UTF-8'}, creationflags=NO_WINDOW)
+            # Only a clean answer: exit 0, one line. A long path comes as //?/C:/... or //?/UNC/server/...; drop that prefix.
+            lines = done.stdout.decode().replace('\\', '/').splitlines() if done and done.returncode == 0 else []
+            out = lines[0] if len(lines) == 1 else ''
+            out = '/' + out[7:] if out.startswith('//?/UNC/') else out[4:] if out.startswith('//?/') else out
+            # Cygwin writes names Windows can't store (a:b, a?b, a tab) as U+F000-U+F0FF; refused, so the push goes as before.
+            if out and not any('\uf000' <= c <= '\uf0ff' for c in out) and ((out[1:3] == ':/' and out[0].isascii() and out[0].isalpha()) or (out[:2] == '//' and out[2:3] not in ('', '/', '?'))):
+                root = out
+    if not root:
+        return None
+    out = root if full or not parts[1:] else root.rstrip('/') + ''.join('/' + part for part in parts[1:])
+    return out + ('/' if path.endswith('/') and not out.endswith('/') else '')
 
 
 _WIN_SPAWN_LOCK = threading.Lock()
@@ -1853,6 +1871,11 @@ MAC_POST_SECONDS = 60
 # A command whose sandbox slept (or went Off) never starts: it would change the Mac with nobody to read the result.
 MAC_UNWANTED = 'The Mac stopped taking commands from this sandbox, so this command did not run.'
 MAC_STOPPED = 'The sandbox stopped while the approval was open, so this command did not run.'
+MAC_READ_ONLY = 'Mac access is Read-only, so this command cannot change the Mac. The user can switch it to Ask first or Full in the Cloudroom sidebar.'
+WINDOWS_NETWORK_PLACE = ('This folder or copy destination is a network or device path (it starts with // or \\\\), so this did not run. '
+                         'Below Full computer access, Cloudroom never opens those for an agent, since Windows would sign in to that '
+                         'computer as the user. Use a local folder, or a drive letter the user mapped to that share, such as Z:/. '
+                         'Or ask the user to switch computer access to Full in the Cloudroom sidebar.')
 # New per helper process: when it changes, Core ends jobs the old process was running (#569).
 MAC_BOOT = uuid.uuid4().hex
 # A sandbox's agent has root, so it can answer in place of Core: the helper keeps no more than a real Core sends. The
@@ -2119,18 +2142,13 @@ def script_of(job, data):
         return None
     types = (*SCRIPT_TYPES, *WINDOWS_SCRIPT_TYPES) if WINDOWS else SCRIPT_TYPES
     tmp_root = [False]
-    tmp_extra = [0]
 
     def map_windows(raw):
         if raw == '/tmp' or raw.startswith('/tmp/'):
             if tmp_root[0] is False:
-                tmp_root[0] = bash_tmp('/tmp')
-            if '..' not in raw.split('/') and tmp_root[0]:
-                return tmp_root[0].rstrip('/') + raw[4:]
-            if tmp_extra[0] < 4:
-                tmp_extra[0] += 1
-                if mapped := bash_tmp(raw):
-                    return mapped
+                tmp_root[0] = bash_tmp('/tmp')  # Asked of Git Bash once; every /tmp path maps by name (bash_tmp).
+            if tmp_root[0] and (mapped := bash_tmp(raw, tmp_root[0])):
+                return mapped
         mapped = native(raw)
         if mapped.startswith('//?/') and len(mapped) >= 7 and mapped[4].isascii() and mapped[4].isalpha() and mapped[5:7] == ':/':
             return mapped[4:]
@@ -2416,7 +2434,7 @@ END { exit bad }
 """
 
 
-def copy_command(copy, token=None, tmp=True):
+def copy_command(copy, token=None, tmp=True, full=False):
     """The command for a `room-cli mac push` (#222), built here from the job's names, never from the sandbox's command.
     Returns it with where the item lands, whether that is inside a folder, and whether it is in a temp folder.
 
@@ -2428,9 +2446,10 @@ def copy_command(copy, token=None, tmp=True):
     there so that folders merge and files replace as before. Raises ValueError for a name or place it can't use.
 
     Windows (#958): a stop ends the job without running its traps, so the unpack folder is named after `token` and the
-    helper removes it itself (as_copy, execute). Names Windows can't store are refused, in the place and in the archive."""
+    helper removes it itself (as_copy, execute). Names Windows can't store are refused, in the place and in the archive.
+    `full`: the access level is Full, where Git Bash may resolve the whole /tmp path (bash_tmp)."""
     name, to, staged = copy['name'], copy['to'], copy.get('staged')
-    if tmp and (mapped := isinstance(to, str) and bash_tmp(to)):  # Windows: /tmp as Git Bash's (#2667); if refused, as before.
+    if tmp and (mapped := isinstance(to, str) and bash_tmp(to, full=full)):  # Windows: /tmp as Git Bash's (#2667); if refused, as before.
         with contextlib.suppress(ValueError):
             return copy_command({**copy, 'to': mapped}, token, False)
     to = native(to) if isinstance(to, str) else to  # Windows: C:\x and /c/x as C:/x (#958).
@@ -2512,19 +2531,19 @@ def copy_command(copy, token=None, tmp=True):
             + """c=$?; fi; clean; [ $c != 0 ] || { printf '%s\\n' "$to"; exec >/dev/null; }; exit $c"""), place, inside, temp
 
 
-def as_copy(job):
+def as_copy(job, full=False):
     """A push runs only the command built here (copy_command), from the home folder, and always counts as a change. One
-    into /tmp (in_temp) also runs read-only. Why it can't run, or None."""
+    into /tmp (in_temp) also runs read-only. `full`: the access level is Full. Why it can't run, or None."""
     if job.get('copy') is None:
         return None
     token = uuid.uuid4().hex[:16] if WINDOWS else None
     try:
-        command, place, inside, temp = copy_command(job['copy'], token)
+        command, place, inside, temp = copy_command(job['copy'], token, full=full)
     except (KeyError, TypeError, ValueError, AttributeError):
         return f"This copy has a name or place {'this computer' if WINDOWS else 'the Mac'} cannot use, so nothing was copied."
     job.update(command=command, cwd=None, write=True, sandbox=temp, place=(place, inside))
-    if token:  # What a stopped push leaves, for execute to remove: its unpack folder and staged pieces.
-        job['leftovers'] = [posix(os.path.dirname(place)) + '/.cloudroom.' + token, *([job['copy']['staged']] if job['copy'].get('staged') else [])]
+    if token:  # What a stopped push leaves, for execute to remove: its unpack folder.
+        job['leftovers'] = [posix(os.path.dirname(place)) + '/.cloudroom.' + token]
     return None
 
 
@@ -2789,6 +2808,9 @@ CHECK_SLOW = "Cloudroom did not confirm access in time. The command did not run.
 CHECK_SIGNED_OUT = "Cloudroom could not verify the sign-in on this computer. The command did not run. Ask the user to sign in again before retrying."
 CHECK_UNKNOWN = "Cloudroom has no sandbox for this thread on the signed-in account. The command did not run. Ask the user to check which account is signed in on this computer."
 CHECK_FAILED = "Cloudroom could not confirm access for this sandbox. The command did not run. If this keeps happening, ask the user to restart Cloudroom on their computer."
+# `mac status` asks the website again about a failed check at most this often per sandbox, in seconds, and waits for it at
+# most RECHECK_WAIT, well within Core's 10 s for an answer (#5682). As jobs.rs's.
+RECHECK, RECHECK_WAIT = 10, 6
 # How many seconds after asking the website's answer on a sandbox stands (MacJobs.limited): a teammate typing in the
 # thread takes its Mac access away mid-wake, and the website waits as long before it delivers their first message
 # (`MAC_KEEP_MS` in web/lib/thread-metadata.ts). Change them together.
@@ -2842,9 +2864,10 @@ class MacJobs:
         # Why each sandbox core may not use the Mac (sandbox_scope), or '', asked again after SCOPE_KEEP s (NO_MAC_CACHE s for
         # a loop's denial, limited), one question at a time per sandbox (`checking`): a slow check never holds up another
         # sandbox's (#5682). The helper restarts with every app launch, so this stays small. `unconfirmed`: why each sandbox's
-        # last check failed, until one passes, so its pongs tell `mac status` (#5682). It and `checking` drop a sandbox once
-        # it leaves the awake list (serve).
-        self.lists, self.checking, self.unconfirmed = {}, {}, {}
+        # last check failed, and when the website was last asked, until one passes, so its pongs tell `mac status` (#5682).
+        # It and `checking` drop a sandbox once it leaves the awake list (serve). `rechecking`: sandboxes whose `mac status`
+        # re-check still runs (pong), one at a time, so no command queues behind several.
+        self.lists, self.checking, self.unconfirmed, self.rechecking = {}, {}, {}, set()
         # Read-only commands carry this helper's mark, this run's (`boot`), and their own (read_only). `sandboxes` maps
         # each mark to end to the core whose stream keeps it (None: none), the name its processes must allow (marked), and
         # its running shell; end_unwanted ends each until nothing carries it, starting with what earlier runs left.
@@ -3018,7 +3041,7 @@ class MacJobs:
                         # A network blip or website hiccup is asked again twice, without the lock (#2059), and so is a yes
                         # that came too late. Any other answer decides at once.
                         if attempt == 2 or why != CHECK_SLOW:
-                            self.unconfirmed[core.key] = why
+                            self.unconfirmed[core.key] = [why, time.monotonic()]
                             return why
             if limited is not None:
                 break
@@ -3044,8 +3067,19 @@ class MacJobs:
         level, closed = self.closed(core)
         if closed:
             return closed
+        # Windows, below Full: the helper runs in the user's own sign-in, so opening a place an agent names on another
+        # computer makes Windows sign in there as the user, before any pop-up. A network or device path is refused by its
+        # text, and Read-only, which refuses every push, refuses one before it looks at its place. A drive letter, one the
+        # user mapped to a share included, still resolves here, so the pop-up names the real place.
+        if WINDOWS and level != 'full':
+            copy = job.get('copy')
+            if copy is not None and level == 'read-only':
+                return MAC_READ_ONLY
+            place = job.get('cwd') if copy is None else copy.get('to') if isinstance(copy, dict) else None
+            if isinstance(place, str) and native(place).startswith('//'):
+                return WINDOWS_NETWORK_PLACE
         # After Off and the sandbox's scope, so a sandbox without Mac access can't learn which Mac folders exist from a push.
-        unusable = as_copy(job)
+        unusable = as_copy(job, level == 'full')
         if unusable:
             return unusable
         # Windows: never run or ask at any level (#5435). A push runs only the helper's own command. The user-computer skill
@@ -3064,7 +3098,7 @@ class MacJobs:
         if not sandbox_os:
             return 'Read-only and Ask first computer access need macOS or Windows. The user can switch it to Full in the Cloudroom sidebar.'
         if level == 'read-only':
-            return 'Mac access is Read-only, so this command cannot change the Mac. The user can switch it to Ask first or Full in the Cloudroom sidebar.'
+            return MAC_READ_ONLY
         if level != 'ask':
             return 'The user did not approve this command on their Mac. Do not retry it unless they ask you to.'
         if (job.get('copy') or {}).get('staged') and not job.get('stdin'):
@@ -3222,7 +3256,8 @@ class MacJobs:
                         elif line.startswith('data:') and event == 'cancel':
                             self.cancel(json.loads(line[5:])['id'])
                         elif line.startswith('data:') and event == 'ping':
-                            self.pong(core, device, json.loads(line[5:]).get('id') or '')
+                            ping = json.loads(line[5:])
+                            self.pong(core, device, ping.get('id') or '', ping.get('jobs'), ping.get('recheck') is True)
                         elif line.startswith('data:') and event == 'pair':
                             raise ControlError(403)
                         elif line.startswith(':') and (not self.enabled() or core.key not in self.wanted or dark_wake()):
@@ -3242,14 +3277,38 @@ class MacJobs:
                 with NUDGE:  # Check now wakes this wait.
                     NUDGE.wait(delay)
 
-    def pong(self, core, device, job_id):
-        """Answers Core's liveness probe without running anything on this Mac."""
+    def pong(self, core, device, job_id, asked=None, recheck=False):
+        """Answers Core's liveness probe without running anything on this Mac. Asked about jobs, it names those it still
+        holds, so Core ends a confirmed one whose result will never come (#382). Only then: older Cores refuse the field.
+        `mac status` asks to `recheck`: a failed check is asked again first, at most every RECHECK s (#5682)."""
         if not job_id:
             return
         url, body = core.url + '/v1/mac/results/' + urllib.parse.quote(job_id), {'device': device, 'state': 'pong'}
-        if why := self.unconfirmed.get(core.key):  # Why this sandbox's last command failed its check, for `mac status` (#5682).
-            body['stderr'] = why.encode().hex()  # Older Cores ignore it.
+        def check():
+            try:
+                self.limited(core)
+            finally:
+                self.rechecking.discard(core.key)
         def send():
+            with self.lock:
+                held = self.unconfirmed.get(core.key)
+                rechecks = recheck and held is not None and time.monotonic() - held[1] >= RECHECK and core.key not in self.rechecking
+                if rechecks:
+                    held[1] = time.monotonic()  # In place: a check that passed meanwhile stays passed.
+                    self.rechecking.add(core.key)
+            if rechecks:
+                try:
+                    running = threading.Thread(target=check, daemon=True)
+                    running.start()
+                except RuntimeError:  # The check never starts, so its mark ends here.
+                    self.rechecking.discard(core.key)
+                else:
+                    running.join(RECHECK_WAIT)  # A slower one still counts for the next.
+            if held := self.unconfirmed.get(core.key):  # Why this sandbox's last command failed its check, for `mac status` (#5682).
+                body['stderr'] = held[0].encode().hex()  # Older Cores ignore it.
+            if isinstance(asked, list):
+                with self.lock:
+                    body['jobs'] = [job for job in asked[:64] if isinstance(job, str) and job in self.taken]
             with contextlib.suppress(OSError, ValueError):
                 core.fetch(url, body, None, core.headers, 5)
         threading.Thread(target=send, daemon=True).start()
@@ -3288,7 +3347,7 @@ class MacJobs:
                 time.sleep(1)
         result = {'state': 'done', 'code': 127, 'stdout': '', 'stderr': '', 'truncated': False}
         job.pop('leftovers', None)  # Only as_copy sets it, from the helper's own names: never trust the stream's.
-        authorized, staging, login, temp, command_file, archive = False, [], '', None, None, None
+        authorized, staging, login, temp, command_file, archive, process, sandboxed = False, [], '', None, None, None, None, False
         try:
             # Core may have taken a confirmation whose reply was lost, so it still gets this result instead of waiting forever.
             # Off and the sandbox's scope come before the input, so a sandbox that may not use the Mac never makes it download
@@ -3466,6 +3525,11 @@ class MacJobs:
                     for pipe in (process.stdin, process.stdout, process.stderr):
                         with contextlib.suppress(OSError):
                             pipe.close()
+            # SIGTRAP reaches us directly (-5) or through the login shell (128 + 5).
+            if MAC_OS == 'macos' and sandboxed and not job.get('copy') and result['code'] in (-5, 133) and not any(output.values()):
+                output['stderr'] += b"Cloudroom: macOS can stop App Store tools with SIGTRAP in the read-only sandbox. " + (
+                    b"Ask the user to run the tool directly on the Mac.\n" if mac_level(self.enabled() or {}) == 'read-only' else
+                    b"With Ask first, use `room-cli mac run --write ...` to request approval to run outside the sandbox.\n")
             # Blocked local connections or writes fail as EPERM / Permission denied / Access is denied.
             ro_signs = (b'not permitted', b'eperm', b"couldn't connect", b'permission denied', b'access is denied', b'could not read username') if WINDOWS else (b'not permitted', b'eperm', b"couldn't connect")
             if sandboxed and result['code'] and any(sign in output['stderr'].lower() for sign in ro_signs) and b'deadlock avoided' not in output['stderr'].lower():
@@ -3506,10 +3570,13 @@ class MacJobs:
                 command_file.unlink()
         # Windows: a push that was stopped ran no trap, and an authorized push stopped or refused before it started never
         # cleaned its staged pieces, so remove what it left with Git's own rm. A push that ran to its end cleaned up itself.
-        if WINDOWS and authorized and result['code'] and login and (job.get('leftovers') or staging):
+        # rm runs in the user's own sign-in and follows Cygwin's link files, so it goes to a push's place only once the push
+        # ran there as the user: refused, it made no unpack folder, and read-only, its folder may lead anywhere.
+        gone = [*((job.get('leftovers') or []) if process is not None and not sandboxed else []), *staging]
+        if WINDOWS and authorized and result['code'] and login and gone:
             for _ in range(3):
                 with contextlib.suppress(OSError, subprocess.SubprocessError):
-                    if not subprocess.run([str(Path(login).parent / 'rm.exe'), '-rf', '--', *(job.get('leftovers') or staging)], stdin=subprocess.DEVNULL,
+                    if not subprocess.run([str(Path(login).parent / 'rm.exe'), '-rf', '--', *gone], stdin=subprocess.DEVNULL,
                                           capture_output=True, timeout=120, creationflags=NO_WINDOW).returncode:
                         break
                 time.sleep(2)

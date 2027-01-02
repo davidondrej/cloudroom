@@ -810,6 +810,22 @@ class RecoveryTests(unittest.TestCase):
         self.wait(lambda: self.status()["state"] == "idle", "resumed idle session")
         self.assertEqual(self.status()["native_id"], self.native)
 
+    def test_cloud_switch_distinguishes_failed_start_from_busy_thread(self):
+        from workspaces import WorkspaceTests
+        WorkspaceTests.api(self).row_session = "cr_seed"
+        self.seed(); self.start(); self.ready()
+        def switch(key):
+            return self.service.request("POST", "/v1/sessions", {
+                "request_id": key, "continue_from": "cr_seed", "harness": "codex", "model": "start-fails",
+            }, 409)["error"]
+        failed = switch("failed")
+        self.assertNotIn("protected local harness diagnostics", failed)
+        self.assertIn("Try again or choose another agent", failed)
+        self.prompt("slow", "delay")
+        self.wait(lambda: self.status()["current_request"] == "slow", "turn running")
+        self.assertIn("wait until the agent and its queued messages finish", switch("busy"))
+        (self.repo / "release").touch()
+
     def test_a_switch_continues_the_conversation_once_and_a_move_freezes_the_thread(self):
         # #237: any computer switches through Core, which hands the website the new session before closing the old one.
         from fake_api import FakeApi
@@ -1450,6 +1466,28 @@ class RecoveryTests(unittest.TestCase):
             self.assertEqual(self.status()["queue"], [tell])
             self.service.request("POST", "/v1/sessions/cr_seed/resume", {"request_id": f"resume_{len(steps)}"}, 202)
             self.wait(lambda: self.status()["receipts"][tell]["state"] == "completed", "user's resume")
+
+    def test_a_parent_tell_wakes_a_restored_child_unless_the_user_stopped_it(self):
+        self.seed(); self.start(); self.ready()
+        path = "/v1/sessions/cr_seed/"
+        for key, stopped in [("relay_go_queue", False), ("relay_steer", False), ("relay_wait", True)]:
+            if stopped:
+                self.service.request("POST", path + "stop", {"request_id": "user_stop"}, 202)
+            if key == "relay_steer":
+                # The app archives a shared session and sends a separate Stop while its sandbox stays open.
+                self.service.request("POST", path + "archive", {"request_id": "app_archive", "archived": True})
+                self.service.request("POST", path + "stop", {"request_id": "archive_extra"}, 202)
+            else:
+                self.service.request("POST", path + "relay", {"request_id": "archive_" + key, "action": "archive"})
+            self.wait(lambda: self.status()["state"] == "sleeping", "archived child asleep")
+            self.service.request("POST", path + "archive", {"request_id": "restore_" + key, "archived": False})
+            tell = self.service.request("POST", path + "relay", {"request_id": key, "action": "tell", "text": "hello"})
+            if stopped:
+                self.assertTrue(tell["paused"])
+                self.assertEqual(self.status()["queue"], [key])
+            else:
+                self.assertFalse(tell.get("paused"), tell)
+                self.wait(lambda: self.status()["receipts"][key]["state"] == "completed", "tell after restore")
 
     def test_a_parent_tell_restarts_a_child_whose_agent_was_killed(self):
         # #1629: a child killed twice (signal 9) stays lost, and its parent's tell got 409, which the website calls busy.

@@ -24,6 +24,7 @@ const voiceInput = {
   stop: vi.fn(),
   cancel: vi.fn(),
   detach: vi.fn(),
+  getRecordingId: () => null,
 };
 
 afterEach(() => {

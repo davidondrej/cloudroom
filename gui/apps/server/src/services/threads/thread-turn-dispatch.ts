@@ -35,6 +35,7 @@ interface DispatchTurnDuringReprovisionArgs {
   environment: EnvironmentRow;
   execution: ResolvedThreadExecutionOptions;
   initiator: ThreadTurnInitiator;
+  guest?: boolean;
   input: PromptInput[];
   inputGroups?: PromptInput[][];
   senderThreadId: string | null;
@@ -89,6 +90,7 @@ export async function dispatchTurnDuringReprovision(
       environment: args.environment,
       execution: args.execution,
       initiator: args.initiator,
+      guest: args.guest,
       input: args.input,
       inputGroups: args.inputGroups,
       senderThreadId: args.senderThreadId,

@@ -146,12 +146,15 @@ export const asksForExperiment = (input: readonly PromptInput[]): boolean =>
 export async function resolvePluginCommandInputs(
   input: readonly PromptInput[],
   toCloud = false,
+  senderThreadId?: string | null,
 ): Promise<PromptInput[]> {
   // A retry already carries the rules.
   if (input.some(isCommandRules)) return [];
   const rules: PromptInput[] = [];
   for (const command of CLOUDROOM_COMMANDS) {
+    // Another thread can mention a command in prose without the user invoking it.
     const typed = (text: string) =>
+      !senderThreadId &&
       findStandaloneSlashCommands(text).some(
         ({ name }) => name === command.name,
       );
@@ -179,9 +182,10 @@ export async function resolvePluginCommandInputs(
 export async function withPluginContext(
   input: PromptInput[],
   threadId?: string,
+  senderThreadId?: string | null,
 ): Promise<PromptInput[]> {
   const [rules, context] = await Promise.all([
-    resolvePluginCommandInputs(input),
+    resolvePluginCommandInputs(input, false, senderThreadId === threadId ? null : senderThreadId),
     resolvePluginMentionContextInputs(input, threadId),
   ]);
   return rules.length + context.length

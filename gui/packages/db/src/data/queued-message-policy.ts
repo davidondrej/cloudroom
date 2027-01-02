@@ -43,6 +43,7 @@ export interface CreateQueuedThreadMessageInput {
   sortKey?: string;
   queuedAt?: number;
   failureReason?: string;
+  guest?: boolean;
 }
 
 export interface UpdateQueuedThreadMessageInput {

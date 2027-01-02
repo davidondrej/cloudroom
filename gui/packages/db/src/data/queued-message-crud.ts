@@ -199,7 +199,7 @@ export function createQueuedThreadMessageInTransaction(
 
   const retry = input.payload.kind === "retry" ? input.payload : null;
   return insertOneRow(tx, queuedThreadMessages, {
-    id: createQueuedThreadMessageId(),
+    id: createQueuedThreadMessageId(input.guest),
     threadId: input.threadId,
     content: JSON.stringify(input.content),
     senderThreadId: input.senderThreadId ?? null,

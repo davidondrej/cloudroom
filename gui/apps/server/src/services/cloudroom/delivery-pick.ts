@@ -1,9 +1,10 @@
 // Which Cloud threads the 1.5 s delivery tick works on, split out of delivery.ts to keep it under the size cap.
 import type { CloudRuntime } from "./runtime.js";
 import { sandboxThread } from "./sandboxes.js";
-import { openBindings, type OpenBinding } from "./store.js";
+import { openBinding, openBindings, type OpenBinding } from "./store.js";
 
 const MAX_BACKGROUND_DELIVERIES = 8;
+const MAX_CATCH_UPS = 2;
 type ReadHistory = (threadId: string) => Promise<unknown>;
 
 function isUrgent(rt: CloudRuntime, row: OpenBinding): boolean {
@@ -85,4 +86,30 @@ export function needsDelivery(rt: CloudRuntime, readHistory: ReadHistory, row: O
   }
   if (sandbox && sandbox !== row.threadId && !row.parentThreadId && entry?.leftParent !== row.sessionId) return true;
   return !live;
+}
+
+/** Sleeping threads whose last messages may be missing here (`CloudSync.behind`) read them from the website, 2 at a time
+ *  and the newest first, so a click finds them up to date. Never wakes a sandbox. */
+export function catchUp(rt: CloudRuntime, readHistory: ReadHistory): void {
+  const { behind } = rt.sync, { epoch } = rt;
+  if (!behind.size || rt.stopped || rt.sandboxes.hasAwakeIssue()) return;
+  let free = MAX_CATCH_UPS - [...rt.threads.values()].filter((entry) => entry.historyState === "reading").length;
+  for (const [threadId, { wokeAt, tries, check }] of [...behind].reverse()) {
+    if (free <= 0) return;
+    const entry = rt.state(threadId);
+    // A failed read waits for the next awake list that arrives, so being offline uses up no tries.
+    if (entry.stream || entry.historyState === "reading" || check === rt.sandboxes.awakeChecks) continue;
+    // Streamed here right up to that sleep, or archived or deleted since.
+    if ((entry.endedAt ?? 0) > wokeAt || !openBinding(rt.host.db, threadId)?.sessionId) { behind.delete(threadId); continue; }
+    const reading = readHistory(threadId);
+    if (entry.historyState !== "reading") continue;
+    free--;
+    behind.delete(threadId);
+    void reading.finally(() => {
+      if (rt.epoch !== epoch) return; // Signed out meanwhile.
+      const failed = !entry.historyState || entry.historyState.startsWith("retry:");
+      if (failed && tries > 1 && !behind.has(threadId)) behind.set(threadId, { wokeAt, tries: tries - 1, check: rt.sandboxes.awakeChecks });
+      catchUp(rt, readHistory);
+    });
+  }
 }

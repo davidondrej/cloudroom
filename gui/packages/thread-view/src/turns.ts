@@ -1275,9 +1275,10 @@ export function assembleTimelineRows(
     turn.createdAt = Math.max(turn.createdAt, row.createdAt);
   }
 
-  // Compute external human-user boundaries per turn.
+  // Messages from people and other agents can land inside an unrelated turn.
   const humanUserRows = rootRows.filter(
-    (r) => r.kind === "conversation" && r.role === "user" && r.initiator === "user",
+    (r) => r.kind === "conversation" && r.role === "user" &&
+      (r.initiator === "user" || r.initiator === "agent"),
   );
   let earliestExternalBoundary: number | undefined;
   if (humanUserRows.length > 0) {
@@ -1370,7 +1371,7 @@ export function assembleTimelineRows(
     }
   }
 
-  // Re-order suffix after earliest external human boundary by source sequence.
+  // Re-order suffix after earliest external boundary by source sequence.
   let ordered = built;
   if (earliestExternalBoundary !== undefined) {
     const startIdx = built.findIndex(

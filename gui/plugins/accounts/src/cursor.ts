@@ -70,8 +70,17 @@ const meSchema = z.object({
   email: z.string().nullish(),
   authId: z.string().nullish(),
 });
+const amount = z
+  .union([z.number(), z.string().regex(/^\d+$/).transform(Number)])
+  .nullish();
 const planSchema = z.object({
-  planInfo: z.object({ planName: z.string().nullish() }).nullish(),
+  planInfo: z
+    .object({
+      planName: z.string().nullish(),
+      includedUsagePeriod: z.string().nullish(),
+      includedUsageResetsAt: amount,
+    })
+    .nullish(),
 });
 
 async function account(token: string) {
@@ -93,10 +102,8 @@ async function account(token: string) {
 export const cursorAccount = async (apiKey: string) =>
   account(await exchange(apiKey));
 
-const amount = z
-  .union([z.number(), z.string().regex(/^\d+$/).transform(Number)])
-  .nullish();
 const usageSchema = z.object({
+  billingCycleStart: amount,
   billingCycleEnd: amount,
   planUsage: z
     .object({
@@ -117,29 +124,42 @@ const usageSchema = z.object({
 
 /** The same bars as the Mac's own Cursor login (provider-acp's provider-maintenance.ts). */
 export async function cursorUsage(apiKey: string): Promise<UsageWindow[]> {
-  const usage = usageSchema.parse(
-    await dashboard(await exchange(apiKey), "GetCurrentPeriodUsage"),
-  );
-  const resetsAt = usage.billingCycleEnd ?? null;
+  const token = await exchange(apiKey);
+  const [usage, { planInfo }] = await Promise.all([
+    dashboard(token, "GetCurrentPeriodUsage").then((raw) => usageSchema.parse(raw)),
+    dashboard(token, "GetPlanInfo").then(
+      (raw) => planSchema.catch({}).parse(raw),
+      () => ({ planInfo: null }),
+    ),
+  ]);
+  const { billingCycleStart: start, billingCycleEnd: end } = usage;
+  // The X Subscription has one weekly pool and no 3P pool, and caps extra spend per calendar month (UTC).
+  const weekly = planInfo?.includedUsagePeriod
+    ? planInfo.includedUsagePeriod === "INCLUDED_USAGE_PERIOD_WEEKLY"
+    : start != null && end != null && end > start && end - start <= 8 * 86_400_000;
+  const resetsAt = (weekly && planInfo?.includedUsageResetsAt) || (end ?? null);
   const windows: UsageWindow[] = [];
   const percent = (value: number) => Math.max(0, Math.min(100, value));
   // Cursor's own models and 3P models use separate pools (F#5982); the 3P bar is display only, like the Mac's.
-  const auto = usage.planUsage?.autoPercentUsed;
-  const api = usage.planUsage?.apiPercentUsed;
+  const auto = weekly ? null : usage.planUsage?.autoPercentUsed;
+  const api = weekly ? null : usage.planUsage?.apiPercentUsed;
   const total = auto != null && api != null ? auto : usage.planUsage?.totalPercentUsed;
   if (total != null)
-    windows.push({ label: "Plan usage", usedPercent: percent(total), resetsAt });
+    windows.push({ label: weekly ? "Weekly limit" : "Plan usage", usedPercent: percent(total), resetsAt });
   if (auto != null && api != null)
     windows.push({ label: "Plan · 3P", usedPercent: percent(api), resetsAt, model: "3p" });
   const spend = usage.spendLimitUsage;
   const limit = spend?.overallLimit ?? spend?.individualLimit;
   const used =
     spend?.overallLimit != null ? spend.overallUsed : spend?.individualUsed;
+  const now = new Date();
   if (limit)
     windows.push({
       label: "On-demand spend",
       usedPercent: percent(((used ?? 0) / limit) * 100),
-      resetsAt,
+      resetsAt: weekly ? Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1) : resetsAt,
+      // A reached cap pauses only paid extra usage. The weekly pool still works.
+      ...(weekly ? { model: "spend" } : {}),
     });
   return windows;
 }

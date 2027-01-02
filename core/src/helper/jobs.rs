@@ -184,6 +184,10 @@ const CHECK_SLOW: &str = "Cloudroom did not confirm access in time. The command 
 const CHECK_SIGNED_OUT: &str = "Cloudroom could not verify the sign-in on this computer. The command did not run. Ask the user to sign in again before retrying.";
 const CHECK_UNKNOWN: &str = "Cloudroom has no sandbox for this thread on the signed-in account. The command did not run. Ask the user to check which account is signed in on this computer.";
 const CHECK_FAILED: &str = "Cloudroom could not confirm access for this sandbox. The command did not run. If this keeps happening, ask the user to restart Cloudroom on their computer.";
+/// `mac status` asks the website again about a failed check at most this often per sandbox, and waits for it at most
+/// `RECHECK_WAIT`, well within Core's 10 s for an answer (#5682). As client.py's.
+const RECHECK: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
+const RECHECK_WAIT: Duration = Duration::from_secs(6);
 const BAD_COPY: &str = "This copy has a name or place the Mac cannot use, so nothing was copied.";
 pub(super) const STAGED_CHANGED: &str =
     "The staged copy on the Mac changed after it was checked, so nothing was copied. Try again.";
@@ -204,6 +208,14 @@ type CachedScope = (
     (Instant, SystemTime),
     Option<SystemTime>,
 );
+
+/// A sandbox's `mac status` re-check (`Jobs::pong`) while it runs, until it ends, however it ends.
+struct Rechecking(Arc<Jobs>, Key);
+impl Drop for Rechecking {
+    fn drop(&mut self) {
+        self.0.rechecking.lock().unwrap().remove(&self.1);
+    }
+}
 
 /// Whether an answer asked at `asked` still stands `keep` on, by both clocks: the wall clock goes on while the Mac
 /// sleeps, and `Instant` never goes back. As client.py's.
@@ -1242,9 +1254,12 @@ pub(super) struct Jobs {
     /// up another sandbox's (#5682).
     lists: Mutex<HashMap<Key, CachedScope>>,
     checking: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
-    /// Why each sandbox's last check failed (`limited`), until one passes, so its pongs tell `mac status` (#5682). This
-    /// and `checking` drop a sandbox once it leaves the awake list (`serve`).
-    unconfirmed: Mutex<HashMap<Key, &'static str>>,
+    /// Why each sandbox's last check failed (`limited`), and when the website was last asked, until one passes, so its
+    /// pongs tell `mac status` (#5682). This and `checking` drop a sandbox once it leaves the awake list (`serve`).
+    unconfirmed: Mutex<HashMap<Key, (&'static str, Instant)>>,
+    /// Sandboxes whose `mac status` re-check still runs (`Rechecking`): one at a time, so no command queues behind
+    /// several (#5682).
+    rechecking: Mutex<HashSet<Key>>,
     pub(super) wanted: Mutex<HashSet<Key>>,
     /// Each Mac command also goes to the website's Jev check (ADR 0224). It never delays the job: at most four reports
     /// in flight, a repeated command is skipped for an hour, and failures are dropped. Commands are kept as fixed-size
@@ -1328,6 +1343,7 @@ impl Jobs {
             lists: Mutex::default(),
             checking: Mutex::default(),
             unconfirmed: Mutex::default(),
+            rechecking: Mutex::default(),
             wanted: Mutex::default(),
             reviews: Mutex::default(),
             slots: AtomicUsize::new(0),
@@ -1603,7 +1619,13 @@ impl Jobs {
                         Some("job") => self.take(core, device, data),
                         Some("cancel") => self.cancel(data["id"].as_str().unwrap_or_default()),
                         Some("ping") => {
-                            self.pong(core, device, data["id"].as_str().unwrap_or_default());
+                            self.pong(
+                                core,
+                                device,
+                                data["id"].as_str().unwrap_or_default(),
+                                &data["jobs"],
+                                data["recheck"] == true,
+                            );
                         }
                         Some("pair") => return Err(Error::Http(403)),
                         _ => {}
@@ -1623,21 +1645,63 @@ impl Jobs {
         Ok(())
     }
 
-    /// Answers Core's liveness probe without running anything on this Mac.
-    pub(super) fn pong(&self, core: &Core, device: &str, id: &str) {
+    /// Answers Core's liveness probe without running anything on this Mac. Asked about jobs, it names those it still
+    /// holds, so Core ends a confirmed one whose result will never come (#382). Only then: older Cores refuse the field.
+    /// `mac status` asks to `recheck`: a failed check is asked again first, at most every `RECHECK` (#5682).
+    pub(super) fn pong(
+        self: &Arc<Self>,
+        core: &Core,
+        device: &str,
+        id: &str,
+        asked: &Value,
+        recheck: bool,
+    ) {
         if id.is_empty() {
             return;
         }
-        let (shared, headers) = (self.shared.clone(), core.headers.clone());
+        let recheck = recheck
+            && (self.unconfirmed.lock().unwrap().get_mut(&core.key)).is_some_and(|(_, at)| {
+                let due = at.elapsed() >= RECHECK
+                    && self.rechecking.lock().unwrap().insert(core.key.clone());
+                if due {
+                    *at = Instant::now();
+                }
+                due
+            });
+        let recheck = recheck.then(|| Rechecking(self.clone(), core.key.clone()));
+        let (jobs, core) = (self.clone(), core.clone());
         let url = format!("{}/v1/mac/results/{}", core.url, quote_url(id));
         let mut body = json!({"device": device, "state": "pong"});
-        // Why this sandbox's last command failed its check, so `mac status` says so (#5682). Older Cores ignore it.
-        if let Some(why) = self.unconfirmed.lock().unwrap().get(&core.key) {
-            body["stderr"] = json!(hex(why.as_bytes()));
+        if let Some(asked) = asked.as_array() {
+            let taken = &self.processes.lock().unwrap().taken;
+            let held = (asked.iter().take(64))
+                .filter_map(Value::as_str)
+                .filter(|job| taken.contains_key(*job));
+            body["jobs"] = json!(held.collect::<Vec<_>>());
         }
         tokio::spawn(async move {
-            let _ = shared
-                .control(&url, Some(&body), None, &headers, Duration::from_secs(5))
+            if let Some(running) = recheck {
+                let check = tokio::spawn({
+                    let (jobs, core) = (jobs.clone(), core.clone());
+                    async move {
+                        let _running = running;
+                        jobs.limited(&core).await
+                    }
+                });
+                let _ = tokio::time::timeout(RECHECK_WAIT, check).await; // A slower one still counts for the next.
+            }
+            // Why this sandbox's last command failed its check, so `mac status` says so (#5682). Older Cores ignore it.
+            if let Some((why, _)) = jobs.unconfirmed.lock().unwrap().get(&core.key) {
+                body["stderr"] = json!(hex(why.as_bytes()));
+            }
+            let _ = (jobs.shared)
+                .control(
+                    &url,
+                    Some(&body),
+                    None,
+                    &core.headers,
+                    Duration::from_secs(5),
+                )
                 .await;
         });
     }
@@ -1827,7 +1891,7 @@ impl Jobs {
                 self.unconfirmed
                     .lock()
                     .unwrap()
-                    .insert(core.key.clone(), why);
+                    .insert(core.key.clone(), (why, Instant::now()));
                 return Some(why.into());
             }
             drop(one);
@@ -2451,6 +2515,21 @@ impl Jobs {
         let failed = result["code"] != json!(0);
         let lower = err.to_ascii_lowercase();
         let read_only = level(&self.enabled().unwrap_or(Value::Null)) == "read-only";
+        // SIGTRAP reaches us directly (-5) or through the login shell (128 + 5).
+        if cfg!(target_os = "macos")
+            && sandboxed
+            && !truthy(&job["copy"])
+            && matches!(result["code"].as_i64(), Some(-5 | 133))
+            && out.is_empty()
+            && err.is_empty()
+        {
+            err.extend_from_slice(b"Cloudroom: macOS can stop App Store tools with SIGTRAP in the read-only sandbox. ");
+            err.extend_from_slice(if read_only {
+                &b"Ask the user to run the tool directly on the Mac.\n"[..]
+            } else {
+                b"With Ask first, use `room-cli mac run --write ...` to request approval to run outside the sandbox.\n"
+            });
+        }
         // Blocked local connections fail as EPERM, or as curl's "couldn't connect".
         if sandboxed
             && failed

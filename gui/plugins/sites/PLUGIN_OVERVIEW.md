@@ -3,7 +3,7 @@ One page for everything you host and store on Cloudroom, at the top left of your
 ## What you get
 
 - **Sites:** every `*.cloudroom.page` site your agents published. Open it, copy its link, make it public or private, or delete it.
-- **Files:** everything in your private storage. Open a file, copy a link that works for an hour, or delete it.
+- **Files:** everything in your private storage, with previews of your images. Filter by type, sort by newest, largest, or name, open a file, copy a link that works for an hour, or delete it.
 - What it all costs, in Cloud Credits a month.
 
 ## How it works

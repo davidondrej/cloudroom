@@ -23,6 +23,7 @@ export interface InlineDraftComposerProps {
   draft: PromptDraftState;
   execution: FollowUpPromptBoxProps["execution"];
   executionReadOnly?: boolean;
+  hideExecutionControls?: boolean;
   focusEndKey: string;
   historyResetKey?: string;
   isSubmitting: boolean;
@@ -52,6 +53,7 @@ export function InlineDraftComposer({
   draft,
   execution,
   executionReadOnly = true,
+  hideExecutionControls = false,
   focusEndKey,
   historyResetKey,
   isSubmitting,
@@ -110,6 +112,7 @@ export function InlineDraftComposer({
         contextWindowUsage={null}
         execution={execution}
         executionReadOnly={executionReadOnly}
+        hideExecutionControls={hideExecutionControls}
         permission={permission}
         permissionReadOnly
         permissionInToolbar

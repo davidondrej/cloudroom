@@ -30,7 +30,6 @@ import { formatUsageReset } from "@cloudroom/shared-ui/lib/usage-format";
 import { useUpdateGeneralSettings } from "@/hooks/mutations/settings-mutations";
 import { useUpdateThread } from "@/hooks/mutations/thread-state-mutations";
 import { callPluginRpc } from "@/lib/plugins/sdk-hooks";
-import { sdk } from "@/lib/net/sdk";
 import { useEnvironment } from "@/hooks/queries/environment-queries";
 import { useSystemConfig, useSystemProviders } from "@/hooks/queries/system-queries";
 import {
@@ -214,12 +213,6 @@ export function PlanLimitRow({
       queryClient.setQueryData(queryKey, runAt - RETRY_DELAY_MS);
       void queryClient.invalidateQueries({ queryKey: wakeKey(threadId), exact: true });
     },
-  });
-  // After a new Cloud sign-in, the turn the limit stopped runs again.
-  const resume = useMutation({
-    meta: { errorMessage: "Couldn't continue the thread." },
-    mutationFn: () => sdk.threads.retry({ threadId, reason: "Switched account" }),
-    onError: () => setBusy(null),
   });
   const pending = accountSwitch.isPending;
   useEffect(() => {
@@ -761,10 +754,6 @@ export function PlanLimitRow({
         <AntigravityCloudDialog
           mode={signIn ? "google" : null}
           onClose={() => setSignIn(false)}
-          onConnected={() => {
-            setBusy("Switching account");
-            resume.mutate();
-          }}
         />
       ) : null}
       {uncensoredGate ? (

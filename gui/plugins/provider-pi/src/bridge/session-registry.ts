@@ -56,9 +56,11 @@ export class ThreadSessionOwner {
     readonly threadId: string,
     initial: SessionGeneration,
     resolveSharedContextWindow: PiModelContextWindowResolver,
+    closeTextBeforeTools = false,
   ) {
     this.active = initial;
     this.translator = createPiDeltaTranslator({
+      closeTextBeforeTools,
       resolveModelContextWindow: (lastAssistant) => {
         const live = this.active.session.getLiveModel();
         if (
@@ -115,6 +117,7 @@ export interface SessionRegistryHooks {
   resolvePendingToolCalls: (scope: object, message: string) => void;
   extensionUi: ExtensionUiCoordinator;
   resolveContextWindow: PiModelContextWindowResolver;
+  closeTextBeforeTools?: () => boolean;
   onLiveModelDiscovered: (model: {
     id: string;
     provider: string;
@@ -309,6 +312,7 @@ export class ThreadSessionRegistry {
       args.threadId,
       gen,
       this.hooks.resolveContextWindow,
+      this.hooks.closeTextBeforeTools?.(),
     );
     ownerRef = owner;
     this.owners.set(args.threadId, owner);

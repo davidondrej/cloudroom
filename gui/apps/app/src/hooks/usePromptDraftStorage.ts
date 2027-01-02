@@ -25,6 +25,7 @@ export type PromptDraftScope =
   | { kind: "automation-edit"; automationId: string }
   | { kind: "new-thread" }
   | { kind: "plugin-new-thread"; key: string }
+  | { kind: "talk-bar"; id: number }
   | { kind: "thread"; projectId: string; threadId: string };
 
 interface PromptDraftCacheEntry {
@@ -238,6 +239,12 @@ function subscribePromptDraft(
     existingListeners.delete(listener);
     if (existingListeners.size === 0) {
       promptDraftSubscribers.delete(storageKey);
+      const cached = promptDraftCache.get(storageKey);
+      if (cached && isPromptDraftEmpty(cached.draft) && !pendingPromptDraftStorageKeys.has(storageKey))
+        promptDraftCache.delete(storageKey);
+      // Empty ones are cheap to find again, and each new chat or voice message would leave one.
+      if (failedMessagesCache.get(storageKey) === NO_FAILED_MESSAGES)
+        failedMessagesCache.delete(storageKey);
     }
   };
 }
@@ -308,7 +315,8 @@ const failedMessagesCache = new Map<string, FailedPromptMessage[]>();
 const deniedFailedMessageScans = new Set<string>(); // Scanned while storage was denied: rescan once it works.
 const unsavedFailedMessages = new Map<string, FailedPromptMessage>(); // Storage full: kept for this session.
 // Pending sends persisted so a reload recovers them as failed messages, hidden in this tab while still in flight.
-const inFlightPendingKeys = new Set<string>();
+// False means the last edit didn't fit, but the prior version is still on disk.
+const inFlightPendingKeys = new Map<string, boolean>();
 const failedMessageKey = (storageKey: string, id: string) => `${FAILED_MESSAGES_PREFIX}${storageKey}:${id}`;
 const pendingMessageKey = (storageKey: string, id: string) => `${PENDING_MESSAGES_PREFIX}${storageKey}:${id}`;
 
@@ -327,7 +335,7 @@ function readFailedMessages(storageKey: string | null): FailedPromptMessage[] {
   try {
     for (let index = 0; index < window.localStorage.length; index += 1) {
       const key = window.localStorage.key(index);
-      if (!key?.startsWith(prefix)) continue;
+      if (!key?.startsWith(prefix) || byKey.has(key)) continue;
       try {
         const { uncertain, request, ...draft } = JSON.parse(readStoredPromptDraftValue(key) ?? "") as Omit<FailedPromptMessage, "id">;
         const id = key.slice(prefix.length);
@@ -348,6 +356,17 @@ function readFailedMessages(storageKey: string | null): FailedPromptMessage[] {
   failedMessagesCache.set(storageKey, result);
   return result;
 }
+
+let lastMessageAt = 0;
+/** Starts with the time, a new one for each, so messages sort oldest first. */
+function createPromptMessageId(): string {
+  lastMessageAt = Math.max(Date.now(), lastMessageAt + 1);
+  return `${lastMessageAt.toString(36).padStart(9, "0")}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+const SPOKEN_SUFFIX = "-spoken";
+/** For words said into the talk bar. */
+export const createSpokenMessageId = () => createPromptMessageId() + SPOKEN_SUFFIX;
 
 function adoptLegacyFailedMessages(legacyPrefix: string, prefix: string): void {
   const keys: string[] = [];
@@ -384,41 +403,118 @@ function changeFailedMessage(storageKey: string, id: string, message?: FailedPro
   return saved;
 }
 
+/** Removes one for good, with a pending copy that stayed when storage was full. */
+function removeFailedMessage(storageKey: string, id: string): void {
+  const pendingKey = pendingMessageKey(storageKey, id);
+  try {
+    window.localStorage.removeItem(pendingKey);
+    inFlightPendingKeys.delete(pendingKey);
+  } catch {}
+  changeFailedMessage(storageKey, id);
+}
+
+/** Another window may have taken a pending message for a send that never ended. */
+function dropFailedCopy(storageKey: string, id: string): void {
+  const key = failedMessageKey(storageKey, id);
+  if (window.localStorage.getItem(key) === null) return;
+  window.localStorage.removeItem(key);
+  failedMessagesCache.delete(storageKey);
+  emitPromptDraftChange(storageKey);
+}
+
+/** Shows text nobody sent as a failed message. It takes the place of `replace`, the text it corrects, but not of the same
+ *  message edited since, or still on its way. False: not saved, only shown. */
+function setTextAside(storageKey: string, messageId: string, text: string, replace?: string): boolean {
+  const pending = pendingMessageKey(storageKey, messageId);
+  // Another window may still own the message, even after this window recovered its pending copy.
+  const old = readFailedMessages(storageKey).find(({ id }) => id === messageId);
+  const isTaken =
+    inFlightPendingKeys.has(pending) ||
+    readStoredPromptDraftValue(pending) !== null ||
+    (old !== undefined && (old.uncertain || old.draft.text !== replace));
+  const id = isTaken ? createSpokenMessageId() : messageId;
+  // Its Cloud request stays too: it only counts for the same words.
+  return changeFailedMessage(storageKey, id, {
+    uncertain: false,
+    ...(isTaken ? {} : old),
+    id,
+    draft: { ...EMPTY_PROMPT_DRAFT, text },
+  });
+}
+
 /** Persists a submitted message while it is in flight (hidden in this tab, shown as a failed message after a reload).
- *  Call the returned release function once the send settles, before any `restoreFailedSend`. */
+ *  Call the returned release function once the send settles, before any `restoreFailedSend`.
+ *  Text that still changes passes its own `id`, so a newer copy takes the old one's place, or leaves it if storage is full. */
 export function holdPendingPromptMessage(
   storageKey: string | null,
   draft: PromptDraftState,
   request?: FailedPromptMessage["request"],
+  id = createPromptMessageId(),
 ): () => void {
   if (!storageKey || typeof window === "undefined" || isPromptDraftEmpty(draft)) {
     return () => undefined;
   }
-  const id = `${Date.now().toString(36).padStart(9, "0")}-${Math.random().toString(36).slice(2, 8)}`;
   const key = pendingMessageKey(storageKey, id);
-  inFlightPendingKeys.add(key);
+  const hadCopy = inFlightPendingKeys.has(key);
+  inFlightPendingKeys.set(key, true);
   try {
     const serialized = JSON.parse(serializePromptDraftStorage(draft) ?? "{}") as object;
     window.localStorage.setItem(
       key,
       JSON.stringify({ ...serialized, uncertain: true, ...(request ? { request } : {}) }),
     );
+    dropFailedCopy(storageKey, id);
   } catch {
-    inFlightPendingKeys.delete(key);
-    return () => undefined;
+    if (!hadCopy) {
+      inFlightPendingKeys.delete(key);
+      return () => undefined;
+    }
+    inFlightPendingKeys.set(key, false);
   }
   return () => {
     if (!inFlightPendingKeys.delete(key)) return;
     try {
       window.localStorage.removeItem(key);
+      dropFailedCopy(storageKey, id);
     } catch {}
   };
 }
 
-/** A send of this exact draft is starting: its waiting copy goes; a new failure adds it back. */
+/** What `holdPendingPromptMessage` saved under this id didn't go out, so it becomes a failed message. Under the same id,
+ *  since another window may have done that already, and without a moment in which no copy is saved. False: not saved, only shown. */
+function failPendingMessage(storageKey: string, message: FailedPromptMessage): boolean {
+  const key = pendingMessageKey(storageKey, message.id);
+  let saved = changeFailedMessage(storageKey, message.id, message);
+  try {
+    const copy = window.localStorage.getItem(key);
+    window.localStorage.removeItem(key);
+    // Storage full: there is room for one copy, not for two. If not even that, the next start finds the old one.
+    saved ||= changeFailedMessage(storageKey, message.id, message);
+    if (!saved && copy !== null) window.localStorage.setItem(key, copy);
+  } catch {}
+  // Stays in flight if it's still there, or this window would read it as a second failed message.
+  if (saved) inFlightPendingKeys.delete(key);
+  return saved;
+}
+
+/** The failed message with this draft, typed in this composer. Spoken ones were for somewhere else, so the same words are another message. */
+const findTypedMessage = (storageKey: string, draft: PromptDraftState) =>
+  readFailedMessages(storageKey).find(
+    (message) => !message.id.endsWith(SPOKEN_SUFFIX) && arePromptDraftStatesEqual(message.draft, draft),
+  );
+
+// A restored message can have the same words as another failure from a different destination.
+const restoredMessageIds = new WeakMap<PromptDraftState, string>();
+
 function takeFailedMessage(storageKey: string, draft: PromptDraftState): void {
-  const match = readFailedMessages(storageKey).find((message) => arePromptDraftStatesEqual(message.draft, draft));
-  if (match) changeFailedMessage(storageKey, match.id);
+  const restored = restoredMessageIds.get(draft);
+  if (restored) {
+    if (readFailedMessages(storageKey).some(({ id }) => id === restored))
+      removeFailedMessage(storageKey, restored);
+    return;
+  }
+  const match = findTypedMessage(storageKey, draft);
+  if (match) removeFailedMessage(storageKey, match.id);
 }
 
 export interface FailedSend {
@@ -436,8 +532,8 @@ function restoreFailedPromptDraft(
   if (!storageKey || isPromptDraftEmpty(failed)) return;
   if (arePromptDraftStatesEqual(readPromptDraft(storageKey), failed)) return;
   if (cleared && refused && restorePromptDraftIfEmpty(storageKey, failed)) return;
-  if (readFailedMessages(storageKey).some((message) => arePromptDraftStatesEqual(message.draft, failed))) return;
-  const id = `${Date.now().toString(36).padStart(9, "0")}-${Math.random().toString(36).slice(2, 8)}`;
+  if (findTypedMessage(storageKey, failed)) return;
+  const id = createPromptMessageId();
   const message = { id, draft: failed, uncertain: !refused, ...(request ? { request } : {}) };
   // Storage full: do what main does (back into an empty composer), so a reload is never worse than main.
   if (!changeFailedMessage(storageKey, id, message) && restorePromptDraftIfEmpty(storageKey, failed)) {
@@ -454,7 +550,7 @@ export function useFailedPromptMessages(storageKey: string) {
   );
   const dismiss = useCallback(() => {
     const [failed] = readFailedMessages(storageKey);
-    if (failed) changeFailedMessage(storageKey, failed.id);
+    if (failed) removeFailedMessage(storageKey, failed.id);
   }, [storageKey]);
   const restore = useCallback((): boolean => {
     const [failed] = readFailedMessages(storageKey);
@@ -463,6 +559,7 @@ export function useFailedPromptMessages(storageKey: string) {
     const unchanged = isPromptDraftEmpty(current);
     const next = unchanged ? failed.draft : prependPromptDraft(failed.draft, current);
     if (!next) return false;
+    restoredMessageIds.set(next, failed.id);
     writePromptDraft(storageKey, next);
     try {
       // Unchanged text sends with its first request ID, so the server's delivery check can dedupe it.
@@ -470,7 +567,7 @@ export function useFailedPromptMessages(storageKey: string) {
     } catch {}
     // Not saved (storage full): keep the notice so a reload can't lose both copies. Sending it removes the notice.
     if (readStoredPromptDraftValue(storageKey) !== serializePromptDraftStorage(next)) return true;
-    changeFailedMessage(storageKey, failed.id);
+    removeFailedMessage(storageKey, failed.id);
     return true;
   }, [storageKey]);
   const uncertain = messages.some((message) => message.uncertain);
@@ -528,6 +625,17 @@ function adoptLegacyValue(legacyKey: string, key: string): void {
   } catch {} // Storage denied or full: the old key stays and moves on a later read.
 }
 
+const TALK_DRAFT_PREFIX = `${PROMPT_DRAFT_STORAGE_PREFIX}:talk-bar:`;
+/** Session ids start at launch time and count up. Leave room for overlapping sends in this run. */
+export function clearStaleTalkDrafts(id: number): void {
+  for (const key of Object.keys(localStorage)) {
+    const draft = key.replace(/^(?:cloudroom-request:|room\.(?:failed|pending)-messages:)/, "");
+    if (!draft.startsWith(TALK_DRAFT_PREFIX)) continue;
+    const old = /^(\d+)-\d+(?::|$)/.exec(draft.slice(TALK_DRAFT_PREFIX.length));
+    if (old && Math.abs(Number(old[1]) - id) > 5_000) localStorage.removeItem(key);
+  }
+}
+
 function getPromptDraftStorageKey(scope: PromptDraftScope): string {
   if (scope.kind === "automation-edit") {
     const normalizedAutomationId = normalizeStorageSegment(scope.automationId);
@@ -535,6 +643,9 @@ function getPromptDraftStorageKey(scope: PromptDraftScope): string {
   }
   if (scope.kind === "new-thread") {
     return `${PROMPT_DRAFT_STORAGE_PREFIX}-draft-${PROMPT_DRAFT_STORAGE_VERSION}`;
+  }
+  if (scope.kind === "talk-bar") {
+    return `${TALK_DRAFT_PREFIX}${scope.id}-${PROMPT_DRAFT_STORAGE_VERSION}`;
   }
   if (scope.kind === "plugin-new-thread") {
     const normalizedKey = normalizeStorageSegment(scope.key);
@@ -557,6 +668,10 @@ export function getPromptDraftAccessor(scope: PromptDraftScope): {
   getCurrent: () => PromptDraftState;
   subscribe: (listener: () => void) => () => void;
   setDraft: (draft: PromptDraftState) => void;
+  /** False: `holdPendingPromptMessage` had no space to save it. */
+  hasPendingMessage: (id: string) => boolean;
+  failPendingMessage: (message: FailedPromptMessage) => boolean;
+  setTextAside: (messageId: string, text: string, replace?: string) => boolean;
   addQuote: ThreadTimelineAddToChatHandler;
 } {
   const storageKey = getPromptDraftStorageKey(scope);
@@ -565,6 +680,9 @@ export function getPromptDraftAccessor(scope: PromptDraftScope): {
     getCurrent: () => readPromptDraft(storageKey),
     subscribe: (listener) => subscribePromptDraft(storageKey, listener),
     setDraft: (draft) => writePromptDraft(storageKey, draft),
+    hasPendingMessage: (id) => inFlightPendingKeys.get(pendingMessageKey(storageKey, id)) === true,
+    failPendingMessage: (message) => failPendingMessage(storageKey, message),
+    setTextAside: (messageId, text, replace) => setTextAside(storageKey, messageId, text, replace),
     addQuote: (text, attachments, source) =>
       addQuoteToPromptDraft(storageKey, text, attachments, source),
   };

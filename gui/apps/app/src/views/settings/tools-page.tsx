@@ -11,6 +11,8 @@ import {
   getPluginsRoutePath,
   getRootComposeRoutePath,
 } from "@cloudroom/client-core";
+import { DIRECTOR_PLUGIN_ID } from "@cloudroom/domain";
+import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { buildPluginEditThreadPrompt } from "@cloudroom/shared-ui/resource-edit-prompt";
@@ -260,6 +262,10 @@ export function PluginsView({ pluginId }: { pluginId?: string } = {}) {
   const returnTriggerRef = useRef<HTMLButtonElement | null>(null);
   const listQuery = usePluginList({ enabled: true });
   const installed = pluginId !== undefined && (listQuery.data?.plugins.some((p) => p.id === pluginId) ?? false);
+  // Phones and a Director that ran before get no onboarding, so there a click still opens its page: it must not
+  // silently restart a Director that was left on.
+  const compact = useIsCompactViewport();
+  const directorIsNew = !compact && listQuery.data?.plugins.some((p) => p.id === DIRECTOR_PLUGIN_ID && !p.enabled && !p.ranBefore);
 
   useEffect(() => {
     if (pluginId !== undefined) return;
@@ -280,6 +286,11 @@ export function PluginsView({ pluginId }: { pluginId?: string } = {}) {
           <ViewportBox>
             <PluginsOverview
               onOpenPlugin={(nextId, trigger, marketplace, query) => {
+                // Its onboarding starts on this page, so a click flips its switch instead of opening Settings (David, 2027-01-02).
+                if (nextId === DIRECTOR_PLUGIN_ID && directorIsNew) {
+                  trigger.closest(':has([role="switch"])')?.querySelector<HTMLElement>('[role="switch"]')?.click();
+                  return;
+                }
                 returnTriggerRef.current = trigger;
                 openPlugin(nextId, marketplace, query);
               }}

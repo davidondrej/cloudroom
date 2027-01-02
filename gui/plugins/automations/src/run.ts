@@ -32,6 +32,7 @@ import {
   listThreadAutomationsPausedForReason,
   parseAutomationTrigger,
   pauseAutomationsForThread,
+  runAgainSoon,
   markAutomationThread,
   setAutomationEnabled,
   setAutomationRunSentId,
@@ -45,8 +46,10 @@ import {
   canHealModel,
   clearModelHealed,
   fallbackNote,
+  hasBackup,
   holdsResetTime,
   isModelUnavailableError,
+  limitSkipped,
   loopAgent,
   markModelHealed,
   moveThread,
@@ -76,6 +79,7 @@ type RunFailureHandler = (
   failureKind?: AutomationFailureKind | null,
 ) => void;
 type AgentThreadsSdk = {
+  queuedMessages?: Pick<RoomPluginApi["sdk"]["threads"]["queuedMessages"], "list">;
   get(
     args: Parameters<RoomPluginApi["sdk"]["threads"]["get"]>[0],
   ): Promise<unknown>;
@@ -1085,8 +1089,13 @@ export function failedOnSignIn(
   );
 }
 
-const CLOUDROOM_LIMIT_ERROR =
-  /out of Cloud Credits|Cloudroom's free usage for today is used up/i;
+/** Missing credit is a plan limit too. Grok Build and Cursor run other makers' models on prepaid credit. */
+const CREDIT_ERRORS: Record<string, RegExp> = {
+  "cloudroom-agent":
+    /out of Cloud Credits|Cloudroom's free usage for today is used up/i,
+  "acp-grok": /\bcredits?\b|\b402\b/i,
+  "acp-cursor": /\bcredits?\b|\b402\b/i,
+};
 
 export async function closeAutomationRunForSettledThread(
   room: AgentRunApi,
@@ -1094,6 +1103,8 @@ export async function closeAutomationRunForSettledThread(
   args: {
     threadId: string;
     threadCreatedAt?: number;
+    threadArchivedAt?: number | null;
+    executionTarget?: "local" | "cloud";
     status: "idle" | "failed";
     error?: string | null;
     rateLimited?: boolean;
@@ -1119,7 +1130,7 @@ export async function closeAutomationRunForSettledThread(
     runPrevGitSha.delete(run.id);
     const stopped =
       args.status === "idle" &&
-      (await stoppedRunSkip(room, run, args.threadId, args.threadCreatedAt, true));
+      (await stoppedRunSkip(room, run, args.threadId, args.threadCreatedAt, args));
     const softRefused =
       args.status === "idle" && !stopped && run.failureKind !== "reported"
         ? await checkLocalLoopSoftRefusal(room, db, run, args.threadId)
@@ -1131,8 +1142,12 @@ export async function closeAutomationRunForSettledThread(
     const rateLimited =
       Boolean(args.rateLimited) ||
       (args.status === "failed" &&
-        args.provider === "cloudroom-agent" &&
-        CLOUDROOM_LIMIT_ERROR.test(error));
+        CREDIT_ERRORS[args.provider ?? ""]?.test(error) === true);
+    // Read before this run closes, so it means the run before it: two stops in a row never start a third run.
+    const runsAgain =
+      rateLimited &&
+      run.trigger === "schedule" &&
+      !limitSkipped(db, run.automationId);
     // A plan limit is the agent's account, not the loop: skip the run, so it never counts toward a pause. So is a
     // failed login of a one-agent repeating loop's own agent, which also holds the loop until it signs in again (#609).
     const closed = stopped
@@ -1213,6 +1228,8 @@ export async function closeAutomationRunForSettledThread(
         );
       }
     }
+    if (runsAgain && automation && (await hasBackup(room.sdk, automation)))
+      runAgainSoon(db, automation.id, now);
     if (automation) changedProjects.add(automation.projectId);
   }
   for (const projectId of changedProjects) {
@@ -1329,6 +1346,7 @@ type TurnEvent = {
     requestId?: string;
     retryOfRequestId?: string;
     queuedMessageId?: string;
+    target?: { kind: string };
     input?: { type?: string; text?: string; visibility?: string }[];
     operation?: string;
     metadata?: { resend?: unknown };
@@ -1478,10 +1496,40 @@ async function stoppedRunSkip(
   run: AutomationRunRow,
   threadId: string,
   threadCreatedAt: number | undefined,
-  live = false,
+  live?: { threadArchivedAt?: number | null; executionTarget?: "local" | "cloud" },
 ): Promise<ReconcileOutcome | null> {
-  if ((threadCreatedAt ?? 0) < run.startedAt) return null;
+  const reused = (threadCreatedAt ?? 0) < run.startedAt;
   try {
+    if (reused) {
+      if (live?.threadArchivedAt == null || live.threadArchivedAt < run.startedAt) return null;
+      // Archive can make a reused thread idle while this run's message still waits (#4712).
+      const queued = run.sentId?.includes("#");
+      if (queued && live.executionTarget === "cloud") {
+        // Idle hides Cloud prompts still being sent. Core uses the queued ID as the turn ID.
+        const starts = (await room.sdk.threads.events!.list({
+          threadId, types: ["turn/started"], order: "desc", limit: "100",
+        })) as TurnEvent[];
+        if (starts.some((event) => run.sentId?.startsWith(`${event.scope.turnId}#`))) return null;
+      } else if (queued) {
+        const queue = await room.sdk.threads.queuedMessages!.list({ threadId });
+        if (!queue.some((row) => queuedSentId(row.id, row.content) === run.sentId)) return null;
+      } else {
+        // Cloud shows a prompt on an idle thread as requested before Core starts it. Its send returns no ID.
+        const [last] = (await room.sdk.threads.events!.list({
+          threadId,
+          types: ["client/turn/requested", "turn/started", "turn/input/accepted", "turn/completed"],
+          order: "desc",
+          limit: "1",
+        })) as TurnEvent[];
+        if (last?.type !== "client/turn/requested" || last.data.target?.kind !== "new-turn") return null;
+        const ours = run.sentId
+          ? last.data.requestId === run.sentId
+          : (last.createdAt ?? 0) >= run.startedAt &&
+            last.data.input?.some((block) => /^\[room-cli automation due:([^\s\]]+)/.exec(block.text ?? "")?.[1] === run.automationId);
+        if (!ours) return null;
+      }
+      return { status: "skipped", skipReason: `target thread ${threadId} is archived`, keepFailureStreak: true };
+    }
     const events = (await room.sdk.threads.events!.list({
       threadId,
       types: ["turn/started", "turn/completed", "system/thread/interrupted"],
@@ -1506,7 +1554,9 @@ async function stoppedRunSkip(
       keepFailureStreak: true,
     };
   } catch (error) {
-    const skipReason = `outcome unavailable: ${errorMessage(error)}`;
+    const skipReason = reused
+      ? "outcome unavailable: archived target thread"
+      : `outcome unavailable: ${errorMessage(error)}`;
     return { status: "skipped", skipReason, keepFailureStreak: true };
   }
 }

@@ -6,6 +6,7 @@ import { QueryClientContext } from "@tanstack/react-query";
 import { useStore } from "jotai";
 import { setPluginEnabled } from "@/hooks/queries/plugin-settings-queries";
 import { sidebarNavigationQueryKey } from "@/hooks/queries/query-keys";
+import { isSettingsRoutePath } from "@/hooks/useAppSettingsRouteMemory";
 import { getPluginPanelRoutePluginId } from "@/lib/links/routes";
 import { getRootComposeRoutePath } from "@cloudroom/client-core";
 import {
@@ -78,7 +79,19 @@ export function useSetPluginEnabled() {
           queryKey: sidebarNavigationQueryKey(),
         });
       }
-      if (enabled) return;
+      if (enabled) {
+        // Its onboarding points at the app's sidebar, which Settings hides (David, 2027-01-02).
+        if (
+          pluginId === DIRECTOR_PLUGIN_ID &&
+          isSettingsRoutePath(latestPathnameRef.current)
+        ) {
+          const layout = atomStore.get(splitLayoutAtom);
+          void navigate(
+            (layout && focusedPaneRoute(layout)) ?? getRootComposeRoutePath(),
+          );
+        }
+        return;
+      }
 
       const previousLayout = atomStore.get(splitLayoutAtom);
       const nextLayout = stripPluginPanesFromLayout(previousLayout, pluginId);

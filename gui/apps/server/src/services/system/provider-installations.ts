@@ -119,6 +119,15 @@ export interface ProviderCliInstallSummary {
   installed: boolean | null;
 }
 
+/** Drops terminal codes and keeps each line's newest frame: Hermes redraws its status line after a `\r`. */
+function withoutRedraws(output: string): string {
+  return output
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-9;?]*[A-Za-z]/gu, "")
+    .split("\n")
+    .map((line) => line.split("\r").filter((frame) => frame.trim()).at(-1) ?? "")
+    .join("\n");
+}
+
 /** Summarizes a CLI install/update stream for both local logs and `cli_install` telemetry. */
 export function summarizeProviderCliInstall(
   events: readonly ProviderCliInstallEvent[],
@@ -143,10 +152,16 @@ export function summarizeProviderCliInstall(
     return { ok: true, repair, code: null, exitCode, signal, message: null, fromVersion, targetVersion, actualVersion, installed };
   }
   const lastStart = events.map((event) => event.type).lastIndexOf("started");
-  const tail = events
+  // A Hermes timeout keeps the output too, so we see which step it stopped in.
+  const hermesTimeout =
+    error?.type === "error" &&
+    error.provider === "acp-hermes-agent" &&
+    error.message === "Provider installation timed out.";
+  const output = events
     .slice(lastStart + 1)
     .map((event) => (event.type === "output" ? event.text : ""))
-    .join("")
+    .join("");
+  const tail = (hermesTimeout ? withoutRedraws(output) : output)
     .replace(/\x1b\[[0-9;?]*[A-Za-z]|[⠀-⣿]/gu, "")
     .split("\n")
     .map((line) => line.trim())
@@ -166,7 +181,7 @@ export function summarizeProviderCliInstall(
     (done?.type === "completed" ? "non_zero_exit" : error?.type === "error" ? "spawn_error" : "no_completed_event");
   const message =
     error?.type === "error"
-      ? error.code === "verification_failed" && tail
+      ? (error.code === "verification_failed" || hermesTimeout) && tail
         ? `${tail} — ${error.message}`
         : error.message
       : tail
@@ -322,6 +337,8 @@ export async function serializeProviderInstallation<T>(
 }
 
 const PROVIDER_CLI_INSTALL_TIMEOUT_MS = 15 * 60 * 1000;
+/** Above the host's own 30 minutes for Hermes, so its error arrives instead of a bare timeout. */
+const HERMES_CLI_INSTALL_TIMEOUT_MS = 35 * 60 * 1000;
 
 export async function runProviderCliInstall(
   deps: WorkSessionDeps,
@@ -370,7 +387,10 @@ export async function runProviderCliInstall(
       }
       return callHostOnlineRpcForWork(deps, {
         hostId: args.hostId,
-        timeoutMs: PROVIDER_CLI_INSTALL_TIMEOUT_MS,
+        timeoutMs:
+          args.provider === "acp-hermes-agent"
+            ? HERMES_CLI_INSTALL_TIMEOUT_MS
+            : PROVIDER_CLI_INSTALL_TIMEOUT_MS,
         command: {
           type: "provider.installation.run",
           providerId: args.provider,

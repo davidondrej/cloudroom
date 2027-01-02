@@ -182,11 +182,12 @@ export const turnText = (data: Record<string, unknown>): string =>
     })
     .join(" ");
 
-/** The user's own words in a `client/turn/requested` payload, or null for automated and agent turns. */
+/** The user's own words in a `client/turn/requested` payload, or null for automated and agent turns, and for a teammate's
+ *  message in a Multiplayer thread (`guest`): a person, but never the user. */
 export function userText(data: Record<string, unknown>): string | null {
   // The events API fills `systemMessageKind: "unlabeled"` into every stored turn that has none, the user's own included.
   const systemKind = data.systemMessageKind !== undefined && data.systemMessageKind !== null && data.systemMessageKind !== "unlabeled";
-  if (data.initiator !== "user" || data.senderThreadId || data.retryOfRequestId || systemKind) return null;
+  if (data.initiator !== "user" || data.guest === true || data.senderThreadId || data.retryOfRequestId || systemKind) return null;
   const raw = turnText(data);
   return NON_HUMAN_PREFIX.test(raw.trimStart()) ? null : raw;
 }
@@ -502,7 +503,7 @@ export function miniScanPrompt(entries: readonly UpskillEntry[], options?: { act
 
 ${goalLine}
 Skip one-off tasks and duplicates.
-Use \`room-cli thread log <id>\` only if a short reply needs context.
+Use \`room-cli thread log <id>\` only if a short reply needs context. A log also shows teammates' and agents' messages: context only, never the user's habits.
 Run \`room-cli director lessons --compact\` when unsure what is saved or to get an \`auto\` lesson ID.
 - Nothing genuinely new? Reply in one short line and save nothing.
 - Refine or merge an existing \`auto\` rule? Run \`room-cli director learn update <id> --auto --words "<short rule>" --meaning "<one-sentence habit>"\` (and \`room-cli director learn forget <dup-id> --auto\` if merging two \`auto\` rules).

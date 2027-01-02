@@ -2,15 +2,30 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
-## 232
+## 233
 
-Every agent has its own animation (2027-01-01)
+Adjust Grok effort in running threads (2027-01-02)
 
 ### Changes
 
+- Change Grok Build's effort in a running Cloud thread, and see one usage card when it shares a plan with Cursor.
+- On a Mac, hold Right Cmd in any app to talk to your Director or start a thread.
+- Sites & files shows your stored files as a gallery with previews, type tabs, and sorting.
+- Videos get new controls with one-click jumps and speeds, and several open files get their own row of tabs.
+- Cloudroom Agent and Uncensored threads show what the agent is thinking as it works.
+- Cloud threads that ran while your laptop slept load their new messages before you open them.
+- Hermes installs more reliably and lets you pick a model before you sign in.
+- Security fixes.
+
+## 232
+
+Grok 5 in Grok Build (2027-01-01)
+
+### Changes
+
+- Grok Build runs Grok 5 on your computer and in the Cloud, and /grok switches to it.
 - The Working animation matches the logo and colors of the agent you use.
 - Fresh thread works on Cloud threads too, and brings your subagents and loops along.
-- Grok Build runs Grok 5 on your computer and in the Cloud, and /grok switches to it.
 - Switch a Cloud thread's agent or model from your phone, even with your computer off.
 - An open file in the right panel takes one row at the top instead of two.
 - Replies on slow Windows PCs fail less often, and Hermes gets more time to start.

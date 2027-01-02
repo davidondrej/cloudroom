@@ -1090,7 +1090,7 @@ async fn archive(
     manager.set_archived(&id, body.archived)?;
     if body.archived {
         let base: String = body.request_id.chars().take(56).collect();
-        let _ = manager.command(&id, format!("{base}_stop"), "stop", json!({}));
+        let _ = manager.command(&id, format!("archive_{base}"), "stop", json!({}));
         let _ = manager.command(
             &id,
             format!("{base}_sleep"),

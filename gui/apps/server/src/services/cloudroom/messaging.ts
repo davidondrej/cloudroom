@@ -78,7 +78,7 @@ export class CloudMessaging {
     const project = this.rt.host.getProject(request.projectId);
     if (!project) throw new ApiError(404, "project_not_found", "Project not found");
     if (!isCloudProvider(request.providerId) || (!fork && (request.originKind || request.sourceThreadId)) || request.sendAt || request.pluginSubmission || (request.environment.type !== "project-default" && !codeFrom)) {
-      throw new ApiError(400, "cloudroom_unsupported", "Cloud supports new Codex, Pi, Grok Build, Cursor, fx, opencode, Hermes Agent, Devin, Droid, Kimi Code, Antigravity, OpenClaw, Agent Zero, omp, A0 Lite and Claude Code threads in a cloud folder. Forks, scheduling and native machine targets are not supported.");
+      throw new ApiError(400, "cloudroom_unsupported", "Choose a supported agent in a Cloud folder. Check room-cli cloud status --json for available agents. Omit scheduling and native machine options.");
     }
     if (request.permissionMode && request.permissionMode !== "full") throw new ApiError(400, "cloudroom_unsupported", "Cloud uses the full permission mode; restricted modes are not supported.");
     if (request.startedOnBehalfOf || request.sourceSeqEnd !== undefined) throw new ApiError(400, "cloudroom_unsupported", "Cloud continuation and delegated starts are not enabled.");
@@ -405,7 +405,7 @@ export class CloudMessaging {
       ? this.rt.host.leadingAgentOnlyInput(z.array(promptInputSchema).catch([]).parse(JSON.parse(previous.input).content))
       : this.rt.host.deferredFirstTurnContext(thread)?.input ?? [];
     if (seed.length && payload.input[0]?.visibility !== "agent-only") payload = { ...payload, input: [...seed, ...payload.input] };
-    if (!options?.skipPluginMentionResolution) payload = { ...payload, input: await this.rt.host.resolvePluginMentions(payload.input, thread.id) };
+    if (!options?.skipPluginMentionResolution) payload = { ...payload, input: await this.rt.host.resolvePluginMentions(payload.input, thread.id, payload.senderThreadId) };
     const reasoning = payload.reasoningLevel ?? (previous ? commandReasoning(previous.input) ?? saved.reasoning : this.queue.currentReasoning(thread.id, saved));
     // live() runs before this send saves anything: say whether the message is saved (maybe by an overlapping attempt
     // with the same request ID while this one waited), so it isn't sent twice.
@@ -558,7 +558,7 @@ export class CloudMessaging {
     const known = sandboxThread(saved.coreUrl) ? await this.rt.savedCapabilities() : this.rt.lastCapabilities;
     const capabilities = known && harnessProfile(known, thread.providerId) && editable(known) ? known : await this.rt.liveCapabilities(saved);
     if (!editable(capabilities)) throw new ApiError(409, "cloudroom_unsupported", "Cloud message editing is not enabled for this harness.");
-    const resolvedInput = await this.rt.host.resolvePluginMentions(payload.input, thread.id);
+    const resolvedInput = await this.rt.host.resolvePluginMentions(payload.input, thread.id, payload.senderThreadId);
     const parsed = promptPayload(resolvedInput, thread.providerId, capabilities.attachments && (harnessProfile(capabilities, thread.providerId)?.attachments ?? true), cloudPromptLimit(capabilities));
     const tag = await this.rt.me(), rewindId = appRequestId(tag, `rewind_${payload.operationId}`), promptId = appRequestId(tag, `edit_${payload.operationId}`);
     const previous = command(this.rt.host.db, rewindId);

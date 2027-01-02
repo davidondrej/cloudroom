@@ -1129,6 +1129,21 @@ describe("server-contract canonical schemas", () => {
     ).toBe("sec_work");
   });
 
+  it("explains the spawn request ID limit and accepts exactly 64 characters", () => {
+    const spawn = (requestId: string) =>
+      createThreadRequestSchema.parse({
+        projectId: "proj_123",
+        origin: "cli",
+        executionTarget: "cloud",
+        environment: { type: "project-default" },
+        input: [{ type: "text", text: "Start" }],
+        requestId,
+      });
+    const id = "a".repeat(64);
+    expect(() => spawn(id + "b")).toThrow("requestId must be 1-64");
+    expect(spawn(id).requestId).toBe(id);
+  });
+
   it("rejects empty input for a normal thread start", () => {
     expect(() =>
       createThreadRequestSchema.parse({

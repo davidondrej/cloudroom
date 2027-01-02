@@ -281,6 +281,14 @@ const viewSchema = z.object({
 
 export const directorRpc = defineRpcContract({
   get: { input: z.null(), output: viewSchema },
+  /** Where a message from the talk bar goes, and how it looks. Finding the thread can ask Cloud, so only with `thread`. */
+  target: {
+    input: z.object({ thread: z.boolean() }),
+    output: z.object({
+      threadId: z.string().nullable(),
+      config: configSchema.pick({ ping: true, icon: true, color: true }),
+    }),
+  },
   save: { input: configSchema.partial(), output: viewSchema },
   /** The Director's thread, started first if there is none. */
   open: { input: z.null(), output: z.object({ threadId: z.string() }) },
@@ -384,7 +392,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   let pendingEnvironment = z.object({ owner: z.string(), previous: configSchema.shape.environment })
     .nullable().catch(null).parse(stored.pendingEnvironment);
   let environmentGeneration = 0, retryEnvironmentAt = 0;
-  // A Director enabled for the first time on this computer shows its three-step tour once (ADR 20261206-222158).
+  // A Director enabled for the first time on this computer shows its tour once (ADR 20261206-222158).
   const look = await kv.get<number>("look");
   let tour: boolean | "replay" = look == null || (await kv.get<boolean>("tour")) === true;
   if (look == null) await kv.set("tour", true);
@@ -409,8 +417,14 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   if (savedState !== null && typeof savedState === "object" && !("spent" in savedState)) await kv.set("state", state);
   let scans: Record<string, ScanRecord> = scansMapSchema.catch({}).parse((await kv.get<unknown>("scans")) ?? {});
   const parsedUpskill = upskillStateSchema.safeParse(await kv.get<unknown>("upskill"));
-  let upskill: UpskillState = parsedUpskill.success ? parsedUpskill.data : { account: null, generation: 0, startedAt: Date.now(), entries: [], seenSeq: {}, emptyStreak: 0 };
-  if (!parsedUpskill.success) await kv.set("upskill", upskill);
+  // Messages read before a teammate's were marked (Multiplayer threads) may include theirs: they start over once, with
+  // their cursors, so only messages from now on count.
+  const keptUpskill = parsedUpskill.success && (await kv.get<unknown>("guestsMarked")) === true ? parsedUpskill.data : null;
+  let upskill: UpskillState = keptUpskill ?? { account: parsedUpskill.data?.account ?? null, generation: (parsedUpskill.data?.generation ?? -1) + 1, startedAt: Date.now(), entries: [], seenSeq: {}, emptyStreak: 0 };
+  if (!keptUpskill) {
+    await kv.set("upskill", upskill);
+    await kv.set("guestsMarked", true);
+  }
   /** When the user last wrote to an agent. */
   let typedAt = upskill.entries.at(-1)?.at ?? 0;
   let upskillChain: Promise<unknown> = Promise.resolve();
@@ -1960,15 +1974,21 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     }
   }
 
+  /** Its thread, or the Local one that stands in while Cloud is unavailable. */
+  async function liveThread(checking: ReturnType<typeof cloudStatus>) {
+    const [primary, status] = await Promise.all([director().catch(() => null), checking]);
+    if (config.environment === "auto" && primary?.executionTarget === "cloud" && !cloudAvailable(status) && state.fallbackThreadId) {
+      const fb = await room.sdk.threads.get({ threadId: state.fallbackThreadId }).catch(() => null);
+      if (fb !== null && fb.archivedAt === null && fb.deletedAt === null) return fb;
+    }
+    return primary;
+  }
+
   async function view(): Promise<z.infer<typeof viewSchema>> {
     if (needsAgent) void ensureAgent();
     // Display only: a failed read hides the unread dot once and replaces nothing.
-    const [primary, status, all, known] = await Promise.all([director().catch(() => null), cloudStatus(), projects().catch(() => []), learned()]);
-    let live = primary;
-    if (config.environment === "auto" && primary?.executionTarget === "cloud" && !cloudAvailable(status) && state.fallbackThreadId) {
-      const fb = await room.sdk.threads.get({ threadId: state.fallbackThreadId }).catch(() => null);
-      if (fb !== null && fb.archivedAt === null && fb.deletedAt === null) live = fb;
-    }
+    const checking = cloudStatus();
+    const [live, status, all, known] = await Promise.all([liveThread(checking), checking, projects().catch(() => []), learned()]);
     const unread = live !== null && (live.status === "idle" || live.status === "error") && (live.lastReadAt ?? 0) < live.latestAttentionAt;
     if (unread && live !== null && live.latestAttentionAt > (lastLogSyncAttention.get(live.id) ?? 0)) {
       const targetId = live.id;
@@ -2723,7 +2743,7 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
   }
 
   // Usage tracking: each call a click makes is counted by name. Background reads and calls with their own event are not.
-  const QUIET = new Set(["get", "save", "discover", "logs", "tokenUsage", "track", "endTour", "scanNow", "saveScan", "graduate"]);
+  const QUIET = new Set(["get", "save", "discover", "logs", "tokenUsage", "track", "endTour", "scanNow", "saveScan", "graduate", "target"]);
   const counted = <T extends Record<string, (input: never) => unknown>>(handlers: T) =>
     Object.fromEntries(
       Object.entries(handlers).map(([name, run]) => [name, (input: never) => {
@@ -2733,6 +2753,11 @@ export default async function directorPlugin(room: RoomPluginApi): Promise<void>
     ) as T;
   room.rpc.register(directorRpc, counted<PluginRpcHandlers<typeof directorRpc>>({
     get: view,
+    async target({ thread }) {
+      const live = thread ? await liveThread(cloudStatus()) : null;
+      const { ping, icon, color } = config;
+      return { threadId: live?.id ?? null, config: { ping, icon, color } };
+    },
     async save(next) {
       await apply(next);
       return view();

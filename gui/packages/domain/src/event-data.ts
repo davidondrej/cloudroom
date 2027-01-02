@@ -120,6 +120,8 @@ export const turnRequestEventDataSchema = z.object({
   queuedMessageId: text.optional(),
   ...sender,
   senderThreadId: text.nullable(),
+  /** A teammate the owner let type in this Cloud thread sent it (Multiplayer threads): a person, but not the owner. */
+  guest: z.literal(true).optional(),
   /** `desktop`, `web`, `mobile` or `api`: tells a person from a script in telemetry. */
   appSurface: text.optional(),
   systemMessageKind: systemMessageKindSchema.optional(),

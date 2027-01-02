@@ -37,6 +37,7 @@ type Paths = ExperimentalHostRpcContext["experimental_paths"];
 type SharedHostHelpers = {
   saveImages: (stdout: string, shotsDir: string) => Promise<string>;
   shotToFile: (tool: string, args: Record<string, unknown>, shotsDir: string) => Promise<void>;
+  screenshotFolder: (dataDir: string) => Promise<string>;
   pruneOldVersions: (dir: string) => Promise<void>;
 };
 
@@ -270,7 +271,12 @@ async function queryTasklistPid(pid: number) {
   }
 }
 
-export function createWindowsHostEntry({ saveImages, shotToFile, pruneOldVersions }: SharedHostHelpers) {
+export function createWindowsHostEntry({
+  saveImages,
+  shotToFile,
+  screenshotFolder,
+  pruneOldVersions,
+}: SharedHostHelpers) {
   type DaemonState = { child: ChildProcess; pipe: string; startedAt: number; gen: number };
   let gen = 0;
   let daemon: DaemonState | null = null;
@@ -476,7 +482,7 @@ export function createWindowsHostEntry({ saveImages, shotToFile, pruneOldVersion
         const args = withoutFilteredSince(input.tool, { ...input.args });
         delete args.session;
         if (SESSION_TOOLS.has(input.tool)) args.session = input.session;
-        const shotsDir = join(tmpdir(), "cloudroom-computer-use", input.shotsKey);
+        const shotsDir = await screenshotFolder(paths!.dataDir);
         if (!input.inline) await shotToFile(input.tool, args, shotsDir);
         const callStarted = Date.now();
         const result = await run(binary(), ["call", "--socket", pipe, input.tool, JSON.stringify(args)], {

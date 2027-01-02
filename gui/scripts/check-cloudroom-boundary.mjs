@@ -96,7 +96,7 @@ const READABLE = {
   "programs, plugins and skills": `bin bin/room-cli browser-harness cua-driver/ home host-artifact.sha256 install-cache marketplaces/ npm/ plugin-host-artifacts/
     plugins/cache/ plugins/npm/ plugins/skill-cleanup/ room-runtime-update-*.tgz skill-plugins skills skills-generated theme`,
   "agents work in it, or their thread needs it": `AGENTS.md attachments/ automation-scripts/ checkouts/ environment-hooks/ personal-workspaces
-    provider-maintenance-workspace scripts shared-threads thread-storage/ workspaces/ worktrees`,
+    provider-maintenance-workspace screenshots/ scripts shared-threads thread-storage/ workspaces/ worktrees`,
   "its private parts are hidden one by one": "cloudroom-preview plugins plugins/*",
   "STILL OPEN: a loop's script and webhook text while it runs, and loops waiting to move here from BB":
     "run-tmp webhook-events/ import/ plugins/automations/import/",

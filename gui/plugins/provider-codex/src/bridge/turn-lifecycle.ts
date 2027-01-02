@@ -415,6 +415,7 @@ export async function handleTurnSteer(
       id,
       BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
       PLAN_STEER_REJECT_MESSAGE,
+      { reason: "steer_mode_rejected" },
     );
     return;
   }

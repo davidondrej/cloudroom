@@ -3,8 +3,15 @@ import { chmodSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { systemExecutionOptionsResponseSchema } from "@cloudroom/server-contract";
 import { describe, expect, it } from "vitest";
-import { getThreadOutput, sendTextMessage } from "../../helpers/api.js";
 import {
+  createReuseThread,
+  getThread,
+  getThreadOutput,
+  sendTextMessage,
+  stopThread,
+} from "../../helpers/api.js";
+import {
+  waitForEventType,
   waitForHostConnected,
   waitForThreadOutputContaining,
   waitForThreadStatus,
@@ -53,6 +60,69 @@ async function registerDynamicAcpAgents(
 }
 
 describe.sequential("dynamic ACP integration smoke", () => {
+  it("keeps a turn stoppable when a steer requires a different permission mode", () =>
+    withHarness(async (harness) => {
+      const { api } = harness;
+      await registerConfiguredAcpProvider(harness.server.providerRegistry, {
+        id: "gated",
+        displayName: "Gated ACP",
+        command: path.resolve(
+          import.meta.dirname,
+          "../../../../packages/provider-bridge-acp/src/bridge/fake-acp-agent.mjs",
+        ),
+        permissionCli: { full: ["--always-approve"] },
+      });
+      const project = await createProjectFixture(harness, "ACP steer");
+      const { thread: parent, environment } = await createReadyThread(harness, {
+        projectId: project.id,
+        workspace: { type: "unmanaged", path: harness.repoDir },
+      });
+      const { id } = await createReuseThread(api, {
+        parentThreadId: parent.id,
+        environmentId: environment.id,
+        projectId: project.id,
+        providerId: "acp-gated",
+        execution: { model: "acp-default", permissionMode: "accept-edits" },
+        input: [{ type: "text", text: "hang", mentions: [] }],
+      });
+      await waitForThreadStatus(api, id, "active", TURN_TIMEOUT_MS);
+      const tell = () =>
+        api.threads[":id"].send.$post({
+          param: { id },
+          json: {
+            senderThreadId: parent.id,
+            mode: "steer-if-active",
+            input: [
+              { type: "text", text: "request-titled-permission", mentions: [] },
+            ],
+            permissionMode: "full",
+          },
+        });
+      expect((await tell()).status).toBe(200);
+      const rejection = await waitForEventType(api, id, "client/turn/rejected");
+      expect(rejection.data).toMatchObject({
+        message: expect.stringContaining("permission mode"),
+      });
+      expect((await getThread(api, id)).status).toBe("active");
+      const output = await api.threads[":id"].output.$get({ param: { id } });
+      expect((await output.json()).error).toContain("message was not sent");
+      await waitForThreadOutputContaining(
+        api,
+        parent.id,
+        "message was not sent",
+      );
+
+      await stopThread(api, id);
+      await waitForThreadStatus(api, id, "idle", TURN_TIMEOUT_MS);
+      expect((await tell()).status).toBe(200);
+      await waitForThreadOutputContaining(
+        api,
+        id,
+        "permission:yes",
+        TURN_TIMEOUT_MS,
+      );
+    }));
+
   it(
     "spawns configured ACP agents for model list, start, submit, and lazy resume",
     () =>

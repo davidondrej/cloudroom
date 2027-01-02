@@ -569,6 +569,7 @@ function CompactThreadChat({
           compactPromptPlaceholder={placeholder}
           draft={drafts.activeComposerDraft}
           execution={inlineExecutionConfig}
+          hideExecutionControls
           focusEndKey={`${activeInline.editSessionId}:${inlineFocusNonce}`}
           isSubmitting={queueActions.isUpdateQueuedMessagePending}
           onChangeMessage={drafts.handleChangeMessage}

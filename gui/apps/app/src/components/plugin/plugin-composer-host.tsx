@@ -163,7 +163,8 @@ export function useOptionalPluginComposerView(): ComposerView | undefined {
 interface HostSlotStore {
   subscribe: ListenerBus["subscribe"];
   getHost(): PluginComposerHost | null;
-  publish(owner: symbol, host: PluginComposerHost | null): void;
+  getMessageHost(): PluginComposerHost | null;
+  publish(owner: symbol, host: PluginComposerHost | null, messageHost: PluginComposerHost | null): void;
   clear(owner: symbol): void;
 }
 
@@ -171,11 +172,14 @@ function createHostSlotStore(): HostSlotStore {
   const bus = createListenerBus();
   let currentOwner: symbol | null = null;
   let currentHost: PluginComposerHost | null = null;
+  let currentMessageHost: PluginComposerHost | null = null;
 
   return {
     subscribe: bus.subscribe,
     getHost: () => currentHost,
-    publish(owner, host) {
+    getMessageHost: () => currentMessageHost,
+    publish(owner, host, messageHost) {
+      currentMessageHost = messageHost;
       if (currentOwner === owner && currentHost === host) return;
       currentOwner = owner;
       currentHost = host;
@@ -185,6 +189,7 @@ function createHostSlotStore(): HostSlotStore {
       if (currentOwner !== owner) return;
       currentOwner = null;
       currentHost = null;
+      currentMessageHost = null;
       bus.notify();
     },
   };
@@ -224,19 +229,25 @@ export function PluginComposerHostScopeProvider({
 
 export function usePublishPluginComposerHost(
   host: PluginComposerHost | null,
+  messageHost: PluginComposerHost | null = host,
 ): void {
   const store = useContext(ScopedHostStoreContext);
   const [token] = useState(() => Symbol("composer-host-owner"));
 
   useLayoutEffect(() => {
-    store?.publish(token, host);
-  }, [host, store, token]);
+    store?.publish(token, host, messageHost);
+  }, [host, messageHost, store, token]);
 
   useEffect(() => {
     return () => {
       store?.clear(token);
     };
   }, [store, token]);
+}
+
+// Read at click time so typing in the composer doesn't rerender the timeline.
+export function useMessageHostReader() {
+  return useContext(ScopedHostStoreContext)?.getMessageHost;
 }
 
 export function usePluginComposerHost(): PluginComposerHost | null {

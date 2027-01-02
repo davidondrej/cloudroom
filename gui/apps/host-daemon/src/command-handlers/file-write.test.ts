@@ -3,11 +3,13 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { coreWith } from "@cloudroom/host-workspace";
 import {
   CommandDispatchError,
   type CommandOf,
   isExpectedCommandDispatchError,
 } from "../command-dispatch-support.js";
+import { writeHostFile as legacyWriteHostFile } from "./file-write.js";
 import { readHostFile, writeHostFile } from "./files.js";
 
 const tempDirs: string[] = [];
@@ -335,3 +337,87 @@ describe("writeHostFile", () => {
     expect(reread.sha256).toBe(sha256("v2"));
   });
 });
+
+// An overwrite save with a root never writes through a hard link to a file elsewhere (docs/scopes/security.md).
+describe.skipIf(process.platform === "win32")(
+  "overwrite saves with a root",
+  () => {
+    const writers: [string, typeof writeHostFile][] = [
+      ["TypeScript", legacyWriteHostFile],
+    ];
+    // `writeHostFile` writes through Core only where one is built (`cargo build` in core/).
+    if (coreWith("fs") !== null) writers.push(["Core", writeHostFile]);
+    it.each(writers)(
+      "replace the file, keeping its mode, and save in place only in a read-only folder (%s)",
+      async (_writer, write) => {
+        const base = await fs.realpath(
+          await makeTempDir("bb-file-write-hard-"),
+        );
+        const root = path.join(base, "proj");
+        await fs.mkdir(root);
+        await fs.writeFile(path.join(base, "outside.txt"), "keep");
+        await fs.link(
+          path.join(base, "outside.txt"),
+          path.join(root, "hard.txt"),
+        );
+        await fs.chmod(path.join(root, "hard.txt"), 0o640);
+        await fs.writeFile(path.join(root, "plain.txt"), "old");
+        await fs.writeFile(path.join(root, "locked.txt"), "old", {
+          mode: 0o444,
+        });
+        await fs.link(
+          path.join(base, "outside.txt"),
+          path.join(root, "hard2.txt"),
+        );
+        const save = (name: string) =>
+          write(
+            writeCommand({
+              path: path.join(root, name),
+              rootPath: root,
+              content: "new",
+            }),
+          );
+
+        await expect(save("hard.txt")).resolves.toMatchObject({
+          outcome: "written",
+        });
+        await expect(
+          fs.readFile(path.join(base, "outside.txt"), "utf8"),
+        ).resolves.toBe("keep");
+        await expect(
+          fs.readFile(path.join(root, "hard.txt"), "utf8"),
+        ).resolves.toBe("new");
+        expect((await fs.stat(path.join(root, "hard.txt"))).mode & 0o777).toBe(
+          0o640,
+        );
+
+        // A file the user can't write is refused and unchanged, as before.
+        await expect(save("locked.txt")).rejects.toMatchObject({
+          code: "EACCES",
+        });
+        await expect(
+          fs.readFile(path.join(root, "locked.txt"), "utf8"),
+        ).resolves.toBe("old");
+
+        // A folder the user can't write still saves its ordinary files in place, as before, but never a hard link.
+        await fs.chmod(root, 0o555);
+        try {
+          await expect(save("plain.txt")).resolves.toMatchObject({
+            outcome: "written",
+          });
+          await expect(
+            fs.readFile(path.join(root, "plain.txt"), "utf8"),
+          ).resolves.toBe("new");
+          await expect(save("hard2.txt")).rejects.toMatchObject({
+            code: "invalid_path",
+          });
+          await expect(
+            fs.readFile(path.join(base, "outside.txt"), "utf8"),
+          ).resolves.toBe("keep");
+        } finally {
+          await fs.chmod(root, 0o755);
+        }
+      },
+    );
+  },
+);

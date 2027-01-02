@@ -315,4 +315,36 @@ describe("tasks plugin server", () => {
     const resolved = await provider!.resolve(task.id);
     expect(resolved.context).toContain("# APP-1 · Build UI");
   });
+
+  it("rejects unknown CLI options before writing and prints per-command help", async () => {
+    const { bb, harness } = setupHost();
+    await registerTasksPlugin(bb);
+    expect((await harness.runCli(["project", "create", "--name", "Test", "--prefix", "TST", "--link-bb-project=proj_a"])).exitCode).toBe(0);
+
+    const cases: [string[], number, string][] = [
+      [["project", "update", "TST", "--linked-room-project", "proj_b"], 1, "Unknown option --linked-room-project for tasks project update. Run room-cli tasks project update --help"],
+      [["project", "update", "TST", "--linked-room-project=proj_b"], 1, "Unknown option --linked-room-project"],
+      [["create", "--project", "TST", "--title", "Typo", "--prioirty", "high"], 1, "Unknown option --prioirty for tasks create"],
+      [["create", "--project", "TST", "--title", "Wrong command option", "--body", "x"], 1, "Unknown option --body for tasks create"],
+      [["comment", "TST-1", "--body", "hi", "--notify=yes"], 1, "--notify does not take a value"],
+      [["create", "--project", "TST", "--title", "Not help", "--help=x"], 1, "--help does not take a value"],
+      [["update", "TST-1", "--help", "--status", "done"], 0, "Usage: room-cli tasks update <key-or-id> [options]"],
+      [["project", "update", "-h"], 0, "--unlink-room-project"],
+      [["project", "--help"], 0, "project update"],
+      [["create", "--project", "TST", "--title", "Help only", "--", "--help"], 0, "--description-file <value>"],
+    ];
+    for (const [argv, exitCode, text] of cases) {
+      const res = await harness.runCli(argv);
+      expect(res.exitCode, argv.join(" ")).toBe(exitCode);
+      expect(`${res.stdout ?? ""}${res.stderr ?? ""}`, argv.join(" ")).toContain(text);
+    }
+    expect((await harness.runCli(["project", "update", "-h"])).stdout).not.toContain("bb-project");
+
+    const shown = JSON.parse((await harness.runCli(["project", "show", "TST", "--json"])).stdout!) as {
+      project: { linkedRoomProjectId: string };
+      taskCount: number;
+    };
+    expect(shown.project.linkedRoomProjectId).toBe("proj_a");
+    expect(shown.taskCount).toBe(0);
+  });
 });

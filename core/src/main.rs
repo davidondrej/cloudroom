@@ -30,7 +30,7 @@ Commands:
 
 Add --help to any command. Other threads, projects, settings and plugins live in the Cloudroom app on the user's computer: see the room-cli skill.";
 
-/// Windows has only `cloudroom git` and `cloudroom fs`: the app's Git panel and files (see lib.rs).
+/// Windows has only the commands the app itself runs: its Git panel, files and talk bar (see lib.rs).
 #[cfg(windows)]
 fn main() {
     let args: Vec<String> = std::env::args_os()
@@ -40,9 +40,12 @@ fn main() {
     match args.first().map(String::as_str) {
         Some("git") => std::process::exit(cloudroom::git::cli(&args[1..])),
         Some("fs") => std::process::exit(cloudroom::fs::cli(&args[1..])),
+        Some("talk-key") => std::process::exit(cloudroom::talk_key::cli(&args[1..])),
         Some("--version") => println!("cloudroom {} ({})", cloudroom::VERSION, cloudroom::COMMIT),
         _ => {
-            eprintln!("On Windows, this build has only `cloudroom git` and `cloudroom fs`.");
+            eprintln!(
+                "On Windows, this build has only `cloudroom git`, `cloudroom fs` and `cloudroom talk-key`."
+            );
             std::process::exit(2);
         }
     }
@@ -77,6 +80,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if args.first().map(String::as_str) == Some("fs") {
         std::process::exit(cloudroom::fs::cli(&args[1..]));
+    }
+    #[cfg(target_os = "macos")]
+    if args.first().map(String::as_str) == Some("talk-key") {
+        std::process::exit(cloudroom::talk_key::cli(&args[1..]));
     }
     if args.first().map(String::as_str) == Some("terminal") {
         std::process::exit(cloudroom::runtime::terminal::local_cli(&args[1..]));

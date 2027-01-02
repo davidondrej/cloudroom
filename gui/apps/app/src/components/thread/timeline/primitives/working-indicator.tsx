@@ -87,6 +87,7 @@ export function TimelineWorkingIndicator({
   isThinking = false,
   details,
   reasoningId,
+  liveThinking = false,
   shimmer = true,
   startedAt,
 }: {
@@ -94,6 +95,8 @@ export function TimelineWorkingIndicator({
   isThinking?: boolean;
   details?: string;
   reasoningId?: string;
+  /** Opens the thought, and leaves it open or closed for the next ones too. */
+  liveThinking?: boolean;
   shimmer?: boolean;
   /** Adds a ticking timer. */
   startedAt?: number;
@@ -115,7 +118,8 @@ export function TimelineWorkingIndicator({
     return (
       <div className="mt-4">
         <ExpandableTimelineRow
-          reasoningExpansionKey={reasoningId}
+          reasoningExpansionKey={liveThinking ? "live-thinking" : reasoningId}
+          autoExpanded={liveThinking}
           expandable={hasDetailText}
           headerClassName={ROW_HEADER_CLASS}
           title={title}
@@ -127,7 +131,9 @@ export function TimelineWorkingIndicator({
               </>
             ) : undefined
           }
-          renderBody={() => <TimelineReasoningDetail text={details ?? ""} />}
+          renderBody={() => (
+            <TimelineReasoningDetail text={details ?? ""} live={liveThinking} />
+          )}
         />
       </div>
     );

@@ -1,4 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs/promises";
 import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -11,15 +12,19 @@ import { expect, it, vi } from "vitest";
 import { eq } from "drizzle-orm";
 import { ApiError } from "../../src/errors.js";
 import { chatFileCopyPath } from "@cloudroom/config/chat-file-copies";
-import { cloudroomThreads, getThread, openSession, projectSources, threads } from "@cloudroom/db";
+import { cloudroomCommands, cloudroomThreads, getThread, listQueuedThreadMessages, openSession, projectSources, threads } from "@cloudroom/db";
 import { HOST_DAEMON_PROTOCOL_VERSION } from "@cloudroom/host-daemon-contract";
 import { CHAT_FILE_COPIES_DIR_NAME, ensureDataPrivateDir, tarCommand } from "@cloudroom/process-utils";
 import { CloudroomError, type CloudroomClient } from "../../src/services/cloudroom/client.js";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
-import { seedHost, seedPrimaryHost, seedThreadFixture, seedTurnStarted } from "../helpers/seed.js";
-import { withTestHarness } from "../helpers/test-app.js";
+import { seedHost, seedPrimaryHost, seedThreadFixture, seedThreadRuntimeState, seedTurnStarted } from "../helpers/seed.js";
+import { waitForQueuedCommand } from "../helpers/commands.js";
+import { listThreadEventRows } from "../../src/services/threads/thread-data.js";
+import { runQueuedMessageDispatch } from "../../src/services/threads/queued-message-dispatch.js";
+import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
 import { checksOutCrlf, repoPlace } from "../../src/services/cloudroom/project-copy.js";
 import { binding } from "../../src/services/cloudroom/store.js";
+import type { SandboxReach } from "../../src/services/cloudroom/sandboxes.js";
 import { landForkCode, sourceCode } from "../../src/services/cloudroom/fork.js";
 import {
   allowance,
@@ -831,6 +836,117 @@ it.skipIf(process.platform !== "linux").each(["process_lost", "failed"])("rescue
       expect(recheck).toHaveBeenCalledOnce();
       expect(client.close).toHaveBeenCalledWith("cr_pi", expect.any(String), "move");
       await vi.waitFor(() => expect(markLocal).toHaveBeenCalledWith(thread.id, "cr_pi", "acct"));
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+// A teammate (docs/scopes/organizations.md#multiplayer-threads) typed in the owner's Cloud thread while its agent worked,
+// so the message waits in Core's queue, with the owner's and two of its subagents' (#5871).
+async function teammateQueue(harness: TestAppHarness, reach: SandboxReach | null) {
+  const { deps, db } = harness;
+  const folder = deps.config.dataDir;
+  const { host, project, thread } = seedThreadFixture(harness, { environment: { path: folder }, thread: { providerId: "pi" } });
+  seedPrimaryHost(deps, host.id);
+  db.update(projectSources).set({ path: folder }).where(eq(projectSources.projectId, project.id)).run();
+  db.update(threads).set({ executionTarget: "cloud", environmentId: null, status: "idle" }).where(eq(threads.id, thread.id)).run();
+  db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `sandbox:${thread.id}`, startRequestId: "start", sessionId: "cr_pi", nativeId: "native", model: "local/qwen", reasoning: "high" }).run();
+  seedThreadRuntimeState(deps, { threadId: thread.id, environmentId: null, model: "local/qwen", providerThreadId: "native" });
+  seedTurnStarted(deps, { threadId: thread.id, turnId: "turn", providerThreadId: "native" });
+  // As the owner's app saves them from Core's receipts: the teammate's came first.
+  const queued = [
+    [`guest_${randomUUID()}`, "Sam: tidy the README"],
+    [`app_0a1b2c3d4e5f_guest_queued-${"a".repeat(32)}`, "Sam: check the docs"],
+    ["app_mac1_owner", "Owner: ship it"],
+    ["relay_kid1", "[Cloudroom] Message from thread_kid: run the script"],
+    ["notice_thr_kid_r1", "[Cloudroom] Child thread thr_kid completed: done"],
+  ] as const;
+  queued.forEach(([id, text], index) => db.insert(cloudroomCommands).values({ id, threadId: thread.id, command: "prompt", input: JSON.stringify({ text }), state: "accepted", createdAt: index + 1 }).run());
+  const home = join(folder, "cloud");
+  const sessions = join(home, ".pi/agent/sessions");
+  await mkdir(sessions, { recursive: true });
+  await mkdir(join(home, "repo"));
+  await writeFile(join(sessions, "chat.jsonl"), '{"type":"session","id":"native","cwd":"/cloud"}\n');
+  const client = Object.assign(localCloud(home, join(home, "repo")), {
+    session: vi.fn().mockResolvedValue({ state: "idle", current_request: null }),
+    close: vi.fn().mockResolvedValue({}),
+  });
+  const service = cloudroom(deps);
+  vi.spyOn(service, "teleportClient").mockResolvedValue(client);
+  vi.spyOn(service, "freezeForTeleport").mockResolvedValue({ id: "move", check: vi.fn(), end: vi.fn() });
+  vi.spyOn(service, "control").mockResolvedValue();
+  const account = vi.spyOn(service.sandboxes, "account").mockResolvedValue({ website: "http://127.0.0.1:1", userId: "acct", token: "t" });
+  vi.spyOn(service.sandboxes, "markLocal").mockResolvedValue(true);
+  const asked = vi.spyOn(service.sandboxes, "sandboxReach").mockImplementation(async () => {
+    if (!reach) throw new Error("The website is unavailable.");
+    return reach;
+  });
+  vi.stubEnv("ROOM_PI_BRIDGE_SESSION_DIR", folder);
+  const move = () => harness.app.request(`/api/v1/cloudroom/threads/${thread.id}/teleport`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "local" }) });
+  return { thread, queued, account, asked, move };
+}
+
+// Teleport to Local moves the teammate's message, but only the owner's click runs it on this computer. In a thread a
+// teammate may steer, or one the website can't answer for, nothing queued runs by itself: its agent has root in its
+// sandbox, so its Core can make up any queued message, also one that reads as the owner's.
+it.skipIf(process.platform !== "linux").each([
+  ["no teammate may steer", { keys: null, environment: null, allowMac: true }, ["Owner: ship it", "[Cloudroom] Message from thread_kid: run the script", "[Cloudroom] Child thread thr_kid completed: done"]],
+  ["a teammate may steer", { keys: null, environment: null, allowMac: false, guest: true }, []],
+  ["the website can't answer for", null, []],
+] as const)("Teleport to Local runs queued messages of a thread %s only as the owner allows", async (_, reach, runs) => {
+  await withTestHarness(async (harness) => {
+    const { deps, db } = harness;
+    const { thread, queued, asked, move } = await teammateQueue(harness, reach);
+    try {
+      const moved = await move();
+      expect(moved.status, await moved.text()).toBe(200);
+      expect(getThread(db, thread.id)).toMatchObject({ executionTarget: "local" });
+      expect(asked).toHaveBeenCalledWith(thread.id, true, false);
+      await runQueuedMessageDispatch(deps, { kind: "thread-ready", threadId: thread.id });
+      const text = (row: { content: string }) => (JSON.parse(row.content) as { text: string }[])[0]!.text;
+      const left = listQueuedThreadMessages(db, thread.id).map((row) => [text(row), row.failureReason]);
+      // Each one moved, in order, and the first that may run by itself was sent. The rest wait for Send now.
+      expect(left).toEqual(queued.map(([, message]) => message as string).filter((message) => message !== runs[0])
+        .map((message) => [message, (runs as readonly string[]).includes(message) ? null : expect.stringContaining("Send now")]));
+      expect(left[0]).toEqual(["Sam: tidy the README", expect.stringContaining("teammate")]);
+      const submitted = (queued: { command: { type: string; threadId?: string } }) => queued.command.type === "turn.submit" && queued.command.threadId === thread.id;
+      // After the agent-only Teleport note (#1818).
+      const sent = async () => ((await waitForQueuedCommand(harness, submitted)).command as unknown as { input: { text?: string }[] }).input.map((part) => part.text);
+      if (runs.length) return expect(await sent()).toEqual([expect.stringContaining("[Teleport to Local]"), runs[0]]);
+      await expect(waitForQueuedCommand(harness, submitted, 300)).rejects.toThrow(/Timed out/);
+      // Moving the queue back to Cloud would replace the guest IDs with fresh Teleport IDs.
+      const back = await harness.app.request(`/api/v1/cloudroom/threads/${thread.id}/teleport`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "check" }) });
+      expect(await back.json()).toEqual(expect.objectContaining({ code: "teleport_queue_guest" }));
+      // Clicking Send now authorizes the message without making the owner its author.
+      const message = reach ? "Owner: ship it" : "Sam: check the docs";
+      const chosen = listQueuedThreadMessages(db, thread.id).find((row) => text(row) === message)!;
+      const click = await harness.app.request(`/api/v1/threads/${thread.id}/queued-messages/${chosen.id}/send`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ mode: "auto" }) });
+      expect(click.status, await click.text()).toBe(200);
+      expect(await sent()).toEqual([expect.stringContaining("[Teleport to Local]"), message]);
+      const turn = listThreadEventRows(db, { threadId: thread.id, types: ["client/turn/requested"] }).at(-1);
+      expect(turn?.data).toMatchObject({ initiator: "user" });
+      expect((turn?.data as Record<string, unknown>).guest).toBe(reach ? undefined : true);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+// A switch cancels the website's answer: the move's save, right after, sees the other account, as in #5304.
+it.skipIf(process.platform !== "linux")("Teleport to Local stops when the account changes while the website answers for teammates", async () => {
+  await withTestHarness(async (harness) => {
+    const { thread, account, asked, move } = await teammateQueue(harness, null);
+    asked.mockImplementation(async () => {
+      account.mockResolvedValue({ website: "http://127.0.0.1:1", userId: "other", token: "t" });
+      throw new CloudroomError("The Cloudroom account changed. Try again.");
+    });
+    try {
+      const moved = await move();
+      expect(await moved.json()).toMatchObject({ code: "teleport_unavailable", message: expect.stringContaining("account changed") });
+      expect(getThread(harness.db, thread.id)).toMatchObject({ executionTarget: "cloud" });
+      expect(binding(harness.db, thread.id)?.sessionId).toBe("cr_pi");
+      expect(listQueuedThreadMessages(harness.db, thread.id)).toEqual([]);
     } finally {
       vi.unstubAllEnvs();
     }

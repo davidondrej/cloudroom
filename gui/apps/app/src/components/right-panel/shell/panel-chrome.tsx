@@ -46,7 +46,7 @@ import {
   RIGHT_PANEL_TOGGLE_ICON_NAME,
   SECONDARY_PANEL_TOP_CHROME_BACKGROUND_CLASS,
 } from "./panel-tokens";
-import { SecondaryPanelTabStrip } from "./tab-strip";
+import { BarTab, SecondaryPanelTabStrip } from "./tab-strip";
 
 const CHROME_BTN = `${COARSE_POINTER_COMPACT_ICON_BUTTON_CLASS} shrink-0 ${CHROME_SUBTLE_ICON_BUTTON_FOREGROUND_CLASS}`;
 // An open file has Full Screen in its menu. While full screen, the way out stays in sight.
@@ -209,10 +209,12 @@ export function PanelTopChrome({
   diffToolbar: ReactNode;
 }) {
   const noDrag = usesDesktopChrome ? MACOS_WINDOW_NO_DRAG_CLASS : undefined;
-  // A phone has no room for the name and the buttons next to the tabs, so the file gets a second row there.
-  const phoneFile = renderAsDrawer
-    ? visibleTabs.find((t) => t.tab.id === activeTabId)
-    : undefined;
+  const openTab = visibleTabs.find((t) => t.tab.id === activeTabId);
+  // Several tabs get a row of their own, with short names. The top bar then has the open one, with its whole name.
+  const hasTabRow = visibleTabs.length > 1;
+  const barTab = hasTabRow ? openTab : visibleTabs[0];
+  // A phone has no room for a file's buttons in the top bar, so they sit in the second row there.
+  const phoneFile = renderAsDrawer ? openTab : undefined;
   const newTabLabel = onRemoveSplit
     ? "Open new tab in this pane"
     : "Open new tab";
@@ -282,14 +284,13 @@ export function PanelTopChrome({
             );
           })}
 
-          {visibleTabs.length > 0 ? (
-            <SecondaryPanelTabStrip
-              activeTabId={activeTabId}
-              tabs={visibleTabs}
+          {barTab ? (
+            <BarTab
+              tab={barTab}
+              isActive={barTab === openTab}
+              isAlone={!hasTabRow}
+              className={noDrag}
               onBeginTabDrag={onBeginTabDrag}
-              onReorderTab={onReorder}
-              usesDesktopChrome={usesDesktopChrome}
-              isPanelOpen={isOpen}
             />
           ) : null}
 
@@ -410,7 +411,29 @@ export function PanelTopChrome({
           </div>
         ) : null}
       </div>
-      {phoneFile ? (
+      {hasTabRow ? (
+        <div
+          data-tab-row=""
+          role="toolbar"
+          aria-label="Open tabs"
+          className="flex items-center gap-2 px-3 pb-2"
+        >
+          <SecondaryPanelTabStrip
+            activeTabId={activeTabId}
+            tabs={visibleTabs}
+            onBeginTabDrag={onBeginTabDrag}
+            onReorderTab={onReorder}
+            usesDesktopChrome={usesDesktopChrome}
+            isPanelOpen={isOpen}
+          />
+          {renderAsDrawer ? (
+            <>
+              <FileStatusDot />
+              <FileBarSlot className="-mr-1" />
+            </>
+          ) : null}
+        </div>
+      ) : phoneFile ? (
         <div className="flex h-10 items-center gap-2 px-4 has-[[data-file-bar]:empty]:hidden">
           <TruncateMiddle className="flex-1 text-sm text-foreground">
             {phoneFile.label}

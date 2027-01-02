@@ -67,6 +67,11 @@ export function appRequestId(tag: string, raw: string): string {
   return id.length <= 64 && /^[A-Za-z0-9_-]+$/.test(id) ? id : `app_${tag}_${createHash("sha256").update(raw).digest("hex").slice(0, 47)}`;
 }
 
+/** A message from a teammate the owner let type in this thread (Multiplayer threads): the website starts its request ID
+ *  with `guest_` (web/lib/handoff.ts `GUEST`). When this app sends one on under a new ID (Send now, a refused steer, a
+ *  retry), that ID starts `guest_` too, so every computer reads the mark from Core's records. */
+export const byGuest = (requestId: string): boolean => /^(app_[a-f0-9]{12}_)?guest_/.test(requestId);
+
 /** The install that sent a request, or null for one no app sent (phone, loop, `tell`, Core's own, older apps). */
 export function tagOf(requestId: string | null | undefined): string | null {
   return APP_ID.exec(requestId ?? "")?.[1] ?? null;

@@ -5,5 +5,16 @@
     "rules": [
       "For deterministic image edits (padding, centering, cropping, resizing, borders, highlights, or anything that must keep original pixels exact), write a small script instead of using the `imagegen` skill or `image_gen` tool. Use image generation only for new or AI-transformed visuals."
     ]
+  },
+  {
+    "id": "progress-updates",
+    "harnesses": ["uncensored", "cloudroom-agent"],
+    "rules": [
+      "Keep the user posted while you work.",
+      "Before each batch of tool calls, write one short sentence in plain English.",
+      "Say what you just learned and what you do next.",
+      "Send that sentence and its tool calls together in the same reply. A reply without a tool call ends your turn.",
+      "Name real findings. Never write filler like \"Let me continue\"."
+    ]
   }
 ]

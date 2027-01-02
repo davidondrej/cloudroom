@@ -1,5 +1,4 @@
-import { constants } from "node:fs";
-import { open, realpath, stat } from "node:fs/promises";
+import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import {
   basename,
@@ -9,8 +8,15 @@ import {
   relative,
   resolve,
 } from "node:path";
-import type { PromptInput } from "@cloudroom/plugin-sdk/provider-bridge";
+import {
+  experimental_openFileWithoutLinks as openFileWithoutLinks,
+  type PromptInput,
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import { resolveClaudeNativeRoots } from "../native-roots.js";
+import {
+  createDeniedPathMatcher,
+  isStrictDescendant,
+} from "./project-instructions.js";
 import type { SdkSessionOptions } from "./sdk-session.js";
 
 const MAX_INPUT_BYTES = 16 * 1024 * 1024;
@@ -30,6 +36,8 @@ type Root = {
   spare?: boolean;
   /** In the bridge's newer catalog, not this session's own (#4264). */
   newer?: boolean;
+  /** For a root from the repo, outside Full access: the repo's real top folder, which its copies must really be in. */
+  within?: string;
   /** How errors name the root. Failed-turn telemetry exports them, so never a path outside home. */
   label: string;
 };
@@ -70,6 +78,7 @@ async function skillRoots(
     env,
   });
   const roots: Root[] = await projectRoots(options.cwd);
+  const top = dirname(dirname(roots.at(-1)!.path));
   for (const root of native.skills) {
     if (root.shape === "commands" || root.shape === "command-file") continue;
     roots.push({
@@ -99,14 +108,29 @@ async function skillRoots(
     spare: true,
     label: "~/.claude/skills",
   });
+  // Outside Full access Claude loads no project files itself, so a skill from the repo (its .claude/skills, or a
+  // Claude plugin kept there) must really be in the repo, not a link out of it. A new turn's permission change is
+  // applied before this runs (collectTurnSettingsRestarts).
+  if (!options.projectSettings) {
+    const within = await realpath(top).catch(() => top);
+    for (const root of roots)
+      if (root.origin === "project") root.within = within;
+  }
   return roots;
 }
 
-async function readSkill(file: string): Promise<string> {
-  const handle = await open(file, constants.O_RDONLY | constants.O_NONBLOCK);
+/** Reads the checked real path from one handle with no link anywhere on the way, so a folder an agent swaps for a
+ *  link after the checks can't change what is read, and never a file with a second name (docs/scopes/security.md). */
+async function readSkill(file: string, name: string): Promise<string> {
+  const opened = await openFileWithoutLinks(dirname(file), basename(file));
+  if (!("handle" in opened))
+    throw new Error(
+      `Skill /${name} ${opened.skipped === "many_names" ? "is a hard link (a file with more than one name)" : "changed while it was read, or is not a regular file"}, so it was not loaded. Check it and select it again.`,
+    );
+  const { handle } = opened;
   try {
     const info = await handle.stat();
-    if (!info.isFile() || info.size > MAX_INPUT_BYTES)
+    if (info.size > MAX_INPUT_BYTES)
       throw new Error(
         "Skill is not a regular file within the Claude input limit",
       );
@@ -155,10 +179,8 @@ function withArguments(body: string, args: string): string {
   const words = [...args.matchAll(/"([^"]*)"|'([^']*)'|(\S+)/gu)].map(
     (match) => match[1] ?? match[2] ?? match[3]!,
   );
-  return body.replace(
-    /\$ARGUMENTS(?:\[(\d+)\]|\b)/gu,
-    (_, index?: string) =>
-      index === undefined ? args : (words[Number(index)] ?? ""),
+  return body.replace(/\$ARGUMENTS(?:\[(\d+)\]|\b)/gu, (_, index?: string) =>
+    index === undefined ? args : (words[Number(index)] ?? ""),
   );
 }
 
@@ -166,7 +188,9 @@ function withArguments(body: string, args: string): string {
 async function findSkill(
   skill: Skill,
   roots: readonly Root[],
+  isPrivate: (realPath: string) => boolean,
   checked: Set<string>,
+  refused: Set<string>,
 ) {
   const injected = new Map<string, string>();
   const newer = new Map<string, string>();
@@ -182,6 +206,15 @@ async function findSkill(
     const file = root.file ? root.path : join(root.path, name, "SKILL.md");
     checked.add(root.label);
     try {
+      const real = await realpath(file);
+      // Cloudroom's private files never go into a prompt (#2191). Left out, not thrown, so a staged copy still loads.
+      if (
+        isPrivate(real) ||
+        (root.within !== undefined && !isStrictDescendant(root.within, real))
+      ) {
+        refused.add(root.label);
+        continue;
+      }
       (root.newer
         ? newer
         : root.origin === undefined
@@ -189,7 +222,7 @@ async function findSkill(
           : root.spare
             ? spare
             : native
-      ).set(await realpath(file), root.label);
+      ).set(real, root.label);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
@@ -200,13 +233,15 @@ async function findSkill(
 async function loadSkill(
   skill: Skill,
   roots: readonly Root[],
+  isPrivate: (realPath: string) => boolean,
 ): Promise<{ file: string; body: string | null; native: boolean }> {
   if (!/^[a-zA-Z0-9_-]+(?::[a-zA-Z0-9_-]+)*$/u.test(skill.name))
     throw new Error(`Unsupported skill name: ${skill.name}`);
   const checked = new Set<string>();
+  const refused = new Set<string>();
   // A tag picked in another project or environment (shared new-thread draft, saved menu, prompt history) can
   // name an origin with no copy here. Then load the copy this folder's menu lists: project first, then user.
-  let found = await findSkill(skill, roots, checked);
+  let found = await findSkill(skill, roots, isPrivate, checked, refused);
   for (const origin of ["project", "user"] as const) {
     if (
       found.injected.size ||
@@ -216,7 +251,13 @@ async function loadSkill(
     )
       break;
     if (origin !== skill.origin)
-      found = await findSkill({ ...skill, origin }, roots, checked);
+      found = await findSkill(
+        { ...skill, origin },
+        roots,
+        isPrivate,
+        checked,
+        refused,
+      );
   }
   const { injected, newer, native, spare } = found;
   // The skill picker keeps Cloudroom's injected copy over a same-named native skill.
@@ -230,10 +271,10 @@ async function loadSkill(
         : spare;
   if (candidates.size !== 1)
     throw new Error(
-      `Skill /${skill.name} (${skill.origin}) is ${candidates.size ? `ambiguous, in ${[...new Set(candidates.values())].join(", ")}` : `missing on this machine. Checked: ${[...checked].join(", ") || "no folders"}`}. Check its installation and select it again.`,
+      `Skill /${skill.name} (${skill.origin}) is ${candidates.size ? `ambiguous, in ${[...new Set(candidates.values())].join(", ")}` : `missing on this machine. Checked: ${[...checked].join(", ") || "no folders"}${refused.size ? `. Left out, as its file leads outside its project or to Cloudroom's private data: ${[...refused].join(", ")}` : ""}`}. Check its installation and select it again.`,
     );
   const file = [...candidates.keys()][0]!;
-  const body = instructionBody(await readSkill(file), skill.name);
+  const body = instructionBody(await readSkill(file, skill.name), skill.name);
   // Claude Code reads only $CLAUDE_CONFIG_DIR/skills, so it cannot run a settings skill found only in ~/.claude/skills.
   if (body === null && candidates === spare)
     throw new Error(
@@ -259,6 +300,7 @@ export async function expandClaudeSkillInput(
   );
   if (selected.length === 0) return [...input];
   const roots = await skillRoots(options, newerPlugins);
+  const isPrivate = createDeniedPathMatcher(options.env ?? process.env);
   const loaded = new Map<string, string>();
   const resolved = new Map<string, Awaited<ReturnType<typeof loadSkill>>>();
   // A leading skill with Claude Code settings goes to Claude Code as typed, so it runs with them.
@@ -273,7 +315,7 @@ export async function expandClaudeSkillInput(
     first?.type === "text" &&
     first.text.startsWith(`/${lead.name}`)
   ) {
-    const skill = await loadSkill(lead, roots);
+    const skill = await loadSkill(lead, roots, isPrivate);
     if (skill.body === null && skill.native)
       return input.map((part) =>
         part.type === "text" ? { ...part, mentions: [] } : part,
@@ -308,7 +350,8 @@ export async function expandClaudeSkillInput(
           "Invalid selected skill tag; remove it and select the skill again",
         );
       const key = `${skill.origin}:${skill.name}`;
-      if (!resolved.has(key)) resolved.set(key, await loadSkill(skill, roots));
+      if (!resolved.has(key))
+        resolved.set(key, await loadSkill(skill, roots, isPrivate));
       const { file, body } = resolved.get(key)!;
       if (body === null)
         throw new Error(

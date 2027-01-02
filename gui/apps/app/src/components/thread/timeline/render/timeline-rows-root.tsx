@@ -5,6 +5,7 @@ import type { ThreadOriginKind, ThreadRuntimeDisplayStatus } from "@cloudroom/do
 import type { ThreadChatMessageReference } from "@cloudroom/plugin-sdk";
 import type { TimelineRow } from "@cloudroom/server-contract";
 import type { ThreadTimelineViewRow } from "@cloudroom/thread-view";
+import { useMessageHostReader } from "@/components/plugin/plugin-composer-host";
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
 import { AutoHeightContainer } from "@/components/ui/height-transition.js";
 import { buildMessageDirectiveRegistry, MessageDirectiveRegistryProvider } from "@/components/ui/markdown-message-directives.js";
@@ -252,10 +253,12 @@ export function TimelineRowsOrchestrator(props: ThreadTimelineRowsProps) {
         }
       : undefined;
 
+  const getMessageHost = useMessageHostReader();
   const selectionPluginActions = useMemo(
     () =>
       selectionState
         ? (buildRowPluginMessageActions({
+            getMessageHost: props.includePluginMessageActions === false ? undefined : getMessageHost,
             slots: actionSlots,
             timelineThreadId: threadId,
             message: selectionState.message,
@@ -263,7 +266,7 @@ export function TimelineRowsOrchestrator(props: ThreadTimelineRowsProps) {
             openThreadPanel: onOpenPluginPanel,
           }) ?? [])
         : [],
-    [actionSlots, onOpenPluginPanel, selectionState, threadId],
+    [actionSlots, getMessageHost, onOpenPluginPanel, props.includePluginMessageActions, selectionState, threadId],
   );
 
   const staticCtx = useMemo<TimelineRendererStaticContextValue>(

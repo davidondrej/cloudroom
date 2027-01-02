@@ -231,7 +231,7 @@ pub(super) async fn probe_online(m: &Arc<Manager>, candidates: Vec<Candidate>) -
     let mut checks = tokio::task::JoinSet::new();
     for item in candidates {
         let m = m.clone();
-        checks.spawn(async move { m.mac.probe(&item.0, PROBE).await.then_some(item) });
+        checks.spawn(async move { m.mac.probe(&item.0, PROBE, false).await.map(|_| item) });
     }
     let mut live = Vec::new();
     while let Some(res) = checks.join_next().await {
@@ -802,7 +802,10 @@ pub(super) async fn card(
                 "Waiting for the user to unlock full access for this thread on a card in the chat.",
             )
     });
-    Ok(Json(json!({"line": line, "unlock": unlock})))
+    let running = m.mac.progress(peer.1);
+    Ok(Json(
+        json!({"line": line, "unlock": unlock, "running": running}),
+    ))
 }
 
 pub(super) fn waiting(pick: &Picks, session: &str) -> Option<&'static str> {

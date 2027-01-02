@@ -2136,7 +2136,7 @@ export async function queueChildThreadLostBackgroundWorkNotifications(
 }
 
 /** One notice to a parent about some of its children: a line per child, then one guidance line. */
-async function queueChildThreadListNotice(
+export async function queueChildThreadListNotice(
   deps: LoggedPendingInteractionWorkSessionDeps,
   parentThreadId: string,
   lines: readonly { child: ChildThreadNotificationSource; text: string }[],

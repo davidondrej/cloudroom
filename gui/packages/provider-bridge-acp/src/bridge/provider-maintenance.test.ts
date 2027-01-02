@@ -1,5 +1,6 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
 import {
   chmod,
@@ -440,6 +441,70 @@ exit 0
     },
   );
 
+  it.skipIf(process.platform === "win32")(
+    "reads Windows Antigravity usage and plan through agy.cmd and agy.exe",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "agy-windows-"));
+      const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+      try {
+        const exe = path.join(dir, "agy.exe");
+        const shim = path.join(dir, "agy.cmd");
+        await writeFile(
+          shim,
+          '@ECHO off\r\nGOTO start\r\n:find_dp0\r\nSET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n"%dp0%\\agy.exe"   %*\r\n',
+          { mode: 0o755 },
+        );
+        await writeFile(
+          exe,
+          `#!/bin/sh
+case "$1" in
+  models) exit 0 ;;
+  usage) echo '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.75}]}]}}}' ;;
+  acp) read _; read _; echo '{"id":2,"result":{"_meta":{"antigravity":{"tier":{"name":"Pro"}}}}}' ;;
+esac
+`,
+          { mode: 0o755 },
+        );
+        vi.resetModules();
+        // Only a direct spawn of the shim fails. The Windows launcher unwraps it.
+        vi.doMock("node:child_process", async (original) => ({
+          ...(await original<typeof import("node:child_process")>()),
+          spawn(command: string, args: string[], options: object) {
+            if (command === shim)
+              throw Object.assign(new Error("spawn EINVAL"), {
+                code: "EINVAL",
+              });
+            return spawn(command, args, options);
+          },
+        }));
+        const bridge = await import("./provider-maintenance.js");
+        bridge.setBridgeTempDir(dir);
+        vi.stubEnv("NoDefaultCurrentDirectoryInExePath", "1");
+        Object.defineProperty(process, "platform", {
+          ...platform,
+          value: "win32",
+        });
+        const agy = bridge.ANTIGRAVITY_ACP_MAINTENANCE;
+        for (const command of [exe, shim]) {
+          expect(await agy.readUsage(command)).toMatchObject({
+            usage: {
+              status: "ok",
+              planLabel: "Pro",
+              windows: [{ usedPercent: 25 }],
+            },
+          });
+          expect(await agy.readAccount(command)).toEqual({ email: null });
+        }
+      } finally {
+        Object.defineProperty(process, "platform", platform);
+        vi.unstubAllEnvs();
+        vi.doUnmock("node:child_process");
+        vi.resetModules();
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
   // #5667: agy loads `.agents/` hooks and MCP servers from its working folder up, outside any sandbox.
   it.skipIf(process.platform === "win32")(
     "runs agy's usage and plan probes only in the bridge's temp folder",
@@ -653,7 +718,7 @@ exit 1
     const windows = acpInstallerCommand(installer, "win32");
     expect(windows).toMatchObject({
       command: "powershell.exe",
-      displayCommand: `${POWERSHELL_TLS12} irm https://code.kimi.ai/kimi-code/install.ps1 | iex`,
+      displayCommand: `${POWERSHELL_TLS12} $ProgressPreference = 'SilentlyContinue'; irm https://code.kimi.ai/kimi-code/install.ps1 | iex`,
     });
     // Its failure path asks "Press Enter to exit"; nobody answers.
     expect(windows.args).toContain("-NonInteractive");
@@ -712,16 +777,16 @@ exit 1
         "-ExecutionPolicy",
         "Bypass",
         "-Command",
-        "$ErrorActionPreference = 'Stop'; $LASTEXITCODE = 0; try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }; & ([scriptblock]::Create((irm https://hermes-agent.nousresearch.com/install.ps1))) -NonInteractive; if ($LASTEXITCODE) { exit $LASTEXITCODE }",
+        "$ErrorActionPreference = 'Stop'; $LASTEXITCODE = 0; try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }; $ProgressPreference = 'SilentlyContinue'; & ([scriptblock]::Create((irm https://hermes-agent.nousresearch.com/install.ps1))) -NonInteractive; if ($LASTEXITCODE) { exit $LASTEXITCODE }",
       ],
       // TLS 1.2 on, as pinned scripts had it (#6175).
       displayCommand:
-        "try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }; & ([scriptblock]::Create((irm https://hermes-agent.nousresearch.com/install.ps1))) -NonInteractive",
+        "try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }; $ProgressPreference = 'SilentlyContinue'; & ([scriptblock]::Create((irm https://hermes-agent.nousresearch.com/install.ps1))) -NonInteractive",
     });
     expect(acpInstallerCommand(installer, "darwin")).toMatchObject({
       command: "sh",
       displayCommand: expect.stringContaining(
-        'bash "$tmp" --non-interactive </dev/null',
+        'bash "$tmp/install.sh" --non-interactive </dev/null',
       ),
     });
     // Neither the download nor a redirect may leave https (#6175).
@@ -818,6 +883,144 @@ exit 1
   );
 
   it.runIf(process.platform !== "win32")(
+    "a quit or Stop ends the running step and fails, still removing its folder, also on a second signal (#6175)",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-signal-"));
+      try {
+        // The fake curl hangs like a slow download (or fails, with `fail` there) and notes when it is stopped.
+        await writeFile(
+          path.join(dir, "curl"),
+          `#!/bin/sh\ntrap 'echo > "${dir}/stopped"; exit 1' HUP TERM\necho > '${dir}/started'\n[ ! -e '${dir}/fail' ] || exit 22\nwhile :; do sleep 0.1; done\n`,
+          { mode: 0o755 },
+        );
+        // The cleanup's rm waits for `go`, so the next signal lands while it runs.
+        await writeFile(
+          path.join(dir, "rm"),
+          `#!/bin/sh\necho > '${dir}/cleaning'\nwhile [ -d '${dir}' ] && [ ! -e '${dir}/go' ]; do sleep 0.05; done\nexec /bin/rm "$@"\n`,
+          { mode: 0o755 },
+        );
+        await mkdir(path.join(dir, "tmp"));
+        const { command, args } = acpInstallerCommand(
+          acpInstallerSchema.parse({
+            scriptUrl: "https://example.test/install.sh",
+          }),
+          "linux",
+        );
+        for (const [signal, code, next] of [
+          ["SIGHUP", 129, "SIGTERM"],
+          ["SIGTERM", 143, "SIGHUP"],
+          // A failed install's cleanup.
+          [null, 22, "SIGHUP"],
+        ] as const) {
+          for (const name of ["started", "stopped", "cleaning", "go"]) {
+            await rm(path.join(dir, name), { force: true });
+          }
+          if (signal === null) await writeFile(path.join(dir, "fail"), "");
+          const child = spawn(command, args, {
+            detached: true,
+            env: {
+              ...process.env,
+              PATH: `${dir}:${process.env.PATH}`,
+              TMPDIR: path.join(dir, "tmp"),
+            },
+          });
+          const exited = once(child, "exit");
+          await vi.waitFor(() =>
+            expect(existsSync(path.join(dir, "started"))).toBe(true),
+          );
+          if (signal !== null) {
+            child.kill(signal);
+            await vi.waitFor(() =>
+              expect(existsSync(path.join(dir, "stopped"))).toBe(true),
+            );
+          }
+          await vi.waitFor(() =>
+            expect(existsSync(path.join(dir, "cleaning"))).toBe(true),
+          );
+          // Core's terminal sends each signal to the whole group, the cleanup's rm too.
+          process.kill(-child.pid!, next);
+          await writeFile(path.join(dir, "go"), "");
+          expect((await exited)[0]).toBe(code);
+          expect(await readdir(path.join(dir, "tmp"))).toEqual([]);
+        }
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
+    "keeps a script's own downloads on https only when it asks, in sh children too (#6175)",
+    async () => {
+      const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-https-"));
+      try {
+        // The fake curl "downloads" the script for Cloudroom and records how the script's own calls ran.
+        const script = `curl https://example.test/list.txt\necho 'curl https://example.test/uv.tar.gz' | sh\n`;
+        await writeFile(
+          path.join(dir, "curl"),
+          `#!/bin/sh\ncase " $* " in *" -o "*) while [ "$1" != -o ]; do shift; done; cat > "$2" <<'EOF'\n${script}EOF\n;; *) echo "$*" >> '${dir}/calls' ;; esac\n`,
+          { mode: 0o755 },
+        );
+        await mkdir(path.join(dir, "tmp"));
+        const run = (httpsOnlyDownloads?: true) => {
+          const { command, args } = acpInstallerCommand(
+            acpInstallerSchema.parse({
+              scriptUrl: "https://example.test/install.sh",
+              scriptSha256: createHash("sha256").update(script).digest("hex"),
+              ...(httpsOnlyDownloads ? { httpsOnlyDownloads } : {}),
+            }),
+            "linux",
+          );
+          return spawnSync(command, args, {
+            encoding: "utf8",
+            env: {
+              ...process.env,
+              PATH: `${dir}:${process.env.PATH}`,
+              TMPDIR: path.join(dir, "tmp"),
+            },
+          });
+        };
+        expect(run(true).status).toBe(0);
+        expect(run().status).toBe(0);
+        const https = "--proto =https --proto-redir =https";
+        expect(await readFile(path.join(dir, "calls"), "utf8")).toBe(
+          // The first call checks that the curl runs at all.
+          `${https} --version\n${https} https://example.test/list.txt\n${https} https://example.test/uv.tar.gz\n` +
+            "https://example.test/list.txt\nhttps://example.test/uv.tar.gz\n",
+        );
+        // Where the curl can't run (a noexec folder), the script doesn't run either.
+        await writeFile(path.join(dir, "chmod"), "#!/bin/sh\n", {
+          mode: 0o755,
+        });
+        const noexec = run(true);
+        expect([noexec.status, noexec.stderr]).toEqual([
+          1,
+          expect.stringContaining("can't run programs in"),
+        ]);
+        // The trap removed the script and the curl it added.
+        expect(await readdir(path.join(dir, "tmp"))).toEqual([]);
+        const windows = (httpsOnlyDownloads?: true) =>
+          acpInstallerCommand(
+            acpInstallerSchema.parse({
+              scriptUrl: "https://example.test/install.sh",
+              powershellUrl: "https://example.test/install.ps1",
+              powershellSha256: "a".repeat(64),
+              ...(httpsOnlyDownloads ? { httpsOnlyDownloads } : {}),
+            }),
+            "win32",
+          ).args.at(-1)!;
+        // Windows PowerShell 5.1 follows https to http, so Invoke-WebRequest follows redirects itself, https only.
+        expect(windows(true)).toMatch(
+          /function Invoke-WebRequest\(.*AllowAutoRedirect = \$false.*\$u\.Scheme -ne 'https'.*& \(\[scriptblock\]::Create\(/u,
+        );
+        expect(windows()).not.toContain("function Invoke-WebRequest");
+      } finally {
+        await rm(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it.runIf(process.platform !== "win32")(
     "installs OpenCode with npm on Windows only when Git Bash has no unzip (#3441)",
     async () => {
       const dir = await mkdtemp(path.join(tmpdir(), "bb-acp-unzip-"));
@@ -896,7 +1099,7 @@ exit 1
       "win32",
     );
     expect(args.at(-1)).toBe(
-      `$ErrorActionPreference = 'Stop'; $LASTEXITCODE = 0; try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }; $b = (New-Object Net.WebClient).DownloadData('${url}'); $sha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b)).Replace('-', '').ToLower(); if ($sha -ne '${sha256}') { throw "Refusing to run ${url}: its SHA-256 $sha is not the pinned ${sha256}" }; & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($b).TrimStart([char]0xFEFF))) -NonInteractive -Commit '${pinnedCommit}'; if ($LASTEXITCODE) { exit $LASTEXITCODE }`,
+      `$ErrorActionPreference = 'Stop'; $LASTEXITCODE = 0; try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }; $ProgressPreference = 'SilentlyContinue'; $b = (New-Object Net.WebClient).DownloadData('${url}'); $sha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b)).Replace('-', '').ToLower(); if ($sha -ne '${sha256}') { throw "Refusing to run ${url}: its SHA-256 $sha is not the pinned ${sha256}" }; & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString($b).TrimStart([char]0xFEFF))) -NonInteractive -Commit '${pinnedCommit}'; if ($LASTEXITCODE) { exit $LASTEXITCODE }`,
     );
   });
 
@@ -906,7 +1109,7 @@ exit 1
     try {
       expect(CURSOR_ACP_MAINTENANCE.installer!(null)).toMatchObject({
         command: "powershell.exe",
-        displayCommand: `${POWERSHELL_TLS12} irm https://cursor.com/install?win32=true | iex`,
+        displayCommand: `${POWERSHELL_TLS12} $ProgressPreference = 'SilentlyContinue'; irm https://cursor.com/install?win32=true | iex`,
       });
       // The script deletes the install, running versions included: update in
       // place, with CI set so `update` can't switch cursor-agent to Grok.

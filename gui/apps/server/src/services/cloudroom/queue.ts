@@ -7,7 +7,7 @@ import { childReportMentions, isCloudroomNote, serviceTierSchema, threadQueuedMe
 import type { SendMessageResponse } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import type { CloudroomClient } from "./client.js";
-import { appRequestId } from "./cloud-threads.js";
+import { appRequestId, byGuest } from "./cloud-threads.js";
 import { automaticReasoning, cloudOffersTier, cloudPromptLimit, commandReasoning, feature, harnessProfile, promptPayload, type Capabilities, type CloudMessageRequest } from "./protocol.js";
 import { startsWork } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
@@ -212,7 +212,7 @@ export class CloudQueue {
     const stored = effectivePrompt(this.rt.host.db, thread.id, current.id, true);
     const revision = Number(stored.revision ?? 1);
     const expectedRevision = payload.expectedUpdatedAt - current.createdAt + 1;
-    const resolvedInput = await this.rt.host.resolvePluginMentions(payload.input, thread.id);
+    const resolvedInput = await this.rt.host.resolvePluginMentions(payload.input, thread.id, typeof stored.sender_thread_id === "string" ? stored.sender_thread_id : undefined);
     const parsed = promptPayload(resolvedInput, thread.providerId, capabilities.attachments && (harnessProfile(capabilities, thread.providerId)?.attachments ?? true), cloudPromptLimit(capabilities));
     const reasoning = automaticReasoning(thread.providerId, saved.model, typeof stored.reasoning === "string" ? stored.reasoning : saved.reasoning, capabilities);
     const input = { target_request_id: queuedMessageId, expected_revision: expectedRevision, ...parsed, reasoning, service_tier: stored.service_tier };
@@ -311,7 +311,8 @@ export class CloudQueue {
     if (active) {
       const capabilities = await this.rt.queueCapabilities(saved);
       if (feature(capabilities, "steer") && feature(capabilities, "queue_cancel") && harnessProfile(capabilities, thread.providerId)?.steer !== false) {
-        await this.hooks.send(thread, { mode: "steer", input: queued.content, fromComposer: true }, { skipPluginMentionResolution: true });
+        // A teammate's message stays theirs under this app's own request ID.
+        await this.hooks.send(thread, { mode: "steer", input: queued.content, fromComposer: true, ...(byGuest(queuedMessageId) ? { requestId: `guest_${randomUUID()}` } : {}) }, { skipPluginMentionResolution: true });
         await this.cancelQueued(thread, queuedMessageId).catch(() => {});
         return { ok: true, delivery: "sent" };
       }

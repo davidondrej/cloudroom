@@ -105,7 +105,10 @@ const onlyTrue = z.literal(true).optional();
 const optionalText = nonEmpty.optional();
 const nonEmptyOrNull = nonEmpty.nullable();
 const trimmed = text.trim().min(1);
-const requestId = text.regex(/^[a-zA-Z0-9_-]{1,64}$/);
+const requestId = text.regex(
+  /^[a-zA-Z0-9_-]{1,64}$/,
+  "requestId must be 1-64 ASCII letters, digits, underscores or hyphens",
+);
 const executionTarget = z.enum(["local", "cloud"]).optional();
 const input = z.array(promptInputSchema);
 const someInput = input.min(1);

@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { COMPUTER, type JsonValue } from "@cloudroom/domain";
 import { Button } from "@cloudroom/shared-ui/button";
-import { Icon } from "@cloudroom/shared-ui/icon";
+import { Icon, type BuiltinIconName } from "@cloudroom/shared-ui/icon";
 import { z } from "zod";
 
 export const ACCESS_UNLOCK_PLUGIN_ID = "connect";
@@ -14,9 +14,16 @@ const payloadSchema = z.object({
   kind: z.string().optional(),
 });
 
+const UNLOCKED: readonly (readonly [BuiltinIconName, string])[] = [
+  ["MessageSquare", "Other threads"],
+  ["Laptop", `Your ${COMPUTER}`],
+  ["Globe", "Deploys"],
+  ["Lock", "All API keys"],
+];
+
 function AttemptText({ agent, action, detail, kind }: z.infer<typeof payloadSchema>) {
   const code = (text: string) => (
-    <code className="rounded bg-foreground/6 px-1.5 py-0.5 font-mono text-xs text-foreground">
+    <code className="rounded bg-foreground/6 px-1.5 py-0.5 font-mono text-xs wrap-anywhere text-foreground">
       {text}
     </code>
   );
@@ -66,8 +73,16 @@ export function AccessUnlockCard({
         </p>
       </div>
       <p className="ml-[34px] mt-1.5 text-sm leading-relaxed text-muted-foreground">
-        This Cloud loop starts with restricted access. <AttemptText {...parsed.data} /> Unlocking permanently gives this thread (and new subagents it starts, including later automatic turns on it) full access to other threads, your {COMPUTER}, deploys, and all Cloud API keys. Future loop runs stay restricted.
+        <AttemptText {...parsed.data} /> This unlocks:
       </p>
+      <ul className="ml-[34px] mt-2 flex flex-wrap items-center gap-1.5">
+        {UNLOCKED.map(([icon, label]) => (
+          <li key={label} className="inline-flex items-center gap-1.5 rounded-full bg-foreground/6 px-2.5 py-1 text-xs text-foreground">
+            <Icon name={icon} aria-hidden className="size-3.5 text-muted-foreground" />
+            {label}
+          </li>
+        ))}
+      </ul>
       <div className="ml-[34px] mt-3 flex flex-wrap items-center gap-2">
         <Button
           type="button"

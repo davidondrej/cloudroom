@@ -324,7 +324,7 @@ async function expandSnippetArgs(argv: string[], stdin: InputStream): Promise<st
   ];
 }
 
-async function expandStdinFlags(argv: readonly string[], stdin: InputStream): Promise<string[]> {
+async function expandStdinFlags(argv: readonly string[], stdin: InputStream, joined = false): Promise<string[]> {
   const hits: Array<{ flag: string; index: number; target: string }> = [];
   argv.forEach((tok, idx) => {
     const m = STDIN_FLAG_RE.exec(tok);
@@ -340,7 +340,8 @@ async function expandStdinFlags(argv: readonly string[], stdin: InputStream): Pr
 
   const raw = (await readBoundedStream(stdin, STDIN_MAX_BYTES, `${flag} input exceeds 16 KiB.`)).replace(/\r?\n$/u, "");
   if (!raw || /[\r\n]/u.test(raw)) throw new Error(`${flag} requires exactly one non-empty stdin line.`);
-  return [...argv.slice(0, index), valueFlag, raw, ...argv.slice(index + 1)];
+  const expanded = joined ? [`${valueFlag}=${raw}`] : [valueFlag, raw];
+  return [...argv.slice(0, index), ...expanded, ...argv.slice(index + 1)];
 }
 
 async function writeFlushed(stream: Writable, text: string): Promise<void> {
@@ -400,7 +401,15 @@ export async function runPluginCliCommand(
 ): Promise<number> {
   let finalArgv: string[];
   try {
-    finalArgv = pluginId === "snippets" ? await expandSnippetArgs(argv, stdin) : await expandStdinFlags(argv, stdin);
+    // Tasks answers help itself (rendersHelp), so a help request must not read stdin, as the host's own help never did (#5886).
+    // Tasks also gets a piped value as one `--flag=value` token, so a piped "--help" stays a value.
+    const tasksHelp = pluginId === "tasks" && argv.some((t) => t === "-h" || t === "--help");
+    finalArgv =
+      pluginId === "snippets"
+        ? await expandSnippetArgs(argv, stdin)
+        : tasksHelp
+          ? [...argv]
+          : await expandStdinFlags(argv, stdin, pluginId === "tasks");
   } catch (err) {
     await writeFlushed(streams.stderr, err instanceof Error ? err.message : String(err));
     return 1;

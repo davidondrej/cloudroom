@@ -443,6 +443,7 @@ export function getOpenTurnWarning(
     return `The provider is retrying: ${[event.data.message, event.data.detail].filter(Boolean).join(": ")}`;
   return event.type === "system/error" &&
     (event.data.code === "provider_turn_silent" ||
+      event.data.code === "steer_mode_rejected" ||
       event.data.code === "provider_turn_start_timeout")
     ? event.data.message
     : null;

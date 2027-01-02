@@ -1,6 +1,13 @@
 import type { IconName } from "@cloudroom/shared-ui/icon";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { COARSE_POINTER_COMPACT_ICON_SIZE_CLASS } from "@cloudroom/shared-ui/coarse-pointer-sizing";
+import { getMediaFilePreviewType } from "@cloudroom/client-core";
+
+const MEDIA_ICON_NAMES = {
+  image: "Image",
+  video: "FileVideo",
+  audio: "FileAudio",
+} as const;
 
 export function getFileNameFromPath({ path }: { path: string }): string {
   const slash = path.lastIndexOf("/");
@@ -21,7 +28,8 @@ export function resolveRightPanelFileIconName(path: string): IconName {
     return isMarkdown ? "File" : "AppWindow";
   }
 
-  return "Code";
+  const media = getMediaFilePreviewType(path);
+  return media ? MEDIA_ICON_NAMES[media.kind] : "Code";
 }
 
 export function RightPanelFileTabIcon({ path }: { path: string }) {

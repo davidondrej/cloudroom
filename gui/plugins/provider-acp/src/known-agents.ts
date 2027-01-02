@@ -10,7 +10,9 @@ const PLUGIN_ID = "provider-acp";
 
 // Hermes v0.23.6, the same pin as web/sandbox-image.sh. To bump: take a release
 // at least 48 hours old, then update HERMES_VERSION, HERMES_COMMIT, and both
-// installer SHA-256s (`curl -fsSL <url> | sha256sum`).
+// installer SHA-256s (`curl -fsSL <url> | sha256sum`). Then replace both
+// scripts in apps/host-daemon/src/bundled-installers.json, which maps each
+// SHA-256 to its script so installs skip GitHub's rate limits.
 const HERMES_VERSION = "0.23.6";
 const HERMES_COMMIT = "a6d60eda2aa6d0bf59189a79647ca8e35600a141";
 const HERMES_SCRIPTS_URL = `https://raw.githubusercontent.com/NousResearch/hermes-agent/${HERMES_COMMIT}/scripts`;
@@ -536,6 +538,8 @@ export const KNOWN_ACP_AGENTS: readonly AcpAgentDefinition[] = [
         "4b525efe4a3c52df47e2d28f404adce5ede7ccfd8a328323b7a55203af320bc0",
       env: { ...A0_ENV, UV_INSTALL_URL: `${UV_INSTALLER_URL}.sh` },
       powershellEnv: { ...A0_ENV, UV_INSTALL_URL: `${UV_INSTALLER_URL}.ps1` },
+      // Its script fetches both lists and uv's installer, and that installer uv, checking none of them.
+      httpsOnlyDownloads: true,
     },
     visibility: "installed",
     dialect: "agent-zero",

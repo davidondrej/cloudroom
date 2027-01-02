@@ -17,6 +17,11 @@ import { COMPACT_VIEWPORT_QUERY } from "@cloudroom/shared-ui/hooks/use-compact-v
 import { POINTER_COARSE_QUERY } from "@cloudroom/shared-ui/hooks/use-pointer-coarse";
 import type { PluginMessageActionRegistration } from "@cloudroom/plugin-sdk";
 import {
+  PluginComposerHostScopeProvider,
+  useListPluginComposer,
+  usePublishPluginComposerHost,
+} from "@/components/plugin/plugin-composer-host";
+import {
   conversationRow,
   delegationRow,
   turnRow,
@@ -1306,6 +1311,60 @@ describe("ThreadTimelineRows actions", () => {
       actionId: "panel",
       params: { a: 1 },
     });
+  });
+
+  it("quotes messages and selections only into the composer on the same surface", async () => {
+    const setDraft = vi.fn();
+    const scope = { kind: "thread", threadId: "thr_main" } as const;
+    const host = {
+      scope, textEffectKey: "draft", setDraft, focus: vi.fn(),
+      getCurrent: () => ({ text: "Draft", mentions: [], attachments: [] }),
+      subscribeDraft: () => () => {},
+    };
+    function Composer() {
+      usePublishPluginComposerHost(host);
+      useListPluginComposer(host, {
+        scope, layout: "expanded",
+        draft: { text: "Draft", isEmpty: false, attachmentCount: 0 },
+        run: { isRunning: false, isSubmitting: false },
+      });
+      return null;
+    }
+    const run = vi.fn<PluginMessageActionRegistration["run"]>(
+      ({ composer, message, selectedText }) => composer?.addQuote(selectedText ?? message.text),
+    );
+    setPluginSlotRegistrations("demo", messageActionRegistrationSet([
+      { id: "quote", title: "Quote reply", run },
+    ]));
+    const timeline = (
+      <ThreadTimelineRows
+        threadId={scope.threadId}
+        timelineRows={[conversationRow({
+          id: "reply", role: "assistant", text: "An answer", threadId: scope.threadId,
+        })]}
+        threadRuntimeDisplayStatus="idle"
+        workspaceRootPath={undefined}
+      />
+    );
+    renderWithRouter(
+      <>
+        <PluginComposerHostScopeProvider>
+          <Composer />
+          {timeline}
+        </PluginComposerHostScopeProvider>
+        {timeline}
+      </>,
+    );
+    const [main, readOnly] = screen.getAllByLabelText("Quote reply");
+    fireEvent.click(main!);
+    expect(setDraft).toHaveBeenCalledWith(expect.objectContaining({ text: "Draft\n> An answer\n" }));
+    fireEvent.click(readOnly!);
+    expect(run.mock.calls[1]![0].composer).toBeNull();
+
+    mockWindowSelection({ node: screen.getAllByText("An answer")[0]!.firstChild!, text: "answer" });
+    fireEvent(document, new Event("selectionchange"));
+    fireEvent.click(await screen.findByText("Quote reply"));
+    expect(setDraft).toHaveBeenLastCalledWith(expect.objectContaining({ text: "Draft\n> answer\n" }));
   });
 
   it("omits plugin message actions when the surface has no thread identity", () => {

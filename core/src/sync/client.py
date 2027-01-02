@@ -87,6 +87,7 @@ class Remote:
         self.url, self.device = connection['url'].rstrip('/'), device
         self.headers = {'Authorization': 'Bearer ' + token, **({'Cookie': '_port_auth=' + gate} if gate else {})}
         self.opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPSHandler(context=tls()))
+        self.opener.addheaders = [('User-Agent', 'Cloudroom-Helper')]
 
     def request(self, path, body=None, method=None, headers=None, timeout=60):
         request = urllib.request.Request(self.url + path, data=body, method=method, headers={**self.headers, **(headers or {})})

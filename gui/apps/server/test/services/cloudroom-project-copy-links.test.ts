@@ -24,13 +24,14 @@ import {
   localFiles,
   pack,
 } from "../../src/services/cloudroom/project-copy.js";
+import { packedEnv } from "../../src/services/cloudroom/project-loops.js";
 import { projectCopyProgress } from "../../src/services/cloudroom/store.js";
 import {
   seedHostSession,
   seedPrimaryHost,
   seedProjectWithSource,
 } from "../helpers/seed.js";
-import { createTestAppHarness } from "../helpers/test-app.js";
+import { createTestAppHarness, withTestHarness } from "../helpers/test-app.js";
 
 // Lets a test swap a folder for a link right as the copy opens a file, after every check by path, as an agent racing it
 // could, or hold a read the way a cloud-only file or a hung network disk does.
@@ -139,6 +140,31 @@ describe.skipIf(process.platform === "win32")(
       expect(unpacked(readFileSync(archive), base)).toEqual({
         ".env": "KEY=1",
         "apps/web/.env": "web",
+      });
+    });
+
+    it.skipIf(process.getuid?.() === 0)("copies readable .env files past a permission error but never saves a partial loop snapshot (#678)", async () => {
+      const { base, root, data, write } = setup();
+      write(".env.locked", "private");
+      chmodSync(join(root, ".env.locked"), 0);
+      await withTestHarness(async ({ deps }) => {
+        const pieces: Buffer[] = [];
+        const client = {
+          workspace: async () => ({ path: "/code/project" }),
+          runOnVm: async (_input: unknown, _signal?: AbortSignal, bytes?: Uint8Array) => {
+            if (bytes?.length) pieces.push(Buffer.from(bytes));
+            return { code: 0, stdout: "", stderr: "" };
+          },
+        } as unknown as CloudroomClient;
+        const note = await new Promise<string | undefined>((resolve) =>
+          copyProject(deps, client, {
+            threadId: "thr_env", workspace: "w", key: "env", localPath: root,
+            repository: null, clone: false, copyAll: false, teleport: false,
+          }, (error, partial) => resolve(error ?? partial)),
+        );
+        expect(note).toContain("`.env.locked` (permission denied)");
+        expect(unpacked(Buffer.concat(pieces), base)).toEqual({ ".env": "KEY=1" });
+        await expect(packedEnv(root, null, data)).rejects.toThrow();
       });
     });
 

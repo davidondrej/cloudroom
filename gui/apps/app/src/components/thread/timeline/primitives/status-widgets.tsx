@@ -10,7 +10,7 @@ import type { TimelineConversationTurnRequest } from "@cloudroom/server-contract
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Shine } from "@cloudroom/shared-ui/shine";
-import { durationToCompactString } from "@cloudroom/thread-view";
+import { durationToCompactString, extractFirstThoughtLine } from "@cloudroom/thread-view";
 import { useSecondTick } from "@/hooks/useSecondTick";
 
 export function LiveDurationText({ startedAt }: { startedAt: number }) {
@@ -51,25 +51,56 @@ export function TurnRequestLabel({
   );
 }
 
-export function TimelineReasoningDetail({ text }: { text: string }) {
+export function TimelineReasoningDetail({
+  text,
+  live = false,
+}: {
+  text: string;
+  /** A few lines that follow the newest text. */
+  live?: boolean;
+}) {
   return (
-    <div className="ms-1.5 max-h-80 overflow-auto whitespace-pre-wrap break-words border-l border-border-seam pl-3 text-sm leading-relaxed text-muted-foreground">
-      {text}
+    <div
+      className={cn(
+        "ms-1.5 overflow-auto whitespace-pre-wrap break-words border-l border-border-seam pl-3 text-sm leading-relaxed text-muted-foreground",
+        // Reversed, so the browser itself keeps the end in view.
+        live ? "flex max-h-36 flex-col-reverse" : "max-h-80",
+      )}
+    >
+      {live ? <div>{text}</div> : text}
     </div>
   );
 }
 
+/** Whether this thread shows the agent's thinking live. */
+export const LiveThinkingCtx = createContext(false);
+
+/** The start of a folded thought, next to its title. */
+export function TimelineReasoningPreview({ text }: { text: string }) {
+  const line = extractFirstThoughtLine(text);
+  return line ? <span className="min-w-0 truncate text-subtle-foreground">{line}</span> : null;
+}
+
 const ReasoningOverridesCtx = createContext<Map<string, boolean> | null>(null);
+// Kept outside React, so a thought you closed stays closed after you switch threads.
+const overridesByThread = new Map<string, Map<string, boolean>>();
 
 export function TimelineReasoningExpansionProvider({
   children,
+  liveThreadId,
 }: {
   children: ReactNode;
+  /** Set when this thread shows thinking live. */
+  liveThreadId?: string;
 }) {
-  const [map] = useState(() => new Map<string, boolean>());
+  const [map] = useState(() => {
+    const kept = (liveThreadId && overridesByThread.get(liveThreadId)) || new Map<string, boolean>();
+    if (liveThreadId) overridesByThread.set(liveThreadId, kept);
+    return kept;
+  });
   return (
     <ReasoningOverridesCtx.Provider value={map}>
-      {children}
+      <LiveThinkingCtx.Provider value={liveThreadId !== undefined}>{children}</LiveThinkingCtx.Provider>
     </ReasoningOverridesCtx.Provider>
   );
 }

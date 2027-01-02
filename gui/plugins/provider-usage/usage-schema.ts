@@ -50,6 +50,8 @@ export const usageProviderSchema = z.strictObject({
   usage: z.nullable(providerUsageSchema),
   accountId: z.optional(nonemptyStringSchema),
   inUse: z.optional(z.boolean()),
+  /** Another entry on this machine shows the same plan, so the card leaves this one out. */
+  duplicate: z.optional(z.literal(true)),
 });
 
 export const usageMachineSchema = z.strictObject({

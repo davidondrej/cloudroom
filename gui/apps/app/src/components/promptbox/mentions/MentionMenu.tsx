@@ -568,7 +568,10 @@ function CommandResults({
                         <MutedTrailing>{item.description}</MutedTrailing>
                       ) : null}
                       {item.kind === "command" && item.argumentHint !== null ? (
-                        <span className="shrink-0 text-subtle-foreground">
+                        <span
+                          className="max-w-[40%] shrink-0 truncate text-subtle-foreground"
+                          title={item.argumentHint}
+                        >
                           {item.argumentHint}
                         </span>
                       ) : null}

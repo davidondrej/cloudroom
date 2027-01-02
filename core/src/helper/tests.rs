@@ -580,7 +580,7 @@ async fn a_failed_key_check_says_why_and_recovers() {
             && refused.1 == 1
     );
     // Its pong says why, so `mac status` does, until a check passes.
-    jobs.pong(&out, "mac", "ping");
+    jobs.pong(&out, "mac", "ping", &Value::Null, false);
     // A replacement token saved before the refusal arrives counts on this command.
     assert_eq!(
         check(&sandbox("refresh", "thr_refresh"), "yes").await,
@@ -600,8 +600,56 @@ async fn a_failed_key_check_says_why_and_recovers() {
         );
     }
     assert_eq!(check(&out, "yes").await, (String::new(), 1));
-    jobs.pong(&out, "mac", "ping");
+    jobs.pong(&out, "mac", "ping", &Value::Null, false);
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    // `mac status` asks again about a held failure once it is `RECHECK` old, and never for other pings: the right reason
+    // while it still fails, connected once the website answers, without a command first.
+    let held = sandbox("held", "thr_run");
+    let status = async |recheck: bool| {
+        let (count, asks) = (pongs.lock().unwrap().len(), asked.load(Ordering::SeqCst));
+        jobs.pong(&held, "mac", "status", &Value::Null, recheck);
+        while pongs.lock().unwrap().len() == count {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let why = pongs.lock().unwrap()[count].clone();
+        let why = why.as_str().map(|why| super::unhex(why).unwrap());
+        (
+            why.is_some_and(|why| why.starts_with(b"Cloudroom did not confirm")),
+            asked.load(Ordering::SeqCst) - asks,
+        )
+    };
+    assert_eq!(check(&held, "503").await.1, 3);
+    assert_eq!(
+        (status(true).await, status(false).await),
+        ((true, 0), (true, 0))
+    );
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(
+        (status(false).await, status(true).await),
+        ((true, 0), (true, 3))
+    );
+    *answer.lock().unwrap() = "yes";
+    assert_eq!(status(true).await, (true, 0));
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(status(true).await, (false, 1));
+    // One re-check at a time: a status while one still runs starts none, though `RECHECK` passed, so no command queues
+    // behind several. Its mark ends with it.
+    let slow = sandbox("slow held", "thr_slow");
+    assert!(check(&slow, "403").await.0.contains("sign-in"));
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let asks = asked.load(Ordering::SeqCst);
+    jobs.pong(&slow, "mac", "first", &Value::Null, true);
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let count = pongs.lock().unwrap().len();
+    jobs.pong(&slow, "mac", "second", &Value::Null, true);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let answered = pongs.lock().unwrap().len() - count;
+    assert_eq!((answered, asked.load(Ordering::SeqCst) - asks), (1, 1));
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    jobs.pong(&slow, "mac", "third", &Value::Null, true);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(asked.load(Ordering::SeqCst) - asks, 2);
+    *answer.lock().unwrap() = "yes";
     let pongs = pongs.lock().unwrap().clone();
     assert!(pongs[0].as_str().is_some_and(|why| {
         super::unhex(why)
@@ -1579,12 +1627,14 @@ async fn a_fake_core_gets_no_more_kept_than_core_sends() {
                     if line.starts_with("get /v1/mac/jobs?") {
                         assert!(!line.contains("&computer=") && line.contains("&back=true"));
                         assert!(head.contains("x-cloudroom-picker: abc"));
-                        // The longest job a real Core sends (up to 0.1.75, with its input inside), then a line longer
-                        // than any job.
+                        // The longest job a real Core sends (up to 0.1.75, with its input inside), a check on it and a
+                        // plain probe (#382), then a line longer than any job.
                         let longest = json!({"id": "streamed", "command": "\u{1}".repeat(65536),
                             "cwd": "\u{1}".repeat(4096), "stdin": "00".repeat(jobs::LIMIT)});
+                        let check = json!({"id": "check", "jobs": ["streamed", "gone"]});
                         let events = format!(
-                            "event: job\ndata: {longest}\n\ndata: {}\n",
+                            "event: job\ndata: {longest}\n\nevent: ping\ndata: {check}\n\nevent: ping\ndata: {}\n\ndata: {}\n",
+                            json!({"id": "probe"}),
                             "x".repeat(jobs::LINE)
                         );
                         let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
@@ -1678,6 +1728,21 @@ async fn a_fake_core_gets_no_more_kept_than_core_sends() {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert!(taken());
+    // A check names only the jobs it still holds; a plain probe names none, since older Cores refuse the field.
+    let pong = |id: &str| {
+        let line = format!("post /v1/mac/results/{id} ");
+        (seen.lock().unwrap().iter())
+            .find(|(seen, _)| seen.starts_with(&line))
+            .map(|(_, body)| body.clone())
+    };
+    for _ in 0..100 {
+        if pong("check").is_some() && pong("probe").is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(pong("check").unwrap()["jobs"], json!(["streamed"]));
+    assert!(pong("probe").unwrap().get("jobs").is_none());
     std::fs::remove_dir_all(root).unwrap();
 }
 

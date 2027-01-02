@@ -583,11 +583,12 @@ function TerminalSignIn({ label, providerId, signIn }: { label: string; provider
 /** Sign-in runs on the computer running Cloudroom, so other machines and stored accounts keep their hint. */
 type UsageSignIn = { hostId: string; onSignedIn: () => void };
 
-/** Antigravity's and Cursor's third-party model limits fold under a chevron (Cursor: F#5982). */
+/** Antigravity's and Cursor's third-party model limits fold under a chevron (Cursor: F#5982). Cursor's and Grok
+ *  Build's extra spend does too (David, 2027-01-02). */
 const COLLAPSIBLE_EXTRA = new Set(["acp-antigravity", "acp-cursor", "acp-grok"]);
 
 function isExtraWindow(label: string): boolean {
-  return /\b3p\b/iu.test(label);
+  return /\b3p\b/iu.test(label) || label === "On-demand spend";
 }
 
 function ProviderUsageBody({ provider, signIn }: { provider: UsageProvider; signIn?: UsageSignIn | undefined }) {
@@ -596,14 +597,24 @@ function ProviderUsageBody({ provider, signIn }: { provider: UsageProvider; sign
   if (usage === null) return <UsageNote>Usage not reported.</UsageNote>;
   switch (usage.status) {
     case "ok": {
+      const extraWindows = COLLAPSIBLE_EXTRA.has(provider.providerId)
+        ? usage.windows.filter((window) => isExtraWindow(window.label))
+        : [];
+      // With nothing else to show, the extras stay open.
       const hasCollapsibleExtra =
-        COLLAPSIBLE_EXTRA.has(provider.providerId) &&
-        usage.windows.some((window) => isExtraWindow(window.label));
+        extraWindows.length > 0 && extraWindows.length < usage.windows.length;
       const primaryWindows = hasCollapsibleExtra
         ? usage.windows.filter((window) => !isExtraWindow(window.label))
         : usage.windows;
-      const shownWindows =
-        hasCollapsibleExtra && !showExtra ? primaryWindows : usage.windows;
+      const shownWindows = !hasCollapsibleExtra
+        ? usage.windows
+        : showExtra
+          ? [...primaryWindows, ...extraWindows]
+          : primaryWindows;
+      const toggle = showExtra ? "Hide" : "Show";
+      const hasSpend = extraWindows.some(
+        (window) => window.label === "On-demand spend",
+      );
       const toggleAnchorLabel =
         hasCollapsibleExtra && primaryWindows.length > 0
           ? primaryWindows[primaryWindows.length - 1]!.label
@@ -625,17 +636,9 @@ function ProviderUsageBody({ provider, signIn }: { provider: UsageProvider; sign
                 toggleAnchorLabel === window.label ? (
                   <button
                     type="button"
-                    aria-label={
-                      showExtra
-                        ? "Hide third-party limits"
-                        : "Show third-party limits"
-                    }
+                    aria-label={`${toggle} ${hasSpend ? "extra usage" : "third-party limits"}`}
                     aria-expanded={showExtra}
-                    title={
-                      showExtra
-                        ? "Hide third-party model limits"
-                        : "Show third-party model limits"
-                    }
+                    title={`${toggle} ${hasSpend ? "extra usage" : "third-party model limits"}`}
                     onClick={() => setShowExtra((open) => !open)}
                     className="ml-1 mt-[1px] flex size-4 shrink-0 items-center justify-center rounded text-subtle-foreground hover:bg-sidebar-accent hover:text-sidebar-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring"
                   >
@@ -986,7 +989,8 @@ export function ProviderUsageStatusContent({
       UsageProvider & { accounts: UsageProvider[] }
     >();
     for (const account of activeMachine?.providers ?? []) {
-      if (account.usage?.status === "not_installed") continue;
+      if (account.usage?.status === "not_installed" || account.duplicate)
+        continue;
       // This computer's Antigravity login appears only while connected (David, 2026-11-21). Added accounts always do.
       if (
         account.providerId === "acp-antigravity" &&

@@ -59,9 +59,28 @@ pub fn run(binary: &str) -> io::Result<()> {
     let _ = KEY_AT_START.set(saved_key());
     // Tools that detach from Cursor become this driver's children, so Stop can still find them.
     #[cfg(target_os = "linux")]
-    unsafe {
-        prctl(PR_SET_CHILD_SUBREAPER, 1_u64)
-    };
+    if unsafe { prctl(PR_SET_CHILD_SUBREAPER, 1_u64) } == 0 {
+        // Linux reparents orphans to the main thread. Spawn Cursor and helpers on other
+        // threads so __WNOTHREAD leaves their exit statuses for their Child handles.
+        const __WNOTHREAD: i32 = 0x20000000;
+        let (done, result) = mpsc::channel();
+        thread::spawn(move || done.send(serve()));
+        loop {
+            match result.recv_timeout(Duration::from_millis(200)) {
+                Ok(outcome) => return outcome,
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::other("Cursor driver stopped"));
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    while unsafe { waitpid(-1, std::ptr::null_mut(), WNOHANG | __WNOTHREAD) } > 0 {}
+                }
+            }
+        }
+    }
+    serve()
+}
+
+fn serve() -> io::Result<()> {
     for line in io::stdin().lock().lines() {
         if let Ok(message @ Value::Object(_)) = serde_json::from_str(&line?) {
             handle(&message);

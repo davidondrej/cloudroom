@@ -511,6 +511,11 @@ function buildInstalledPluginList(ctx: ServiceContext): InstalledPlugin[] {
       changedAt: row.changedAt ?? row.installedAt,
       alwaysEnabled: bundled?.alwaysEnabled === true,
       defaultEnabled: bundled?.defaultEnabled === true,
+      // Its first start saves "look", like the trial's check in popups.ts.
+      ...(row.id === Domain.DIRECTOR_PLUGIN_ID && {
+        ranBefore:
+          Db.getPluginKvValue(ctx.deps.db, row.id, "look") !== undefined,
+      }),
       description: manifest?.description ?? null,
       name: manifest?.name ?? null,
       ...catalogMetadata,

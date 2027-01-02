@@ -667,6 +667,7 @@ function Row({
                 contextWindowUsage={null}
                 execution={execution}
                 executionReadOnly
+                hideExecutionControls
                 permission={permission}
                 permissionReadOnly
                 promptActions={promptActions}

@@ -696,6 +696,7 @@ describe("plugin update service and routes", () => {
     await service.stop();
     service = createPluginService({
       aiServices: createAiServiceRegistry(),
+      bundledPlugins: [],
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
@@ -798,6 +799,7 @@ describe("plugin update service and routes", () => {
     await service.stop();
     service = createPluginService({
       aiServices: createAiServiceRegistry(),
+      bundledPlugins: [],
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
@@ -836,6 +838,7 @@ describe("plugin update service and routes", () => {
     await service.stop();
     service = createPluginService({
       aiServices: createAiServiceRegistry(),
+      bundledPlugins: [],
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
@@ -952,6 +955,7 @@ describe("plugin update service and routes", () => {
     const makeService = () =>
       createPluginService({
         aiServices: createAiServiceRegistry(),
+        bundledPlugins: [],
         telemetry: createNoopTelemetryService(),
         db,
         hub: {

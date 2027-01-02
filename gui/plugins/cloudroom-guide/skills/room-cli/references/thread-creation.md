@@ -1,6 +1,6 @@
 # Thread, project, environment, and machine creation
 
-For Cloud, use `room-cli thread spawn --project PROJECT --machine cloud --provider codex --model MODEL --request-id UNIQUE_ID --prompt "Task"` (or `--provider claude-code`/`pi`). Cloud requires `--provider` and `--model`; it never picks a provider for you. Reuse the request ID after an unconfirmed submission. `--parent-thread` with a Cloud parent starts a linked child in its own sandbox, with a copy of the parent's code; Core messages the parent when it finishes. A Local parent's Cloud child gets its own sandbox, or runs on the user's own Core server if they connected one, which has no virtual desktop. The spawn output says which (`cloudDestination` `sandbox` or `vm` with `--json`). The app messages the parent when it finishes. In its own sandbox it starts with a copy of the parent's folder, uncommitted changes included, and `room-cli thread take THREAD` merges its edits into that folder, which it saves first. With `--base-branch BRANCH` or `--secrets` it starts from GitHub instead. Native-machine/worktree options and scheduling are not enabled; fork with `room-cli thread fork --machine cloud`. Attachment support depends on the connected core/harness; inspect `room-cli cloud status --json` and verify the agent reads the file. The native environment workflows below apply to Local threads.
+For Cloud, use `room-cli thread spawn --project PROJECT --machine cloud --provider PROVIDER --model MODEL --request-id UNIQUE_ID --prompt "Task"`. Both `--provider` and `--model` are required. Check `room-cli cloud status --json` for available harnesses. Reuse the request ID after an unconfirmed submission. `--parent-thread` with a Cloud parent starts a linked child in its own sandbox, with a copy of the parent's code; Core messages the parent when it finishes. A Local parent's Cloud child gets its own sandbox, or runs on the user's own Core server if they connected one, which has no virtual desktop. The spawn output says which (`cloudDestination` `sandbox` or `vm` with `--json`). The app messages the parent when it finishes. In its own sandbox it starts with a copy of the parent's folder, uncommitted changes included, and `room-cli thread take THREAD` merges its edits into that folder, which it saves first. With `--base-branch BRANCH` or `--secrets` it starts from GitHub instead. Native-machine/worktree options and scheduling are not enabled; fork with `room-cli thread fork THREAD --machine cloud`. Attachment support depends on the connected core/harness; inspect `room-cli cloud status --json` and verify the agent reads the file. The native environment workflows below apply to Local threads.
 
 ## Spawning Threads
 
@@ -31,7 +31,7 @@ For Cloud, use `room-cli thread spawn --project PROJECT --machine cloud --provid
   thread in that project has it and none is being made, so once the spawn
   command has exited another provider is safe. Local and Cloud spawns alike.
   Cloud uses full permissions, not native environment
-  options or forks. Attachments and fast service tier require the corresponding
+  options. Attachments and fast service tier require the corresponding
   connected-core/harness capability.
 
 - Use `room-cli thread spawn --project <project-id> --prompt "..."` to create another

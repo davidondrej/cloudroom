@@ -2709,7 +2709,8 @@ impl Manager {
         let result = match prepared {
             Err(error) => Err(error),
             Ok(_startup) => async {
-            failure_reason = "Harness initialization failed; inspect native history and protected local harness diagnostics for this session";
+            const START_FAILED: &str = "Harness initialization failed. Try again or choose another agent if the problem continues";
+            failure_reason = START_FAILED;
             let fork;
             let (handle, events) = {
                 let mut local = self.local.lock().unwrap();
@@ -2724,7 +2725,7 @@ impl Manager {
                     .ok_or_else(|| io::Error::other(failure_reason))?;
                 if let Some(model) = &session.model { profile.model = model.clone(); }
                 if let Some(provider) = &session.provider { profile.provider = Some(provider.clone()); }
-                failure_reason = "Harness initialization failed; inspect native history and protected local harness diagnostics for this session";
+                failure_reason = START_FAILED;
                 config.repository = session.workspace.as_ref().ok_or_else(|| io::Error::other("session workspace missing"))?.path.canonicalize()?;
                 let (kind, reasoning) = (session.harness, session.reasoning.clone());
                 let command_guard_enabled = session.command_guard_enabled();
@@ -2734,7 +2735,7 @@ impl Manager {
                 let room_env = session.room_env();
                 failure_reason = "The side chat's source conversation could not be copied";
                 fork = children::fork_history(&local, &id, &request)?;
-                failure_reason = "Harness initialization failed; inspect native history and protected local harness diagnostics for this session";
+                failure_reason = START_FAILED;
                 // Claim before spawning: a crash after this point must not repeat uncertain execution.
                 local.append(&id, "state", json!({"state":SessionState::Starting}), None)?;
                 let (handle, events) = match &fork {

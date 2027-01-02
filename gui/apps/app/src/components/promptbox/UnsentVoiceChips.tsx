@@ -32,32 +32,46 @@ export function UnsentVoiceChips({
   if (voices.length === 0) return null;
   const chips = (compact ? voices.slice(-1) : voices).map((voice) => (
     <VoiceMenu key={voice.id} id={voice.id}>
-      <button
-        type="button"
+      <span
         data-unsent-voice={voice.status}
-        aria-label={
-          voice.status === "retrying"
-            ? "Retrying voice message"
-            : voice.status === "kept"
-              ? "Check the voice text. Try again"
-              : "Voice message not sent. Try again"
-        }
-        onClick={() => retryVoice(voice.id)}
         className={cn(
-          "inline-flex h-7 shrink-0 select-none items-center gap-1.5 bg-surface-recessed px-2 text-xs text-foreground",
+          "inline-flex h-7 shrink-0 select-none items-center bg-surface-recessed text-xs text-foreground",
           compact
             ? "ml-3 rounded-md"
             : "rounded-lg border border-foreground/10",
         )}
       >
-        <Icon name="Mic" className="size-3.5 text-muted-foreground" />
-        <VoiceLength seconds={voice.seconds} />
-        {voice.status === "retrying" ? (
-          <Icon name="Spinner" className="size-3.5 animate-spin" />
-        ) : (
-          <Icon name="RotateCcw" className="size-3.5 text-primary-text" />
+        <button
+          type="button"
+          aria-label={
+            voice.status === "retrying"
+              ? "Retrying voice message"
+              : voice.status === "kept"
+                ? "Check the voice text. Try again"
+                : "Voice message not sent. Try again"
+          }
+          onClick={() => retryVoice(voice.id)}
+          className="inline-flex h-full items-center gap-1.5 px-2"
+        >
+          <Icon name="Mic" className="size-3.5 text-muted-foreground" />
+          <VoiceLength seconds={voice.seconds} />
+          {voice.status === "retrying" ? (
+            <Icon name="Spinner" className="size-3.5 animate-spin" />
+          ) : (
+            <Icon name="RotateCcw" className="size-3.5 text-primary-text" />
+          )}
+        </button>
+        {compact ? null : (
+          <button
+            type="button"
+            aria-label="Discard voice message"
+            onClick={() => discardVoice(voice.id)}
+            className="mr-1.5 inline-flex size-4 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground"
+          >
+            <Icon name="X" className="size-3" />
+          </button>
         )}
-      </button>
+      </span>
     </VoiceMenu>
   ));
   if (compact) return chips;

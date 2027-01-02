@@ -823,6 +823,10 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
                     );
                     return Ok(2);
                 }
+                if words.contains(&"--webhook") {
+                    eprintln!("--webhook works only with loop create.");
+                    return Ok(2);
+                }
             } else if !wake_call {
                 if let Some(name) = target_flag(&words) {
                     eprintln!(

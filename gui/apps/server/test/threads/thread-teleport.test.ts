@@ -1,3 +1,5 @@
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { cloudroomThreads, listEvents, threads } from "@cloudroom/db";
 import { encodeClientTurnRequestIdNumber, threadScope } from "@cloudroom/domain";
@@ -18,6 +20,14 @@ import {
   seedThread,
 } from "../helpers/seed.js";
 import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
+
+function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
 
 function seedCloudParent(harness: TestAppHarness, status: "idle" | "active") {
   const { host } = seedHostSession(harness.deps);
@@ -133,6 +143,7 @@ describe("thread teleport coordination", () => {
   });
 
   it.each([
+    ["a thread a teammate may steer", "guest", "A teammate can steer this thread's agent"],
     ["a scoped Cloud loop", "keys", "This sandbox has only the API keys picked for it"],
     ["a thread in a named Cloud environment", "environment", "This thread runs in a named Cloud environment"],
   ] as const)("asks for a one-click approval when %s requests Teleport to Local", async (_, limit, why) => {
@@ -168,6 +179,30 @@ describe("thread teleport coordination", () => {
       await vi.waitFor(() => {
         expect(teleportSpy).toHaveBeenCalledWith(harness.deps, thread.id);
       });
+    });
+  });
+
+  // A teammate typing in the thread also takes its Mac access (web/lib/org-guests.ts): that alone read as a key list.
+  it("says a teammate can steer the thread, not that it has picked API keys (#5871)", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedCloudParent(harness, "idle");
+      const reach = vi.spyOn(cloudroom(harness.deps).sandboxes, "sandboxReach");
+      reach.mockResolvedValueOnce({ keys: null, environment: null, allowMac: false, guest: true });
+      expect(await cloudroom(harness.deps).macLimit(thread.id)).toBe("guest");
+      reach.mockResolvedValueOnce({ keys: null, environment: null, allowMac: false });
+      expect(await cloudroom(harness.deps).macLimit(thread.id)).toBe("keys");
+    });
+  });
+
+  // Read-only and Ask are macOS and Windows levels, so the file is written as those apps save it.
+  it.each([null, "off", "read-only", "ask"] as const)("names the teammate on the approval at computer access %s too (#5871)", async (level) => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedCloudParent(harness, "idle");
+      if (level) writeFileSync(join(harness.deps.config.dataDir, "cloudroom-mac-access.json"), JSON.stringify({ level }));
+      vi.spyOn(cloudroom(harness.deps), "macLimit").mockResolvedValue("guest");
+      await handleCloudAgentTeleportToLocal(harness.deps, thread.id);
+      const list = (await (await harness.app.request("/api/v1/human-clicks")).json()) as { requests: { rows: { label: string; value: string }[] }[] };
+      expect(list.requests[0]?.rows).toContainEqual({ label: "why asked", value: "A teammate can steer this thread's agent" });
     });
   });
 
@@ -225,6 +260,188 @@ describe("thread teleport coordination", () => {
         expect(teleportSpy).toHaveBeenCalledTimes(1);
         expect(teleportSpy).toHaveBeenCalledWith(harness.deps, thread.id);
       });
+    });
+  });
+
+  it.each(["during", "after"])("rechecks for a teammate when the turn ends %s the initial Teleport approval check (#5871)", async (timing) => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedCloudParent(harness, "active");
+      await setMacAccess(harness.deps, "full");
+      const reachSpy = vi
+        .spyOn(cloudroom(harness.deps).sandboxes, "sandboxReach")
+        .mockResolvedValueOnce({ keys: null, environment: null, allowMac: true })
+        .mockResolvedValueOnce({ keys: null, environment: null, allowMac: false, guest: true });
+      const teleportCalled = deferred();
+      const teleportSpy = vi
+        .spyOn(teleportLocalMod, "teleportToLocal")
+        .mockImplementation(async () => {
+          teleportCalled.resolve();
+          return { conflicts: 0 };
+        });
+
+      const request = handleCloudAgentTeleportToLocal(harness.deps, thread.id);
+      if (timing === "after") await request;
+      expect(teleportSpy).not.toHaveBeenCalled();
+
+      // Turn finishes after a teammate typed mid-turn: must recheck fresh and ask instead of moving.
+      harness.db
+        .update(threads)
+        .set({ status: "idle" })
+        .where(eq(threads.id, thread.id))
+        .run();
+      harness.hub.notifyThread(thread.id, ["status-changed"]);
+      await request;
+
+      await vi.waitFor(async () => {
+        const list = (await (await harness.app.request("/api/v1/human-clicks")).json()) as {
+          requests: { id: string; action: string; rows: { label: string; value: string }[] }[];
+        };
+        expect(list.requests).toHaveLength(1);
+        expect(list.requests[0]?.action).toBe("teleport-local");
+        expect(list.requests[0]?.rows).toContainEqual({
+          label: "why asked",
+          value: "A teammate can steer this thread's agent",
+        });
+      });
+      expect(reachSpy).toHaveBeenCalledTimes(2);
+      expect(reachSpy).toHaveBeenLastCalledWith(
+        expect.stringContaining(thread.id),
+        true,
+        true,
+      );
+      expect(teleportSpy).not.toHaveBeenCalled();
+
+      // Approving the dialog runs Teleport to Local without re-prompting.
+      const list = (await (await harness.app.request("/api/v1/human-clicks")).json()) as {
+        requests: { id: string }[];
+      };
+      const approveRes = await harness.app.request(
+        `/api/v1/human-clicks/${list.requests[0]!.id}/approve`,
+        { method: "POST" },
+      );
+      expect(approveRes.status).toBe(200);
+      await teleportCalled.promise;
+      expect(teleportSpy).toHaveBeenCalledTimes(1);
+      expect(teleportSpy).toHaveBeenCalledWith(harness.deps, thread.id);
+    });
+  });
+
+  it("asks when computer access drops mid-turn, and does not re-prompt a user-approved deferred move (#5871)", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedCloudParent(harness, "active");
+      await setMacAccess(harness.deps, "full");
+      vi.spyOn(cloudroom(harness.deps), "macLimit").mockResolvedValue(null);
+      const teleportCalled = deferred();
+      const teleportSpy = vi
+        .spyOn(teleportLocalMod, "teleportToLocal")
+        .mockImplementation(async () => {
+          teleportCalled.resolve();
+          return { conflicts: 0 };
+        });
+
+      await handleCloudAgentTeleportToLocal(harness.deps, thread.id);
+      await setMacAccess(harness.deps, "off");
+
+      harness.db
+        .update(threads)
+        .set({ status: "idle" })
+        .where(eq(threads.id, thread.id))
+        .run();
+      harness.hub.notifyThread(thread.id, ["status-changed"]);
+
+      let requestId = "";
+      await vi.waitFor(async () => {
+        const list = (await (await harness.app.request("/api/v1/human-clicks")).json()) as {
+          requests: { id: string; rows: { label: string; value: string }[] }[];
+        };
+        expect(list.requests).toHaveLength(1);
+        expect(list.requests[0]?.rows).toContainEqual({
+          label: "why asked",
+          value: expect.stringContaining("access is off"),
+        });
+        requestId = list.requests[0]!.id;
+      });
+      expect(teleportSpy).not.toHaveBeenCalled();
+
+      // If another turn starts before the user clicks Approve, approving defers as a user move and does not re-prompt on idle.
+      harness.db
+        .update(threads)
+        .set({ status: "active" })
+        .where(eq(threads.id, thread.id))
+        .run();
+      const approveRes = await harness.app.request(
+        `/api/v1/human-clicks/${requestId}/approve`,
+        { method: "POST" },
+      );
+      expect(approveRes.status).toBe(200);
+      expect(teleportSpy).not.toHaveBeenCalled();
+
+      harness.db
+        .update(threads)
+        .set({ status: "idle" })
+        .where(eq(threads.id, thread.id))
+        .run();
+      harness.hub.notifyThread(thread.id, ["status-changed"]);
+
+      await teleportCalled.promise;
+      expect(teleportSpy).toHaveBeenCalledTimes(1);
+      const remaining = (await (await harness.app.request("/api/v1/human-clicks")).json()) as {
+        requests: unknown[];
+      };
+      expect(remaining.requests).toHaveLength(0);
+    });
+  });
+
+  it("aborts an in-flight deferred Teleport to Local recheck when the user cancels (#5871)", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedCloudParent(harness, "active");
+      await setMacAccess(harness.deps, "full");
+      const recheckStarted = deferred();
+      const recheckResult = deferred<"guest" | null>();
+      const limit = vi.spyOn(cloudroom(harness.deps), "macLimit")
+        .mockResolvedValue(null)
+        .mockResolvedValueOnce(null)
+        .mockImplementationOnce(() => {
+          recheckStarted.resolve();
+          return recheckResult.promise;
+        });
+      const teleportSpy = vi
+        .spyOn(teleportLocalMod, "teleportToLocal")
+        .mockResolvedValue({ conflicts: 0 });
+
+      await handleCloudAgentTeleportToLocal(harness.deps, thread.id);
+
+      harness.db
+        .update(threads)
+        .set({ status: "idle" })
+        .where(eq(threads.id, thread.id))
+        .run();
+      harness.hub.notifyThread(thread.id, ["status-changed"]);
+      await recheckStarted.promise;
+
+      // A repeated request must not replace the fresh check with a cached answer.
+      await handleCloudAgentTeleportToLocal(harness.deps, thread.id);
+      expect(limit).toHaveBeenCalledTimes(2);
+
+      const cancelRes = await harness.app.request(
+        `/api/v1/cloudroom/threads/${thread.id}/teleport`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ action: "cancel" }),
+        },
+      );
+      expect(cancelRes.status).toBe(202);
+      expect(await cancelRes.json()).toMatchObject({ phase: "cancelled", deferred: true });
+
+      recheckResult.resolve(null);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+
+      expect(teleportSpy).not.toHaveBeenCalled();
+      const list = (await (await harness.app.request("/api/v1/human-clicks")).json()) as {
+        requests: unknown[];
+      };
+      expect(list.requests).toHaveLength(0);
     });
   });
 

@@ -74,6 +74,8 @@ export const appSettingsSchema = z.strictObject({
   showDiagnosticEvents: flag,
   defaultProviderId: nonEmpty.nullable(),
   collapseFinishedTurns: flag.default(true),
+  /** Keeps the agent's latest thought open while Uncensored or Cloudroom works. */
+  showThinking: flag.default(true),
   streamerMode: flag,
   telemetryEnabled: flag,
   commandGuardEnabled: flag.default(true),

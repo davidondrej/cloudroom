@@ -374,6 +374,41 @@ describe("Pi, Hermes, and T3 Code chat import", () => {
     });
   });
 
+  it("imports Hermes profile and root chats while skipping hidden, broken and locked profiles", async () => {
+    const { root } = await fixtures();
+    onTestFinished(() => rm(root, { recursive: true, force: true }));
+    const profiles = join(root, "hermes", "profiles");
+    await mkdir(join(profiles, "broken"), { recursive: true });
+    await writeFile(join(profiles, "broken", "state.db"), "unreadable");
+    for (const name of ["work", ".deleted"]) {
+      const dir = join(profiles, name);
+      await mkdir(dir, { recursive: true });
+      const db = new Database(join(dir, "state.db"));
+      db.exec(`CREATE TABLE sessions (id TEXT, source TEXT, model TEXT);
+        CREATE TABLE messages (id INTEGER, session_id TEXT, role TEXT, content TEXT, timestamp REAL);
+        INSERT INTO sessions VALUES ('${name}', 'cli', 'hermes-4');
+        INSERT INTO messages VALUES (1, '${name}', 'user', 'Profile question', 1800000005);`);
+      db.close();
+    }
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, { id: "host-hermes-profile" });
+      await mkdir(join(profiles, "busy"));
+      const busy = new Database(join(profiles, "busy", "state.db"));
+      busy.exec("BEGIN EXCLUSIVE");
+      const chats = await listNativeSessions(harness.deps).finally(() => busy.close());
+      const sessions = chats.filter(chat => chat.harness === "acp-hermes-agent");
+      expect(sessions.map(chat => chat.id)).toEqual(["work", "h-cli", "h-telegram"]);
+      const { imported } = await importAll(harness, host.id, [{ harness: "acp-hermes-agent", id: "work" }]);
+      expect(threadMessages(harness.db, imported[0]!.threadId)).toEqual([{ role: "user", text: "Profile question" }]);
+
+      await writeFile(join(root, "hermes", "state.db"), "unreadable");
+      const scan = await harness.app.request("/api/v1/cloudroom/import/sessions", { headers: { Accept: "application/x-ndjson" } });
+      expect((await scan.text()).trim().split("\n").map(line => JSON.parse(line))).toContainEqual({
+        harness: "acp-hermes-agent", sessions: [], error: "Couldn’t read these chats.",
+      });
+    });
+  });
+
   it("lists every app, forks Claude Code and Pi on the first message, and hands Hermes the text", async () => {
     const { root, project } = await fixtures();
     await withTestHarness(async (harness) => {
@@ -1181,6 +1216,25 @@ describe("Antigravity, OpenCode, and Cursor chat import", () => {
     writeStoreDb(join(curCfg, "acp-sessions", "cur-acp"), "cur-acp", "ACP internal", "Should stay hidden", "Hidden.");
     return { project };
   }
+
+  it("finds OpenCode chats under .local/share on Windows and still reads LocalAppData", async () => {
+    await agentFixtures();
+    const home = join(homedir(), ".local", "share", "opencode"), local = process.env.OPENCODE_DATA_DIR!;
+    await mkdir(home, { recursive: true });
+    fs.renameSync(join(local, "opencode.db"), join(home, "opencode.db"));
+    for (const key of ["OPENCODE_DB", "OPENCODE_DATA_DIR", "XDG_DATA_HOME"]) vi.stubEnv(key, undefined);
+    vi.stubEnv("LOCALAPPDATA", dirname(local));
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    onTestFinished(() => { Object.defineProperty(process, "platform", platform); });
+    await withTestHarness(async (harness) => {
+      Object.defineProperty(process, "platform", { ...platform, value: "win32" });
+      const chats = async () => (await listNativeSessions(harness.deps)).filter(chat => chat.harness === "acp-opencode").map(chat => chat.id);
+      expect(await chats()).toEqual(["oc-v2", "oc-v1", "oc-legacy"]);
+      fs.renameSync(join(home, "opencode.db"), join(local, "opencode.db"));
+      fs.renameSync(join(local, "storage"), join(home, "storage"));
+      expect(await chats()).toEqual(["oc-v2", "oc-v1", "oc-legacy"]);
+    });
+  });
 
   it("imports OpenCode v2 replies from ordered text parts only when inline text is missing", async () => {
     await agentFixtures();

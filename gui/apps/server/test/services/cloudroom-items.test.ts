@@ -3,7 +3,7 @@ import { cloudroomThreads, createThread, events } from "@cloudroom/db";
 import { and, asc, eq } from "drizzle-orm";
 import type { Json } from "../../src/services/cloudroom/client.js";
 import { projectRecord } from "../../src/services/cloudroom/events.js";
-import { getTurnOutputs } from "../../src/services/threads/thread-data.js";
+import { getTurnOutputs, listThreadEventRows } from "../../src/services/threads/thread-data.js";
 import { seedHostSession, seedProjectWithSource } from "../helpers/seed.js";
 import { createTestAppHarness } from "../helpers/test-app.js";
 
@@ -152,6 +152,35 @@ it("a Cloud Codex steer into a turn Codex never started joins the running turn, 
     const requested = db.select({ data: events.data }).from(events).where(and(eq(events.threadId, thread.id), eq(events.type, "client/turn/requested"))).all()
       .map((row) => JSON.parse(row.data)).find((event) => event.target.kind === "steer");
     expect(requested?.target.expectedTurnId).toBe("t1");
+  } finally {
+    await harness.cleanup();
+  }
+});
+
+// Multiplayer threads: a teammate the owner tagged types through the website (web/lib/org-guests.ts `say`). The chat
+// shows it like the owner's message, but it is marked, so it never counts as the owner's own words. Each computer reads
+// the mark from Core's records, also when one of the owner's computers sent the message on under its own ID.
+it("marks a tagged teammate's Cloud message and keeps the owner's own unmarked", async () => {
+  const harness = await createTestAppHarness();
+  try {
+    const { db, hub } = harness.deps;
+    const { host } = seedHostSession(harness.deps);
+    const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+    const thread = createThread(db, hub, { executionTarget: "cloud", projectId: project.id, providerId: "claude-code", status: "idle" });
+    db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: "http://core", startRequestId: "start", sessionId: "cr_guest", nativeId: "native", model: "m", reasoning: "medium" }).run();
+    let sequence = 0;
+    const send = (kind: string, data: Json) => void projectRecord(db, thread.id, { sequence: ++sequence, timestamp_ms: 1700000000000 + sequence, session_id: "cr_guest", kind, data });
+    for (const [id, text] of [["owner-turn", "Run the tests first"], ["guest_5b0f7c1e-3d4a-4c8e-9f21-6a7b8c9d0e1f", "Maty: Run the tests first"], ["app_0a1b2c3d4e5f_guest_7c2d9e4f-1a3b-4c5d-8e6f-0a1b2c3d4e5f", "Maty: Then deploy"]] as const) {
+      send("receipt", { request_id: id, command: "prompt", state: "accepted", input: { text } });
+      send("state", { state: "starting_turn", request_id: id });
+    }
+    // Read back the way plugins read it, so the mark survives the stored event schema.
+    const requested = listThreadEventRows(db, { threadId: thread.id, types: ["client/turn/requested"] }).map(({ data }) => data as Record<string, unknown>);
+    expect(requested.map(({ initiator, senderThreadId, guest }) => ({ initiator, senderThreadId, guest }))).toEqual([
+      { initiator: "user", senderThreadId: null, guest: undefined },
+      { initiator: "user", senderThreadId: null, guest: true },
+      { initiator: "user", senderThreadId: null, guest: true },
+    ]);
   } finally {
     await harness.cleanup();
   }

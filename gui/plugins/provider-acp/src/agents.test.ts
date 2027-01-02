@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   customAcpAgentDefinition,
@@ -317,6 +319,25 @@ describe("acpProviderDeclaration", () => {
         ],
       },
     });
+    // The host daemon ships both scripts, so a bump must replace them too.
+    const bundled: Record<string, string> = JSON.parse(
+      readFileSync(
+        new URL(
+          "../../../apps/host-daemon/src/bundled-installers.json",
+          import.meta.url,
+        ),
+        "utf8",
+      ),
+    );
+    expect(
+      Object.values(bundled).map((script) =>
+        createHash("sha256").update(script).digest("hex"),
+      ),
+    ).toEqual(Object.keys(bundled));
+    expect(Object.keys(bundled)).toEqual([
+      "8d965a522cc93defb2690c3928591fb0a2a8b85e8ed727efe385cf868a89068a",
+      "956ffc4d1268ea470bfbbd610666fa3190caaeb7ccd1395a05ee33832775dca5",
+    ]);
     // Agent Zero: its release commit, hash-checked, and variables that make the script install that release (#6175).
     const a0 = `https://raw.githubusercontent.com/agent0ai/a0-connector/9e0b625990f9d52e0fb23ea19218ef6c86440b86`;
     const a0Installer = byId.get("acp-agent-zero")?.experimental_bridgeOptions
@@ -328,7 +349,12 @@ describe("acpProviderDeclaration", () => {
       powershellUrl: `${a0}/install.ps1`,
       powershellSha256:
         "4b525efe4a3c52df47e2d28f404adce5ede7ccfd8a328323b7a55203af320bc0",
+      // Its script's own downloads (uv, both lists) stay on https; Hermes checks its own by hash.
+      httpsOnlyDownloads: true,
     });
+    expect(
+      byId.get("acp-hermes-agent")?.experimental_bridgeOptions?.acpInstaller,
+    ).not.toHaveProperty("httpsOnlyDownloads");
     for (const env of [a0Installer.env, a0Installer.powershellEnv]) {
       expect(env).toMatchObject({
         A0_PACKAGE_SPEC: `a0 @ https://github.com/agent0ai/a0-connector/archive/9e0b625990f9d52e0fb23ea19218ef6c86440b86.zip`,

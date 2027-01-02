@@ -2508,6 +2508,24 @@ it.each(["codex", "pi"])("edits and cancels queued Cloud %s prompts, then steers
     expect(late).toHaveLength(1);
     expect((await request(`/threads/${thread.id}/queued-messages/${late[0]!.id}`, undefined, "DELETE")).status).toBe(200);
     await expect.poll(() => service.queue(thread.id)).toEqual([]);
+    // Send now on a message a teammate queued (Multiplayer threads) steers it under this app's own request ID. The ID
+    // keeps their mark, so it stays theirs on each of the owner's computers, also as the prompt a refused steer becomes.
+    const guest = "guest_6f1e2d3c-4b5a-4968-8776-655443322110";
+    record("receipt", { request_id: guest, command: "prompt", state: "accepted", input: { text: "Maty: check the logs" } });
+    await expect.poll(() => service.queue(thread.id).map((item) => item.id)).toEqual([guest]);
+    expect((await request(`/threads/${thread.id}/queued-messages/${guest}/send`, {})).status).toBe(200);
+    const steered = () => commands.find((item) => { const sent = item as { url?: string; text?: string }; return Boolean(sent.url?.endsWith("/steer") && sent.text?.includes("check the logs")); }) as { request_id: string; text: string } | undefined;
+    await expect.poll(() => steered()?.request_id).toMatch(new RegExp(`^${tagged("guest_")}`));
+    record("receipt", { request_id: steered()!.request_id, command: "steer", state: "completed", input: steered() });
+    await expect.poll(() => harness.db.select().from(events).all().filter((event) => event.type === "client/turn/requested").map((event) => JSON.parse(event.data))
+      .filter((data) => data.input.some((part: { text?: string }) => part.text?.includes("check the logs"))).map((data) => ({ initiator: data.initiator, guest: data.guest }))).toEqual([{ initiator: "user", guest: true }]);
+    const lateGuest = "guest_0d9c8b7a-6f5e-4d3c-9b2a-1f0e9d8c7b6a";
+    record("receipt", { request_id: lateGuest, command: "prompt", state: "accepted", input: { text: "Maty: too late" } });
+    await expect.poll(() => service.queue(thread.id).map((item) => item.id)).toEqual([lateGuest]);
+    expect((await request(`/threads/${thread.id}/queued-messages/${lateGuest}/send`, {})).status).toBe(200);
+    await expect.poll(() => service.queue(thread.id).map((item) => item.id)).toEqual([expect.stringMatching(new RegExp(`^${tagged("guest_queued-")}`))]);
+    expect((await request(`/threads/${thread.id}/queued-messages/${service.queue(thread.id)[0]!.id}`, undefined, "DELETE")).status).toBe(200);
+    await expect.poll(() => service.queue(thread.id)).toEqual([]);
     record("state", { state: "idle" });
     await expect.poll(() => getThread(harness.db, thread.id)?.status).toBe("idle");
     expect((await request(`/threads/${thread.id}/compact`, {})).status).toBe(200);

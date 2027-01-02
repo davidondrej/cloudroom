@@ -1241,6 +1241,7 @@ describe("plugin install flows", () => {
       await writeFile(join(`${entry.rootDir}.promoting`, "partial"), "copy");
       service = createPluginService({
         aiServices: createAiServiceRegistry(),
+        bundledPlugins: [],
         telemetry: createNoopTelemetryService(),
         db,
         hub: {

@@ -68,7 +68,8 @@ pub(super) const CURSOR: Flavor = Flavor {
     cumulative_text: false,
 };
 
-/// Cursor's and Grok Build's own words when the account's usage is used up (their PRO_USER_USAGE_LIMIT-style errors).
+/// Cursor's and Grok Build's own words when the account's usage or prepaid credit is used up (their
+/// PRO_USER_USAGE_LIMIT-style errors).
 /// Not their short capacity limits, which retry on their own.
 fn cursor_plan_limit(message: &str) -> bool {
     // Error codes like PRO_USER_USAGE_LIMIT read as words.
@@ -80,8 +81,12 @@ fn cursor_plan_limit(message: &str) -> bool {
         "weekly usage",
         "weekly pool",
         "weekly limit",
+        "monthly limit",
         "credit limit",
         "spending cap",
+        "out of credits",
+        "buy credits",
+        "purchase credits",
     ]
     .iter()
     .any(|words| text.contains(words))
@@ -206,13 +211,13 @@ pub(super) fn option_value<'a>(state: &'a Value, name: &str) -> Option<&'a str> 
 }
 
 /// Sets the thread's model and effort through a session's `model` and `reasoning_effort` options. Like Local threads, the
-/// effort applies when the model offers it, and is skipped otherwise.
+/// effort applies when the model offers it, and is skipped otherwise. Returns the model's options.
 pub(super) async fn choose(
     handle: &Handle,
     id: &str,
     mut options: Value,
     name: &str,
-) -> io::Result<()> {
+) -> io::Result<Value> {
     let set = |option: &str, value: &str| {
         handle.call(
             "session/set_config_option",
@@ -239,7 +244,7 @@ pub(super) async fn choose(
         let both = set("model", &format!("{model}-{level}")).await;
         both.map_err(|_| refused)?;
     }
-    Ok(())
+    Ok(options)
 }
 
 /// Whether the ACP session lists `value` for config option `name`.

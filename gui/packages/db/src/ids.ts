@@ -68,8 +68,14 @@ export function createPromptHistoryEntryId(): string {
   return createId("phist");
 }
 
-export function createQueuedThreadMessageId(): string {
-  return createId("qmsg");
+// Keep the author across Teleport and Send now, even when the queue clears the reason it was held.
+const GUEST_QUEUE_PREFIX = "qmsg_guest";
+export function isGuestQueuedMessage(id: string): boolean {
+  return id.startsWith(`${GUEST_QUEUE_PREFIX}_`);
+}
+
+export function createQueuedThreadMessageId(guest = false): string {
+  return createId(guest ? GUEST_QUEUE_PREFIX : "qmsg");
 }
 
 export function createQueuedThreadMessageClaimToken(): string {

@@ -171,7 +171,7 @@ export function buildTrajectory(
 
   const series: TrajectorySeries[] = [];
   for (const provider of machine.providers) {
-    if (provider.inUse === false || provider.usage?.status !== "ok") continue;
+    if (provider.inUse === false || provider.duplicate || provider.usage?.status !== "ok") continue;
     const acct = provider.accountId ?? null;
     for (const win of provider.usage.windows) {
       const spec = parseWindowSpec(win.label);

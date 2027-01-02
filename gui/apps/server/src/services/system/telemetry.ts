@@ -281,7 +281,7 @@ export type PopupDetail = (typeof POPUP_DETAILS)[number];
  *  invite ticket above the sidebar's credits (docs/scopes/invites.md), saved the same way. `page` is the bubble at the
  *  first page the agent makes (docs/scopes/hosting-offering.md#a-page-the-agent-made). `rating` is the pill that asks for
  *  stars (docs/scopes/marketing.md#rating-pill-david-2026-12-26): its `variant` is the stars, then the review site opened. */
-export const CORNER_CARDS = ["invite", "checkout", "call", "checklist", "wrapped", "loop", "scan", "partner", "build", "sites", "friend", "page", "gift", "rating"] as const;
+export const CORNER_CARDS = ["invite", "checkout", "call", "checklist", "wrapped", "talk", "loop", "scan", "partner", "build", "sites", "friend", "page", "gift", "rating"] as const;
 export type CornerCard = (typeof CORNER_CARDS)[number];
 export const CORNER_ANSWERS = ["opened", "closed"] as const;
 export type CornerAnswer = (typeof CORNER_ANSWERS)[number];

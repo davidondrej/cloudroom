@@ -198,7 +198,8 @@ const WINDOWS_ERROR_PREFIX = "Cloudroom install error: ";
  * - An install still running from before an app restart finishes first, so two never write the same file.
  * - Its own modules load first. Started from PowerShell 7, it found 7's instead and lost Get-FileHash after the download.
  * - A web page (Claude isn't offered in every country) is never run as a script.
- * - TLS 1.2 is on, and curl downloads over https only, redirects too (#6175).
+ * - TLS 1.2 is on, and curl downloads over https only, redirects too (#6175). A redirect curl refused (exit 1) fails the
+ *   install instead of falling back: Windows PowerShell 5.1 would follow it to http.
  * No double quotes in here: this is one `-Command` argument. Company PCs can limit PowerShell to Constrained Language,
  * which blocks .NET calls: only the UTF-8 output, TLS 1.2 and the lock use them, and all three are skipped there.
  */
@@ -234,6 +235,7 @@ function Invoke-WebRequest($Uri, $OutFile, $ErrorAction) {
     & $curl -fsSL --proto '=https' --proto-redir '=https' -C - --connect-timeout 20 --speed-limit 1024 --speed-time 45 --max-time $left -o $OutFile $Uri
     $code = $LASTEXITCODE
     if ($code -eq 0) { return }
+    if ($code -eq 1) { throw 'the download left https, so curl refused it (curl 1)' }
     if ($code -eq 23) {
       Remove-Item -Force $OutFile -ErrorAction SilentlyContinue
       throw 'the file could not be saved (curl 23)'

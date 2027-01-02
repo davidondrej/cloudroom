@@ -23,6 +23,9 @@ const MAC_ACCESS = "/api/v1/cloudroom/account/mac-access";
 const THREAD_ACCESS = "/api/v1/cloudroom/account/thread-access";
 const CLOUD_VPS = "/api/v1/cloudroom/account/vps";
 const TEAM_KEY = "/api/v1/cloudroom/account/team-key";
+const TEAM_SCRIPT = "/api/v1/cloudroom/account/team-script";
+const TEAM_SETUP = "/api/v1/cloudroom/account/team-setup";
+const ORG = "/api/v1/cloudroom/account/org";
 const SOURCE = "npm:some-plugin@1.0.0";
 // What the phone relay sends: it runs in the server, so the harness's own token is on every request.
 const PHONE = { "x-bb-gate-auth": "session" };
@@ -459,6 +462,37 @@ describe("human clicks (ADR 0260)", () => {
     expect((await post(TEAM_KEY, click, copy)).status).toBe(403);
     expect((await post(TEAM_KEY, PHONE, copy)).status).toBe(200);
     expect(website.mock.calls).toEqual([[copy], [copy]]);
+  });
+
+  it("takes the user's own click to answer or edit the team's setup script, on routes of their own (#5872)", async () => {
+    const { harness, post, signer } = await start();
+    const sandboxes = cloudroom(harness.deps).sandboxes;
+    const answer = vi.spyOn(sandboxes, "teamScript").mockResolvedValue({ ok: true });
+    const org = vi.spyOn(sandboxes, "org").mockResolvedValue({ ok: true });
+    const yes = { id: "script-1", approve: true }, setup = { setup: "pip install -q duckdb" };
+    const edit = { action: "settings", change: { action: "environment", ...setup } };
+
+    // An agent: not on the old route, nor on their own, nor with a click on something else.
+    const elsewhere = { [HUMAN_CLICK_HEADER]: signer.sign("POST", TEAM_KEY) ?? "" };
+    for (const [path, body] of [[ORG, { action: "script", ...yes }], [ORG, edit], [TEAM_SCRIPT, yes], [TEAM_SETUP, setup]] as const) {
+      expect((await post(path, {}, body)).status, path).toBe(403);
+      expect((await post(path, elsewhere, body)).status, path).toBe(403);
+    }
+    expect(answer).not.toHaveBeenCalled();
+    expect(org).not.toHaveBeenCalled();
+
+    // The app's own click, and a signed-in phone. The answer goes to the website's own route, not /api/desktop/org.
+    const click = (path: string) => ({ [HUMAN_CLICK_HEADER]: signer.sign("POST", path) ?? "" });
+    expect((await post(TEAM_SCRIPT, click(TEAM_SCRIPT), yes)).status).toBe(200);
+    expect((await post(TEAM_SCRIPT, PHONE, yes)).status).toBe(200);
+    expect(answer.mock.calls).toEqual([[yes], [yes]]);
+    expect((await post(TEAM_SETUP, click(TEAM_SETUP), setup)).status).toBe(200);
+    expect((await post(TEAM_SETUP, PHONE, setup)).status).toBe(200);
+
+    // The rest of Settings, and an environment change without the script, still need no click.
+    const key = { action: "settings", change: { action: "environment", key: { name: "OPENAI_API_KEY" } } };
+    expect((await post(ORG, {}, key)).status).toBe(200);
+    expect(org.mock.calls).toEqual([[edit], [edit], [key]]);
   });
 
   it("refuses forged Origin and remote-machine answers to a GPU approval card, and accepts a desktop click or signed-in phone", async () => {

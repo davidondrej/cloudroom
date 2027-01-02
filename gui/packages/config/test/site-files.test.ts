@@ -79,6 +79,10 @@ describe("listSiteFiles", () => {
   it("never lists a folder outside the root", async () => {
     await expect(listSiteFiles(root, "../private")).rejects.toThrow("is not inside");
   });
+
+  it("never lists a named file outside the site folder", async () => {
+    await expect(listSiteFiles(root, "dist", ["../../private/server-key"])).rejects.toThrow("is not inside");
+  });
 });
 
 describe("uploadAll", () => {

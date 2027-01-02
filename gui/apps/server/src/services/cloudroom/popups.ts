@@ -59,6 +59,7 @@ const CORNER_RULES: Record<CornerCard, { quiet?: true; everyDays?: number; after
   call: { everyDays: 3 },
   checklist: {},
   wrapped: {},
+  talk: {},
   loop: { everyDays: 10, afterOpenWaitDays: 14, maxCloses: 4 },
   scan: { quiet: true, everyDays: 45 },
   partner: { everyDays: 14, afterOpenDays: 30, apart: "friend" },

@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { PassThrough, type Readable } from "node:stream";
 import {
@@ -14,6 +14,7 @@ import {
   type ProviderCliInstallEvent,
 } from "@cloudroom/host-daemon-contract";
 import { spawn as spawnPty } from "node-pty";
+import bundledInstallers from "./bundled-installers.json" with { type: "json" };
 import type { HostDaemonLogger } from "./logger.js";
 import { corePtyAdapter } from "./terminals/core-pty.js";
 import { ensureNodePtySpawnHelperExecutable } from "./terminals/terminal-manager.js";
@@ -45,6 +46,8 @@ export interface ProviderInstallationProcessSpawner {
 
 const activeProviders = new Set<string>();
 const PROVIDER_INSTALLATION_TIMEOUT_MS = 10 * 60_000;
+/** Hermes builds itself from source, which often takes over 10 minutes on Windows. The server waits 35. */
+const HERMES_INSTALLATION_TIMEOUT_MS = 30 * 60_000;
 
 export class ProviderInstallationInProgressError extends Error {
   readonly providerId: string;
@@ -113,6 +116,50 @@ export async function withPrivateInstallTemp<T>(
     return await run({ ...env, TMPDIR: folder });
   } finally {
     await rm(folder, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Runs a pinned installer from the copy Cloudroom ships, when it has one for the plan's SHA-256: GitHub rate-limits
+ * raw.githubusercontent.com (HTTP 429). The plan still checks that hash, and downloads when the copy can't be read.
+ * The patterns match acpInstallerCommand in provider-bridge-acp. bundled-installers.json maps SHA-256 to script.
+ */
+export async function withBundledInstaller<T>(
+  dataDir: string,
+  plan: ProviderInstallationCommand,
+  run: (plan: ProviderInstallationCommand) => Promise<T>,
+): Promise<T> {
+  const command = plan.args.at(-1) ?? "";
+  const bundled = Object.entries(bundledInstallers).find(([sha256]) =>
+    command.includes(`is not the pinned ${sha256}`),
+  );
+  if (bundled === undefined) return run(plan);
+  let folder: string | undefined;
+  let local = plan;
+  try {
+    folder = await mkdtemp(join(ensureDataTempDir(dataDir), "installer-"));
+    const file = join(folder, "installer");
+    await writeFile(file, bundled[1]);
+    const swapped = command
+      .replace(
+        /step curl [^&]* -o "\$tmp\/install\.sh"/u,
+        (download) =>
+          `{ cp '${file.replaceAll("'", "'\\''")}' "$tmp/install.sh" 2>/dev/null || ${download}; }`,
+      )
+      .replace(
+        /\$b = \(New-Object Net\.WebClient\)\.DownloadData\('[^']*'\);/u,
+        (download) =>
+          `try { $b = [IO.File]::ReadAllBytes('${file.replace(/['‘-‛]/gu, "$&$&")}') } catch { ${download} };`,
+      );
+    local = { ...plan, args: [...plan.args.slice(0, -1), swapped] };
+  } catch {
+    // The plan downloads the script as before.
+  }
+  try {
+    return await run(local);
+  } finally {
+    if (folder !== undefined)
+      await rm(folder, { recursive: true, force: true }).catch(() => {});
   }
 }
 
@@ -216,7 +263,11 @@ export function streamProviderInstallation(args: {
         close();
         return;
       }
-      const timeoutMs = args.timeoutMs ?? PROVIDER_INSTALLATION_TIMEOUT_MS;
+      const timeoutMs =
+        args.timeoutMs ??
+        (args.providerId === "acp-hermes-agent"
+          ? HERMES_INSTALLATION_TIMEOUT_MS
+          : PROVIDER_INSTALLATION_TIMEOUT_MS);
       timer = setTimeout(() => {
         if (closed) return;
         write({

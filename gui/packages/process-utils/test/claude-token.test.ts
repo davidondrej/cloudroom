@@ -94,6 +94,10 @@ describe("claudeInstallerCommand", () => {
     expect(windows.args.at(-1)).toContain(
       "& $curl -fsSL --proto '=https' --proto-redir '=https' -C -",
     );
+    // A redirect curl refused never reaches PowerShell's download, which follows it to http; no connection still does.
+    expect(windows.args.at(-1)).toMatch(
+      /if \(\$code -eq 1\) \{ throw [^}]*\}[\s\S]*if \(\$after -eq 0\) \{ break \}[\s\S]*Microsoft\.PowerShell\.Utility\\Invoke-WebRequest/u,
+    );
     // A double quote would end the -Command argument early.
     expect(windows.args.at(-1)).not.toContain('"');
   });

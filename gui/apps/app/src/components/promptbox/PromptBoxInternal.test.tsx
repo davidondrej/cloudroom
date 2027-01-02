@@ -4843,6 +4843,24 @@ describe("PromptBoxInternal command typeahead submit", () => {
     await waitFor(() => expect(screen.queryByText(name)).not.toBeNull());
   }
 
+  it("bounds long slash hints and keeps short hints intact (#3870)", async () => {
+    for (const argumentHint of ["x".repeat(240), "<branch>"]) {
+      const { promptBoxRef } = renderCommandPromptBox({
+        ...userSkillSuggestion,
+        argumentHint,
+      });
+      await openCommandMenu(promptBoxRef, "/review", "review");
+
+      const row = screen.getByText("review").closest("button")!;
+      const hint = within(row).getByText(argumentHint);
+      expect(row.title).toBe("Review a PR");
+      expect(hint.classList).toContain("max-w-[40%]");
+      expect(hint.classList).toContain("truncate");
+      expect(hint.title).toBe(argumentHint);
+      cleanup();
+    }
+  });
+
   it("submits when a built-in command is selected with Enter", async () => {
     const { changes, onSubmit, promptBoxRef } =
       renderCommandPromptBox(compactSuggestion);

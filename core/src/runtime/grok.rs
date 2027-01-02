@@ -1,7 +1,7 @@
 //! Grok Build (`grok` 2.x) over ACP: Grok's interface on Cursor's agent. Reuses the Cursor ACP protocol.
 use super::{Handle, Kind, Resume, command as child_command, cursor, cursor_auth, files};
 use crate::config::{Config, HarnessConfig};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::ffi::OsString;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read};
@@ -92,8 +92,35 @@ pub(super) async fn start(handle: &Handle) -> io::Result<String> {
             error
         }
     })?;
-    cursor::choose(handle, &id, options, GROK.name).await?;
+    // The effort waits for the first turn: one Grok refuses fails that message, never the thread's start or wake.
+    choose(&handle.clone().with_reasoning(None), &id, options).await?;
     Ok(id)
+}
+
+/// Switches to the turn's effort before the prompt, when it changed (like Antigravity).
+pub(super) async fn prepare_turn(handle: &Handle) -> io::Result<()> {
+    let mut options = {
+        let mut chosen = handle.acp_config.lock().unwrap();
+        if chosen["effort"].as_str() == handle.reasoning.as_deref() {
+            return Ok(());
+        }
+        // Unknown until Grok takes the new one, so the turn after a refusal sets it again.
+        chosen["effort"] = Value::Null;
+        chosen["options"].clone()
+    };
+    let id = handle.native()?;
+    // Max can bring a larger context window, at twice the price. Setting the model again leaves it.
+    if let Some(model) = cursor::option_value(&options, "model") {
+        let params = json!({"sessionId":id,"configId":"model","value":model});
+        options = handle.call("session/set_config_option", params).await?;
+    }
+    choose(handle, &id, options).await
+}
+
+async fn choose(handle: &Handle, id: &str, options: Value) -> io::Result<()> {
+    let options = cursor::choose(handle, id, options, GROK.name).await?;
+    *handle.acp_config.lock().unwrap() = json!({"options":options,"effort":handle.reasoning});
+    Ok(())
 }
 
 pub(super) fn validate(

@@ -130,7 +130,7 @@ export function cloudUltraFastSupported(status: z.infer<typeof cloudroomStatusSc
 }
 
 // ACP harnesses whose Core runtime switches effort per turn even before `/api/v1/cloudroom` loads.
-const CLOUD_PROMPT_REASONING_ACP = new Set(["acp-fx", "acp-antigravity", "acp-hermes-agent", DSH.providerId, "acp-a0lite"]);
+const CLOUD_PROMPT_REASONING_ACP = new Set(["acp-fx", "acp-antigravity", "acp-hermes-agent", DSH.providerId, "acp-a0lite", "acp-grok"]);
 
 export function cloudReasoningLevels(status: z.infer<typeof cloudroomStatusSchema> | undefined, harness: string | undefined, model: string | undefined): string[] {
   const profile = cloudHarness(status, harness);

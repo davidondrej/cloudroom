@@ -120,7 +120,7 @@ export interface RetryFailedTurnArgs {
   thread: Thread;
   request: RetryTurnRequest;
   /** Runs once the retry is checked and reserved, before it dispatches; throwing cancels it (a fresh session, #335). */
-  prepare?: (failed: FailedTurnRecord) => Promise<void>;
+  prepare?: (failed: FailedTurnRecord) => Promise<void | { replay: FailedTurnRecord }>;
 }
 
 // The last reply the user saw: the agent may hold replies that never reached them (#2636). Only one since the last
@@ -469,9 +469,10 @@ export async function retryFailedTurn(
   }
   retriesInFlight.add(inFlightKey);
   try {
-    await args.prepare?.(failed);
+    // A request the provider took but never ran is sent again itself (a lost Claude session, #5307).
+    const replay = (await args.prepare?.(failed))?.replay;
     const acceptance = { threadId: thread.id, failed };
-    const accepted = wasFailedTurnInputAccepted(deps.db, acceptance);
+    const accepted = !replay && wasFailedTurnInputAccepted(deps.db, acceptance);
     const replayPiInput = !accepted && thread.providerId === "pi" && thread.executionTarget !== "cloud";
     const checkPiDelivery = () => {
       if (!replayPiInput || !piDeliveryUncertain(deps.db, acceptance)) return;
@@ -500,7 +501,7 @@ export async function retryFailedTurn(
         // A retry never steers: it re-runs a turn, so a thread that is busy
         // again is something to wait behind rather than to interrupt.
         mode: "queue-if-active",
-        ...retryInput(deps, { ...acceptance, accepted, providerId: thread.providerId }),
+        ...retryInput(deps, { threadId: thread.id, failed: replay ?? failed, accepted, providerId: thread.providerId }),
         ...retryExecution(deps, { threadId: thread.id, failed, confirmedModel: request.confirmedModel }),
         ...(request.sendAt === null ? {} : { sendAt: request.sendAt }),
       },
@@ -513,6 +514,7 @@ export async function retryFailedTurn(
       },
       pluginSubmission: null,
       retryOf: { requestId: originalRequestId, attempt },
+      guest: (replay ?? failed).request.guest,
       beforeDispatch: (_requestId, status) => {
         const cancelled = cancelledWhileScheduling(status);
         if (cancelled !== null) throw cancelled;

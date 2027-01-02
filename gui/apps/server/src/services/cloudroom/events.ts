@@ -13,6 +13,7 @@ import { z } from "zod";
 import { ApiError } from "../../errors.js";
 import { cloudAccountSwitch } from "./account-switches.js";
 import { CloudroomError, type SessionRecord } from "./client.js";
+import { byGuest } from "./cloud-threads.js";
 import { noteSlowRun } from "./slow-jobs.js";
 import { codexErrorFields, codexErrorFrameFields, mentionsOpenAISide401 } from "./codex-errors.js";
 import { binding, command, commands, coreFailure, isRetryOfFirst, queuedPrompts, saveBinding, saveCommandState, saveStatus, showingEarlier, effectivePrompt, statusOf, unstartedTurn, type Binding, type Command } from "./store.js";
@@ -101,8 +102,10 @@ function owningTurn(db: DbQueryConnection, threadId: string, turnId: string): st
   return turnStarted(db, threadId, turnId) ? turnId : lastStartedTurn(db, threadId);
 }
 
-/** Who sent a prompt that no thread sent: the user, or Cloudroom itself. */
+/** Who sent a prompt that no thread sent: the user, a teammate they let type here, or Cloudroom itself. A teammate's
+ *  message shows like the user's, but the mark keeps it from ever counting as the user's own words. */
 function noticeSender(db: DbQueryConnection, saved: Binding, request: Command, text: unknown) {
+  if (byGuest(request.id)) return { initiator: "user", guest: true };
   if (!isCloudroomNote(request.id, text)) return { initiator: "user" };
   const match = CHILD_NOTICE.exec(text);
   if (!match) return { initiator: "system" };

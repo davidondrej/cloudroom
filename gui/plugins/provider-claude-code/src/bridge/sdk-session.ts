@@ -426,6 +426,8 @@ export function confirmedSessionId(message: SDKMessage): string | undefined {
 export class SdkSession {
   private query: Query | undefined;
   private sessionId: string | undefined;
+  /** The saved Claude session this process was asked to reopen, if any. */
+  resumedSessionId: string | undefined;
   private inputResolve:
     | ((value: IteratorResult<SDKUserMessage>) => void)
     | null = null;
@@ -635,6 +637,7 @@ export class SdkSession {
   }
 
   start(resumeSessionId?: string): void {
+    this.resumedSessionId = resumeSessionId;
     if (resumeSessionId) {
       this.sessionId = resumeSessionId;
     } else if (this.options.sessionId) {
@@ -1019,11 +1022,16 @@ export class SdkSession {
             });
           },
           async return(): Promise<IteratorResult<SDKUserMessage>> {
+            if (self.inputDone) return { value: undefined, done: true };
             self.inputDone = true;
             self.rejectQueuedInputs(
               "Claude SDK input iterator closed before input consumed",
             );
             self.resolveInputDone();
+            // A failed write can leave stdout open. Let the consumed prompt open its turn
+            // before closing the query so the normal end handler can fail that turn.
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            if (!self.stopping) self.query?.close();
             return { value: undefined, done: true };
           },
         };

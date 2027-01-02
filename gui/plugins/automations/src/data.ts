@@ -1708,6 +1708,27 @@ export function releaseSignInHolds(
   return [...new Set(rows.map((row) => row.projectId))];
 }
 
+/** Sooner than provider-retry resumes the stopped thread (15 seconds after a reset), so the rerun's Stop cancels that. */
+const LIMIT_RERUN_MS = 10_000;
+
+/** Runs a loop again right after a plan limit stopped its run, unless it has run since or runs sooner anyway. */
+export function runAgainSoon(
+  db: Db,
+  automationId: string,
+  stoppedAt: number,
+): void {
+  stmt(
+    db,
+    `UPDATE automations SET next_run_at = MIN(next_run_at, @at)
+     WHERE id = @automationId AND enabled = 1 AND next_run_at IS NOT NULL
+       AND last_run_status = 'skipped' AND last_finished_at = @stoppedAt`,
+  ).run({
+    automationId,
+    at: stoppedAt + LIMIT_RERUN_MS,
+    stoppedAt,
+  });
+}
+
 /** The loop's next slot when next_run_at is still the retry its last scheduled run set as it failed (#3793): the slot
  *  that run's claim had set, or the first after `now` once that one passed. Null otherwise, such as for a --next time. */
 function pendingRetrySlot(

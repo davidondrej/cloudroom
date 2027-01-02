@@ -954,7 +954,8 @@ export default async function plugin(room: RoomPluginApi) {
       return read;
     }
     if (account.provider === "acp-cursor")
-      return { windows: await cursorUsage(await readCursorKey(account)), credits: null };
+      // Every read lists all of Cursor's pools, so a 3P bar it leaves out is gone.
+      return { windows: await cursorUsage(await readCursorKey(account)), credits: null, reportedModels: [] };
     if (account.provider === "acp-antigravity") {
       const read = await agyUsage(
         agyHome(account.id),

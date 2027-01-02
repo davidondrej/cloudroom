@@ -18,6 +18,7 @@ export type {
 export * from "./schema.js";
 export {
   createQueuedThreadMessageId,
+  isGuestQueuedMessage,
   createEventId,
   eventIdTime,
   createHostId,

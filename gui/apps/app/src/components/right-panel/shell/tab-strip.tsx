@@ -31,15 +31,18 @@ import {
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
+import { LIST_HOVER_TRANSITION } from "@cloudroom/shared-ui/motion";
 import type {
   SecondaryPanelRenderableTab,
   SecondaryPanelTabReorderHandler,
 } from "@/components/right-panel/store/tab-ops";
+import { CONTEXT_SELECTION_SURFACE_CLASS } from "@/components/ui/context-selection";
 import {
   OverflowFade,
   type OverflowFadeTone,
 } from "@/components/ui/overflow-fade";
-import { TabPill } from "@/components/ui/tab-pill";
+import { TabCloseButton, TabPill } from "@/components/ui/tab-pill";
+import { TruncateMiddle } from "@/components/ui/truncate-middle";
 import { useDragClickSuppression } from "@/components/ui/use-drag-click-suppression";
 import {
   MACOS_APP_REGION_NO_DRAG_CLASS,
@@ -52,7 +55,7 @@ export const SECONDARY_PANEL_TAB_STRIP_FADE_TONE: OverflowFadeTone = "sidebar";
 const SCROLL_STEP_PX = 140;
 const EDGE_EPSILON = 1;
 const SCROLL_BTN_OPEN_CLASS =
-  "h-7 w-5 rounded-md p-0 [&_[data-icon-root]]:size-3.5 max-md:pointer-coarse:h-9 max-md:pointer-coarse:w-9 max-md:pointer-coarse:[&_[data-icon-root]]:size-5";
+  "h-7 w-5 rounded-md p-0 [&_[data-icon-root]]:size-3.5";
 
 class DisabledTouchSensor extends TouchSensor {
   static override setup(): () => void {
@@ -72,25 +75,67 @@ export interface SecondaryPanelTabStripProps {
   isPanelOpen: boolean;
 }
 
-/** A file's folder is only in its tooltip, so the tab has room for its name. */
-function tooltipOf({ tab, label, statusLabel }: SecondaryPanelRenderableTab) {
-  const path =
-    "path" in tab
-      ? tab.path
-      : tab.kind === "plugin-panel"
-        ? tab.fileOpenerOwner?.tab.path
-        : undefined;
-  return statusLabel ? `${path ?? label} (${statusLabel})` : (path ?? label);
+function pathOf({ tab }: SecondaryPanelRenderableTab): string | undefined {
+  if ("path" in tab) return tab.path;
+  return tab.kind === "plugin-panel"
+    ? tab.fileOpenerOwner?.tab.path
+    : undefined;
 }
 
-function PanelTabPill({
+/** A file's folder is only in its tooltip, so the tab has room for its name. */
+function tooltipOf(tab: SecondaryPanelRenderableTab) {
+  const name = pathOf(tab) ?? tab.label;
+  return tab.statusLabel ? `${name} (${tab.statusLabel})` : name;
+}
+
+/**
+ * What to call each tab in a row of its own. A file goes from its first to its last word that no other open file of its
+ * type has: "AI Goes Vertical - Review v3 - First 15 min.mp4" is "v3" next to its other versions.
+ */
+export function shortNames(
+  tabs: readonly SecondaryPanelRenderableTab[],
+): string[] {
+  const files = tabs.map((tab) => {
+    const path = pathOf(tab);
+    if (!path) return null;
+    // Files with the same name differ by their folder.
+    const isDouble = tabs.some((t) => t !== tab && t.label === tab.label);
+    const name = isDouble
+      ? path.split(/[\\/]/).slice(-2).join("/")
+      : tab.label;
+    const dot = name.lastIndexOf(".");
+    const stem = dot > 0 ? name.slice(0, dot) : name;
+    return {
+      name,
+      type: name.slice(stem.length),
+      words: [...stem.matchAll(/[^\s_-]+/g)],
+    };
+  });
+  return files.map((file, index) => {
+    if (!file) return tabs[index]!.label;
+    const others = files.filter((f) => f && f !== file && f.type === file.type);
+    const taken = new Set(others.flatMap((f) => f!.words.map(([w]) => w)));
+    const own = file.words.filter(([word]) => !taken.has(word));
+    const [first, last] = [own[0], own.at(-1)];
+    return taken.size > 0 && first && last
+      ? file.name.slice(first.index, last.index + last[0].length)
+      : file.name;
+  });
+}
+
+/** The tab in the top bar, with its whole name: the only one, or the open one. */
+export function BarTab({
   tab,
   isActive,
-  isOnly = false,
+  isAlone,
+  className,
+  onBeginTabDrag,
 }: {
   tab: SecondaryPanelRenderableTab;
   isActive: boolean;
-  isOnly?: boolean;
+  isAlone: boolean;
+  className?: string;
+  onBeginTabDrag?: SecondaryPanelTabStripProps["onBeginTabDrag"];
 }) {
   const isFilePreview =
     tab.tab.kind === "workspace-file-preview" ||
@@ -101,37 +146,98 @@ function PanelTabPill({
   const title = tooltipOf(tab);
 
   return (
-    <TabPill
-      label={tab.label}
-      leadingVisual={fileState ? <FileStatusDot /> : tab.leadingVisual}
-      secondaryLabel={tab.statusLabel ? `(${tab.statusLabel})` : null}
-      title={fileState ? `${title}: ${fileState}` : title}
-      isActive={isActive}
-      onSelect={tab.onSelect}
-      labelMaxWidthClass={isOnly ? "max-w-none" : "max-w-[160px]"}
-      labelEnd={isOnly ? 12 : 8}
-      enlargeCloseTargetOnCoarsePointer={isFilePreview}
-      closeAction={
-        tab.isPinned
-          ? null
-          : { onClose: tab.onClose, closeLabel: `Close ${tab.label}` }
-      }
-    />
+    <div
+      className={cn("min-w-0", className)}
+      onPointerDown={(event) => onBeginTabDrag?.(tab.tab.id, event)}
+    >
+      <TabPill
+        label={tab.label}
+        leadingVisual={fileState ? <FileStatusDot /> : tab.leadingVisual}
+        secondaryLabel={tab.statusLabel ? `(${tab.statusLabel})` : null}
+        title={fileState ? `${title}: ${fileState}` : title}
+        isActive={isActive}
+        onSelect={tab.onSelect}
+        keepsEnd={!isAlone}
+        enlargeCloseTargetOnCoarsePointer={isFilePreview}
+        closeAction={
+          tab.isPinned
+            ? null
+            : { onClose: tab.onClose, closeLabel: `Close ${tab.label}` }
+        }
+      />
+    </div>
+  );
+}
+
+/** A tab in the row. Only a mouse gets its X, and at the edge. So a click in the middle, or a tap, always opens it. */
+function TabCell({
+  tab,
+  name,
+  isActive,
+}: {
+  tab: SecondaryPanelRenderableTab;
+  name: string;
+  isActive: boolean;
+}) {
+  return (
+    <div
+      title={tooltipOf(tab)}
+      onAuxClick={(event) => {
+        if (event.button !== 1 || tab.isPinned) return;
+        event.preventDefault();
+        tab.onClose();
+      }}
+      className={cn(
+        `group/tab-pill relative flex h-full items-center justify-center gap-1.5 rounded-md px-0.5 text-sm font-medium ${LIST_HOVER_TRANSITION}`,
+        isActive
+          ? cn(CONTEXT_SELECTION_SURFACE_CLASS, "text-foreground")
+          : "text-muted-foreground hover:bg-state-hover hover:text-foreground",
+      )}
+    >
+      <button
+        type="button"
+        onClick={tab.onSelect}
+        aria-label={
+          tab.statusLabel ? `${tab.label} (${tab.statusLabel})` : tab.label
+        }
+        aria-pressed={isActive}
+        className="absolute inset-0 rounded-md focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      />
+      <span
+        className={cn(
+          "pointer-events-none flex shrink-0 [&_[data-icon-root]]:size-3.5",
+          !tab.isPinned &&
+            "group-hover/tab-pill:opacity-0 tab-pill-close-focus-visible:opacity-0",
+        )}
+      >
+        {tab.leadingVisual}
+      </span>
+      <TruncateMiddle className="pointer-events-none" end={8}>
+        {name}
+      </TruncateMiddle>
+      {tab.isPinned ? null : (
+        <TabCloseButton
+          onClose={tab.onClose}
+          closeLabel={`Close ${tab.label}`}
+          className="max-md:pointer-coarse:hidden"
+        />
+      )}
+    </div>
   );
 }
 
 function SortableTabItem({
   tab,
+  name,
   isActive,
-  isOnly,
   dragDisabled,
   noDragClass,
   activeTabRef,
   onBeginTabDrag,
 }: {
   tab: SecondaryPanelRenderableTab;
+  name: string;
   isActive: boolean;
-  isOnly: boolean;
   dragDisabled: boolean;
   noDragClass: string | null;
   activeTabRef: RefObject<HTMLDivElement | null>;
@@ -164,13 +270,8 @@ function SortableTabItem({
     <div
       ref={bindRef}
       style={style}
-      // Short of room, the other tabs shrink to their icon first, then the open one, and only then does the row scroll.
       className={cn(
-        !isActive
-          ? "min-w-7 shrink-[100000] max-md:pointer-coarse:min-w-9"
-          : tab.label.length > 14
-            ? "min-w-28 max-md:pointer-coarse:min-w-20"
-            : "shrink-0",
+        "min-w-0 flex-1 basis-0",
         !dragDisabled && "cursor-grab active:cursor-grabbing",
         isDragging && "opacity-40",
         noDragClass,
@@ -181,7 +282,7 @@ function SortableTabItem({
       }}
       {...otherListeners}
     >
-      <PanelTabPill tab={tab} isActive={isActive} isOnly={isOnly} />
+      <TabCell tab={tab} name={name} isActive={isActive} />
     </div>
   );
 }
@@ -214,10 +315,11 @@ function ScrollChevron({
       }
       onClick={onClick}
       className={cn(
-        "z-20 shrink-0 bg-sidebar text-muted-foreground shadow-none hover:bg-surface-raised-solid hover:text-foreground focus-visible:bg-sidebar transition-opacity",
+        // A phone swipes instead, and has no room to spare.
+        "max-md:pointer-coarse:hidden z-20 shrink-0 bg-sidebar text-muted-foreground shadow-none hover:bg-surface-raised-solid hover:text-foreground focus-visible:bg-sidebar transition-opacity",
         hasOverflow
           ? SCROLL_BTN_OPEN_CLASS
-          : "h-7 w-0 overflow-hidden p-0 max-md:pointer-coarse:h-9",
+          : "h-7 w-0 overflow-hidden p-0",
         canScroll
           ? "pointer-events-auto opacity-100"
           : "pointer-events-none opacity-0",
@@ -229,6 +331,7 @@ function ScrollChevron({
   );
 }
 
+/** The row for several tabs: equal cells. Short of room, it scrolls. */
 export function SecondaryPanelTabStrip({
   activeTabId,
   tabs,
@@ -270,6 +373,7 @@ export function SecondaryPanelTabStrip({
   );
 
   const tabIds = useMemo(() => tabs.map((t) => t.tab.id), [tabs]);
+  const names = useMemo(() => shortNames(tabs), [tabs]);
   const draggingTab = draggingId
     ? (tabs.find((t) => t.tab.id === draggingId) ?? null)
     : null;
@@ -427,7 +531,7 @@ export function SecondaryPanelTabStrip({
     <div
       ref={stripRef}
       data-testid="secondary-panel-tab-strip"
-      className="group relative flex min-w-0 items-center"
+      className="group relative flex min-w-0 flex-1 items-center"
     >
       <ScrollChevron
         buttonRef={leftBtnRef}
@@ -437,7 +541,10 @@ export function SecondaryPanelTabStrip({
         className={chevronNoDrag}
         onClick={() => scrollStep(-1)}
       />
-      <div data-secondary-panel-tab-scroll-region className="relative min-w-0">
+      <div
+        data-secondary-panel-tab-scroll-region
+        className="relative min-w-0 flex-1"
+      >
         <OverflowFade
           placement="left"
           tone={SECONDARY_PANEL_TAB_STRIP_FADE_TONE}
@@ -465,7 +572,8 @@ export function SecondaryPanelTabStrip({
           <div
             ref={contentRef}
             data-secondary-panel-tab-content
-            className="flex items-center gap-1"
+            className="flex h-9 min-w-[calc(var(--tabs)*4.5rem)] max-w-[calc(var(--tabs)*14rem)] gap-0.5 rounded-lg bg-foreground/5 p-0.5 max-md:pointer-coarse:h-10 max-md:pointer-coarse:min-w-[calc(var(--tabs)*5.25rem)]"
+            style={{ "--tabs": tabs.length } as CSSProperties}
           >
             <DndContext
               sensors={sensors}
@@ -478,12 +586,12 @@ export function SecondaryPanelTabStrip({
                 items={tabIds}
                 strategy={horizontalListSortingStrategy}
               >
-                {tabs.map((tab) => (
+                {tabs.map((tab, index) => (
                   <SortableTabItem
                     key={tab.tab.id}
                     tab={tab}
+                    name={names[index] ?? tab.label}
                     isActive={tab.tab.id === activeTabId}
-                    isOnly={tabs.length === 1}
                     dragDisabled={dragDisabled}
                     noDragClass={noDragClass}
                     activeTabRef={activeTabRef}
@@ -494,8 +602,11 @@ export function SecondaryPanelTabStrip({
               {createPortal(
                 <DragOverlay className="cursor-grabbing">
                   {draggingTab ? (
-                    <PanelTabPill
+                    <TabCell
                       tab={draggingTab}
+                      name={
+                        names[tabs.indexOf(draggingTab)] ?? draggingTab.label
+                      }
                       isActive={draggingTab.tab.id === activeTabId}
                     />
                   ) : null}

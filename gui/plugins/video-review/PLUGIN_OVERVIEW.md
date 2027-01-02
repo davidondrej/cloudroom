@@ -2,13 +2,13 @@ Review a video next to the chat and tell your agent exactly what to change.
 
 ## What you get
 
-Three buttons under the video. Each one pauses it and fills in your message:
+Three ways to point at something. Each one pauses the video and fills in your message:
 
 - **Note** (N) adds the time. Type what to change, or say it with the mic in the chat box.
 - **Screenshot** (S) adds the time and the picture on screen.
-- **Box** (B) lets you drag a box on the picture first, then adds the screenshot.
+- **Drag on the picture** to draw a red box. It adds the time and the picture with the box.
 
-Every time in your message also shows under the video. Click one to jump back to it.
+Every time in your message is also a dot on the timeline. Click one to jump back to it.
 
 ## How it works
 

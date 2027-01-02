@@ -15,6 +15,7 @@ import {
   isCompactionNoopMessage,
 } from "./delta-error-classifier.js";
 import {
+  callsTools,
   containsThinkingBlock,
   extractCustomPayloadText,
   findFinalAssistant,
@@ -22,6 +23,7 @@ import {
   joinTextContent,
   normalizeUsageBreakdown,
   parseAgentEnd,
+  parseAssistantMessageEnd,
   parseCompactionEnd,
   parseCompactionStart,
   parseCustomBoundary,
@@ -69,6 +71,7 @@ export interface DeltaThreadStore {
     last: ThreadEventTokenUsageBreakdown,
   ): ThreadEventTokenUsageBreakdown;
   readonly resolveContextWindow: PiModelContextWindowResolver;
+  readonly closeTextBeforeTools: boolean;
 }
 
 export function sanitizeRawEvent(rawEvent: JsonRpcMessage): ProviderRawEvent {
@@ -142,6 +145,36 @@ function buildUnexpectedSdkDelta(
   ];
 }
 
+function closeAssistantText(
+  text: string,
+  context: PiDeltaTranslationContext | undefined,
+): ThreadDelta {
+  return {
+    kind: "item.textClose",
+    key: {
+      channel: ASSISTANT_CHANNEL,
+      ...(context?.parentToolCallId
+        ? { parentRef: context.parentToolCallId }
+        : {}),
+    },
+    channel: "agentMessage",
+    text,
+  };
+}
+
+/** Closes the text before a tool call, so it shows while the tools run instead of when the turn ends. */
+export function translateAssistantMessageEndEvent(
+  event: unknown,
+  context: PiDeltaTranslationContext | undefined,
+): ThreadDelta[] {
+  const assistant = parseAssistantMessageEnd(event);
+  const text =
+    assistant && callsTools(assistant)
+      ? joinTextContent(assistant.content)
+      : undefined;
+  return text ? [closeAssistantText(text, context)] : [];
+}
+
 function emitAssistantCloseAndUsage(
   store: DeltaThreadStore,
   lastAssistant: PiAssistantMessage | undefined,
@@ -155,18 +188,9 @@ function emitAssistantCloseAndUsage(
       : lastAssistant
         ? joinTextContent(lastAssistant.content)
         : undefined;
-  if (text) {
-    deltas.push({
-      kind: "item.textClose",
-      key: {
-        channel: ASSISTANT_CHANNEL,
-        ...(context?.parentToolCallId
-          ? { parentRef: context.parentToolCallId }
-          : {}),
-      },
-      channel: "agentMessage",
-      text,
-    });
+  // With closeTextBeforeTools, a message that calls tools was closed when it ended.
+  if (text && !(store.closeTextBeforeTools && callsTools(lastAssistant))) {
+    deltas.push(closeAssistantText(text, context));
   }
   const lastUsage = normalizeUsageBreakdown(lastAssistant);
   if (lastUsage) {

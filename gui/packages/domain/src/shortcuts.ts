@@ -36,6 +36,7 @@ export const APP_COMMAND_IDS = [
   "pane.maximize.toggle",
   "pane.close",
   "window.new",
+  "talkBar.open",
   "app.back",
   "history.back",
   "history.forward",
@@ -116,6 +117,18 @@ export const appShortcutSchema = z.strictObject({
   shift: flag,
 });
 export type AppShortcut = z.infer<typeof appShortcutSchema>;
+
+/** Modifier keys that open the talk bar on their own, by their `KeyboardEvent.code`. Windows only: `ControlMeta`, which
+ *  is Ctrl and Win held together, or a double-tap of Ctrl. */
+export const TALK_KEYS = [
+  "ControlMeta",
+  "MetaRight",
+  "ControlRight",
+  "AltRight",
+  "ShiftRight",
+] as const;
+export const isTalkKey = (key: string): boolean =>
+  (TALK_KEYS as readonly string[]).includes(key);
 
 /** The fields of a browser's KeyboardEvent. */
 export const appShortcutInputSchema = z.strictObject({

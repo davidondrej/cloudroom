@@ -2,7 +2,7 @@
 use super::*;
 
 /// Bump when `apply` builds state differently, so older snapshots are replayed from the journal instead.
-const SNAPSHOT_VERSION: u32 = 1;
+const SNAPSHOT_VERSION: u32 = 2;
 /// The request IDs of Core's own Stop and resume for a rejected login.
 const LOGIN_PAUSE: &str = "login_";
 /// A busy sandbox wrote up to ~100k records an hour; this bounds the replay after an unplanned stop.
@@ -639,6 +639,7 @@ impl Local {
                     .iter()
                     .any(|prefix| method.starts_with(prefix))
             });
+        // Transcript backups can arrive at exit or on recovery. The turn's own events already count as activity.
         if !notice
             && !matches!(
                 record.kind.as_str(),
@@ -647,6 +648,7 @@ impl Local {
                     | "workspace"
                     | "launch_reasoning"
                     | "native_identity"
+                    | "native_record"
                     | "native_history_unavailable"
                     | "parent_report"
                     | "push_report"
@@ -730,7 +732,9 @@ impl Local {
                     && !session.receipts.contains_key(&receipt.request_id)
                 {
                     if receipt.command == "stop" {
-                        let agent = super::thread::agent_stop(&receipt.request_id);
+                        // The app also sends a separate Stop. Only treat it as an archive if the archive landed.
+                        let agent = super::thread::agent_stop(&receipt.request_id)
+                            || (session.archived && receipt.request_id.starts_with("archive_"));
                         session.agent_paused =
                             agent && (session.agent_paused || !session.queue_paused);
                         session.login_paused = receipt.request_id.starts_with(LOGIN_PAUSE);
@@ -1519,6 +1523,41 @@ mod tests {
             .map(|s| json!([s, Derived::of(s)]))
             .collect();
         json!([sessions, local.sequences])
+    }
+
+    #[test]
+    fn idle_shutdown_saves_claude_history_without_restarting_the_sandbox_timer() {
+        let dir =
+            std::env::temp_dir().join(format!("cloudroom-idle-history-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        let start = json!({"request_id":"s1","command":"start","state":"completed","input":{"harness":"claude-code"}});
+        local.append("s", "receipt", start, None).unwrap();
+        local
+            .append("s", "state", json!({"state":"idle"}), None)
+            .unwrap();
+        let idle = now_ms() - 30 * 60 * 1000;
+        local.sessions.get_mut("s").unwrap().last_activity = Some(idle);
+        local.save_snapshot();
+        local.sessions.get_mut("s").unwrap().releasing = true;
+        let line = "{\"type\":\"last-prompt\"}\n";
+        local
+            .append("s", "native_record", json!({"offset":0}), Some(line.into()))
+            .unwrap();
+        assert_eq!(local.sessions["s"].native_offset, line.len() as u64);
+        assert_eq!(local.agent_counts().last_activity, Some(idle));
+
+        drop(local);
+        let mut local = Local::open(&dir).unwrap();
+        assert_eq!(local.agent_counts().last_activity, Some(idle));
+        assert_eq!(local.sessions["s"].native_offset, line.len() as u64);
+
+        // A prompt arriving during shutdown still counts.
+        local.sessions.get_mut("s").unwrap().releasing = true;
+        let prompt = json!({"request_id":"p1","command":"prompt","state":"accepted","input":{"text":"continue"}});
+        let receipt = local.append("s", "receipt", prompt, None).unwrap();
+        assert_eq!(local.agent_counts().last_activity, receipt.timestamp_ms);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

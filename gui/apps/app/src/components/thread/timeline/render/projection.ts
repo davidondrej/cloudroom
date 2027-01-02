@@ -3,6 +3,7 @@ import { joinSignatureParts, timelineRowRenderSignature } from "@cloudroom/clien
 import type { ThreadChatMessageReference } from "@cloudroom/plugin-sdk";
 import type { TimelineParentChange, TimelineRow, TimelineSystemOperationKind } from "@cloudroom/server-contract";
 import type { IconName } from "@cloudroom/shared-ui/icon";
+import type { PluginComposerHost } from "@/components/plugin/plugin-composer-host";
 import {
   assertNever, buildTimelineActivityIntentTitles, buildTimelineRowTitle, createTimelineViewRowsCache,
   isComputerUseRow, workRowGlyph, workRowPresentation,
@@ -333,8 +334,9 @@ export function estimateTimelineWindowedRowHeight(row: ThreadTimelineViewRow, sp
 }
 
 export function buildRowPluginMessageActions({
-  slots, timelineThreadId, message, selectedText, openThreadPanel,
+  slots, timelineThreadId, message, selectedText, openThreadPanel, getMessageHost,
 }: {
+  getMessageHost: (() => PluginComposerHost | null) | undefined;
   slots: readonly PluginMessageActionSlot[];
   timelineThreadId: string | undefined;
   message: ThreadChatMessageReference;
@@ -347,7 +349,9 @@ export function buildRowPluginMessageActions({
     pluginId: slot.pluginId,
     icon: slot.icon ?? null,
     label: slot.title,
-    onSelect: () => runPluginMessageAction({ slot, threadId: timelineThreadId, message, selectedText, openThreadPanel }),
+    onSelect: () => runPluginMessageAction({
+      slot, threadId: timelineThreadId, message, selectedText, openThreadPanel, host: getMessageHost?.(),
+    }),
   }));
 }
 

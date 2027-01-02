@@ -3,6 +3,7 @@ import { ApiError } from "../../errors.js";
 import { projectFollowUp } from "./events.js";
 import type { CloudQueue } from "./queue.js";
 import type { CloudRuntime } from "./runtime.js";
+import { byGuest } from "./cloud-threads.js";
 import { binding, commands } from "./store.js";
 import { copyLogins } from "./sync.js";
 
@@ -15,7 +16,8 @@ export async function retryHermes(rt: CloudRuntime, queue: CloudQueue, deliver: 
   if (!saved?.sessionId) return retryStart(threadId);
   const failed = commands(rt.host.db, threadId, "failed").filter((item) => item.command === "prompt").at(-1);
   if (!failed) throw new ApiError(409, "cloudroom_retry", "There is no failed message to send again. Send a new one.");
-  const id = randomUUID();
+  // A teammate's message (Multiplayer threads) goes again as theirs.
+  const id = `${byGuest(failed.id) ? "guest_" : ""}${randomUUID()}`;
   queue.enqueue(threadId, randomUUID(), "resume", saved.queuePaused ? { keep_paused: true } : {});
   queue.enqueue(threadId, id, "prompt", JSON.parse(failed.input));
   if (rt.host.db.transaction((tx) => projectFollowUp(tx, threadId, id))) rt.notify(threadId, ["client/turn/requested"]);

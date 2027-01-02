@@ -513,6 +513,20 @@ function PerformanceSection({ disabled, liteMode, onLiteModeChange }: { disabled
   );
 }
 
+function ShowThinkingSetting() {
+  const settings = useSystemConfig().data?.generalSettings;
+  const save = useUpdateGeneralSettings();
+  return (
+    <ToggleRow
+      label="Show thinking"
+      description="Keep the agent's latest thought open while it works in Cloudroom and Uncensored threads."
+      checked={settings?.showThinking ?? true}
+      disabled={!settings || save.isPending}
+      onChange={(showThinking) => settings && save.mutate({ ...settings, showThinking })}
+    />
+  );
+}
+
 export function GeneralSettingsSection(props: {
   collapseFinishedTurns: boolean;
   desktopBrowserAvailable: boolean;
@@ -546,6 +560,7 @@ export function GeneralSettingsSection(props: {
           <PromptSuggestionsSetting />
           <SkillSuggestionsSetting />
           <ReviewOffersSetting />
+          <ShowThinkingSetting />
           <ToggleRow
             label="Collapse finished turns"
             description="When a turn finishes, fold its work into one Worked for row and keep the final answer visible."

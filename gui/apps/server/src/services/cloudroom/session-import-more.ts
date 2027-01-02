@@ -30,7 +30,6 @@ const piBridgeDir = () =>
   process.env.ROOM_PI_BRIDGE_SESSION_DIR?.trim() ||
   process.env.BB_PI_BRIDGE_SESSION_DIR?.trim() ||
   join(homedir(), ".gui-cloudroom", "pi-bridge-sessions");
-const hermesDb = () => join(hermesHome(), "state.db");
 const T3_HARNESSES: Record<string, string> = { claudeAgent: "claude-code", codex: "codex", cursor: "acp-cursor", opencode: "acp-opencode", grok: "acp-grok", pi: "pi" };
 const T3_LEGACY_ID = "CASE r.provider_name WHEN 'claudeAgent' THEN json_extract(r.resume_cursor_json, '$.resume') ELSE json_extract(r.resume_cursor_json, '$.threadId') END";
 const SAFE_ID = /^[A-Za-z0-9_-]{1,128}$/;
@@ -134,8 +133,25 @@ function piUserText(line: Line): string | null {
   return line.type === "message" && line.message?.role === "user" ? contentText(line.message.content) : null;
 }
 
-export function hermesSessions({ exists }: FileScan): Found[] {
-  const path = hermesDb();
+// SQLite waits synchronously for locks. Avoid blocking the server once per profile or chat.
+const NO_WAIT = { timeout: 0 };
+
+export async function hermesSessions({ exists }: FileScan): Promise<Found[]> {
+  const home = hermesHome();
+  const profiles = join(home, "profiles");
+  const dirs = await readdir(profiles, { withFileTypes: true }).catch(() => []);
+  const homes = [home, ...dirs.filter(dir => dir.isDirectory() && !dir.name.startsWith(".")).map(dir => join(profiles, dir.name))];
+  return homes.flatMap(dir => {
+    try {
+      return hermesChats(join(dir, "state.db"), exists);
+    } catch (error) {
+      if (dir === home) throw error;
+      return [];
+    }
+  });
+}
+
+function hermesChats(path: string, exists: FileScan["exists"]): Found[] {
   if (!existsSync(path)) return [];
   return withDb(path, (db) => {
     const columns = new Set((db.prepare("PRAGMA table_info(sessions)").all() as { name: string }[]).map((column) => column.name));
@@ -153,7 +169,7 @@ export function hermesSessions({ exists }: FileScan): Found[] {
       const cwd = row.cwd && exists(row.cwd) ? row.cwd : homedir();
       return { harness: "acp-hermes-agent", id: row.id, title: shorten(row.title || first), cwd, updatedAt: row.lastAt * 1000, path };
     }));
-  });
+  }, NO_WAIT);
 }
 
 function hermesTurns(path: string, id: string): Turn[] {
@@ -168,7 +184,7 @@ function hermesTurns(path: string, id: string): Turn[] {
       else turns.at(-1)?.replies.push({ at: row.timestamp * 1000, text });
     }
     return turns;
-  });
+  }, NO_WAIT);
 }
 
 function nativeHarness(deps: AppDeps, session: Found): string {
@@ -209,9 +225,6 @@ function nativeFork(session: Found, providerId: string): string | undefined {
   return native?.path && !native.moved && native.harness === providerId ? native.id : undefined;
 }
 
-// SQLite waits synchronously for locks. A busy T3 database must not stall the server once per chat.
-const T3_READ_OPTIONS = { timeout: 0 };
-
 function t3ReadError(error: unknown): string {
   const code = (error as NodeJS.ErrnoException)?.code;
   if (code?.startsWith("SQLITE_BUSY") || code?.startsWith("SQLITE_LOCKED")) return "The T3 Code database is busy. Close T3 Code and try again.";
@@ -233,7 +246,7 @@ export function scanT3(deps: AppDeps, includeSessions: boolean, exists: FileScan
       `).all() as { driver: string | null; id: string | null }[];
       const claimed = rows.flatMap(({ driver, id }) => (driver && id && T3_HARNESSES[driver] ? [`${T3_HARNESSES[driver]}:${id}`] : []));
       return { sessions: includeSessions ? t3Sessions(db, path, legacy, exists) : [], claimed };
-    }, T3_READ_OPTIONS);
+    }, NO_WAIT);
   } catch (error) {
     deps.logger.warn({ error }, "T3 Code chat scan failed");
     return { sessions: [], claimed: [], error: t3ReadError(error) };
@@ -291,7 +304,7 @@ function t3Turns(path: string, id: string): Turn[] {
       else turns.at(-1)?.replies.push({ at, text });
     }
     return turns;
-  }, T3_READ_OPTIONS);
+  }, NO_WAIT);
 }
 
 export function conductorClaims(deps: AppDeps): Set<string> {

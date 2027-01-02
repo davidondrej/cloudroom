@@ -202,6 +202,28 @@ class SyncTests(unittest.TestCase):
             self.remote.upload('skills-shared','escape/file',None,{'tag':'x','kind':'file','executable':False,'size':1},io.BytesIO(b'x'))
         self.assertFalse((outside / 'file').exists())
 
+    def test_sync_identifies_the_helper_to_proxies_and_preserves_access_errors(self):
+        import threading
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        class Proxy(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.headers.get('User-Agent') != 'Cloudroom-Helper' or self.path.startswith('/v1/sync/denied?'):
+                    self.send_error(403)
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"files": {}}')
+
+        server = HTTPServer(('127.0.0.1', 0), Proxy)
+        threading.Thread(target=server.serve_forever, kwargs={'poll_interval': .01}, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        remote = Remote({'url': f'http://127.0.0.1:{server.server_port}', 'token': 'fixture'}, 'mac')
+        self.assertEqual(remote.scan('skills-shared'), {'files': {}})
+        with self.assertRaisesRegex(OSError, 'HTTP 403'):
+            remote.scan('denied')
+
     def test_private_core_ca_from_node_extra_ca_certs_is_trusted_by_every_helper(self):
         spec = importlib.util.spec_from_file_location('preview', Path(__file__).resolve().parents[1] / 'src/preview/client.py')
         preview = importlib.util.module_from_spec(spec); spec.loader.exec_module(preview)

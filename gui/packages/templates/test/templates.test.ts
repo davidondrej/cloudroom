@@ -29,6 +29,13 @@ describe("@cloudroom/templates", () => {
     expect(guide).not.toContain("workspace-write|readonly");
   });
 
+  it("documents manual machine setup without advertising unavailable DigitalOcean commands", () => {
+    const guide = renderTemplate("roomGuideMachines", {});
+
+    expect(guide).not.toMatch(/room-cli (?:machine create --provider )?digitalocean/);
+    expect(guide).toContain("room-cli machine create --provider manual");
+  });
+
   it("documents revoking an exposed desktop Cloud token", () => {
     const guide = renderTemplate("roomGuideMachines", {});
 

@@ -410,10 +410,21 @@ export function readPendingWakes(
     return new Set();
   }
   try {
+    // Claiming a wake disables it before threads.send. Keep it until the plugin
+    // records the request or queue ID, or closes the run on failure (#4475).
+    const sending = db
+      .prepare(
+        "SELECT 1 FROM pragma_table_info('automation_runs') WHERE name = 'sent_id'",
+      )
+      .get()
+      ? `UNION ALL SELECT a.* FROM automation_runs r JOIN automations a ON a.id = r.automation_id
+           WHERE r.status = 'running' AND r.trigger = 'schedule' AND r.sent_id IS NULL
+             AND a.trigger_type = 'once' AND a.target_thread_id IS NOT NULL`
+      : "";
     // Not every database has pause_reason yet, so it is checked here instead of in SQL.
     const rows = db
       .prepare(
-        "SELECT * FROM automations WHERE enabled = 1 AND trigger_type = 'once'",
+        `SELECT * FROM automations WHERE enabled = 1 AND trigger_type = 'once' ${sending}`,
       )
       .all();
     return new Set(

@@ -874,6 +874,31 @@ describe("createHostDaemonApp", () => {
     });
   });
 
+  it("keeps a claimed wake's session until the send returns or fails (#4475)", async () => {
+    const dataDir = await makeTempDir("room-host-daemon-wake-");
+    const dir = path.join(dataDir, "plugins", "automations");
+    await fs.mkdir(dir, { recursive: true });
+    const loops = new DatabaseSync(path.join(dir, "data.db"));
+    const logger = createLogger();
+    try {
+      loops.exec(`
+        CREATE TABLE automations (id TEXT PRIMARY KEY, target_thread_id TEXT, enabled INTEGER, trigger_type TEXT);
+        CREATE TABLE automation_runs (automation_id TEXT, trigger TEXT, status TEXT, sent_id TEXT);
+        INSERT INTO automations VALUES ('wake', 'thr_wake', 0, 'once'), ('cron', 'thr_cron', 0, 'schedule');
+        INSERT INTO automation_runs VALUES ('wake', 'schedule', 'running', NULL), ('cron', 'schedule', 'running', NULL);
+      `);
+      expect([...readPendingWakes(dataDir, logger)]).toEqual(["thr_wake"]);
+      loops.exec("UPDATE automation_runs SET sent_id = 'request'");
+      expect(readPendingWakes(dataDir, logger).size).toBe(0);
+      loops.exec(
+        "UPDATE automation_runs SET sent_id = NULL, status = 'failed'",
+      );
+      expect(readPendingWakes(dataDir, logger).size).toBe(0);
+    } finally {
+      loops.close();
+    }
+  });
+
   it("reconnects through the server connection when event posting sees an inactive session", async () => {
     const { app, fetchRecorder, logger } = await createAppFixture({
       inactiveSessionOnFirstEventPost: true,

@@ -1,4 +1,4 @@
-// Only `git` (the app's Git panel) and `fs` (its files) build on Windows; everything else needs Unix.
+// Only `git` (the app's Git panel), `fs` (its files) and `talk_key` (its talk bar) build on Windows; the rest needs Unix.
 #[cfg(unix)]
 pub mod api;
 #[cfg(unix)]
@@ -35,6 +35,8 @@ pub mod secrets;
 pub mod session;
 #[cfg(unix)]
 pub mod sync;
+#[cfg(any(target_os = "macos", windows))]
+pub mod talk_key;
 #[cfg(unix)]
 pub mod workspace;
 

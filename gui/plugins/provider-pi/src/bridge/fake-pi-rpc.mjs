@@ -39,7 +39,11 @@
  *   runs after the live run ends. `/hold` opens a run that never ends until
  *   `abort`; `/fail-run` ends the run with an assistant error;
  *   `/overflow-fail` and `/overflow-retry` end it cut off ("length"), then
- *   run pi's overflow compaction, which fails or retries the run.
+ *   run pi's overflow compaction, which fails or retries the run;
+ *   `/overflow-again` is the retry cut off again: pi gives up with a
+ *   compaction_end error but no compaction_start. `/threshold-fail <clock offset in ms>` ends the
+ *   run, then runs a failing threshold compaction. Every compaction that
+ *   starts runs the extension's session_before_compact, which may cancel it.
  * - `abort`: ends a live run with stopReason "aborted".
  * - `--version` prints FAKE_PI_VERSION (default 0.84.0) and exits.
  * - `compact`: compaction_start/end {reason: "manual"}; before any turn ran
@@ -281,9 +285,17 @@ const extensionContext = {
 };
 
 async function emitExtensionEvent(type, payload = {}) {
+  let result;
   for (const handler of extensionHandlers.get(type) ?? []) {
-    await handler({ type, ...payload }, extensionContext);
+    result = (await handler({ type, ...payload }, extensionContext)) ?? result;
   }
+  return result;
+}
+
+/** Pi's session_before_compact: true when the extension cancels the compaction. */
+async function compactionCancelled(reason, willRetry = false) {
+  const preparation = { messagesToSummarize: [], turnPrefixMessages: [] };
+  return (await emitExtensionEvent("session_before_compact", { preparation, branchEntries: [], reason, willRetry }))?.cancel === true;
 }
 
 async function loadExtension(path) {
@@ -366,6 +378,8 @@ async function runExtensionTool(name, toolArgs) {
   event({ type: "tool_execution_end", toolCallId, toolName: name, result, isError });
   return result;
 }
+
+const realNow = Date.now.bind(Date);
 
 async function runPrompt(text) {
   isStreaming = true;
@@ -493,7 +507,7 @@ async function runPrompt(text) {
   }
   const failed = text === "/fail-run";
   // A reply cut off by the context window; pi then compacts after agent_end.
-  const overflow = text === "/overflow-fail" || text === "/overflow-retry";
+  const overflow = ["/overflow-fail", "/overflow-retry", "/overflow-again"].includes(text);
   const reply = failed || overflow ? "" : toolMatch ? `Tool said: ${toolResultText}` : `Response to: ${text}`;
   const assistant = {
     role: "assistant",
@@ -526,14 +540,25 @@ async function runPrompt(text) {
   // stream gets it after, exactly pi's order.
   await emitExtensionEvent("agent_end", { messages });
   event({ type: "agent_end", messages });
-  if (overflow) {
+  const threshold = text.match(/^\/threshold-fail (\d+)$/);
+  if (threshold) {
+    const shift = Number(threshold[1]);
+    Date.now = () => realNow() + shift;
+    event({ type: "compaction_start", reason: "threshold" });
+    const held = await compactionCancelled("threshold");
+    const errorMessage = "Auto-compaction failed: Summarization failed: scripted token cap";
+    event({ type: "compaction_end", reason: "threshold", aborted: held, willRetry: false, ...(held ? {} : { errorMessage }) });
+  }
+  if (text === "/overflow-again") {
+    event({ type: "compaction_end", reason: "overflow", aborted: false, willRetry: false, errorMessage: "Truncated response recovery failed after one compact-and-retry attempt." });
+  } else if (overflow) {
     // pi's overflow recovery: compact, then retry the run or give up.
     const retry = text === "/overflow-retry";
     event({ type: "compaction_start", reason: "overflow" });
     event({
       type: "compaction_end",
       reason: "overflow",
-      aborted: false,
+      aborted: await compactionCancelled("overflow", retry),
       willRetry: retry,
       ...(retry ? {} : { errorMessage: "Context overflow recovery failed: Summarization failed: scripted token cap" }),
     });
@@ -681,7 +706,7 @@ async function handle(command) {
       event({
         type: "compaction_end",
         reason: "manual",
-        aborted: false,
+        aborted: await compactionCancelled("manual"),
         result: { estimatedTokensAfter: 5 },
       });
       runsSinceCompaction = 0;

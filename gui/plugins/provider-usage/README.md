@@ -29,7 +29,8 @@ explicitly implement the contract to appear in the sidebar.
 
 Known provider-issued account identities are deduplicated within the selected
 location. Unknown identities are never merged by email. Structured plan and quota
-window metadata supply the card labels.
+window metadata supply the card labels. Grok Build and Cursor on one account both
+stay in `getUsage`; the card and Trajectory skip the one marked `duplicate`.
 
 Provider Usage is enabled by default for newly registered installations. Existing
 explicit enable/disable choices are preserved. Right-click the footer shortcut and

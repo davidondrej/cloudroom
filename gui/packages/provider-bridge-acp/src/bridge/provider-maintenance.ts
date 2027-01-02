@@ -1,4 +1,4 @@
-import { execFile, spawn } from "node:child_process";
+import { execFile } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { readFile, realpath, stat } from "node:fs/promises";
@@ -32,7 +32,9 @@ import {
   versionFrom,
 } from "@cloudroom/provider-bridge-protocol/bridge-kit";
 import {
+  killPortableProcess,
   readCursorAuth,
+  spawnPortableProcess,
   stopProcessGroupLeaderFirst,
   supportsProcessGroups,
 } from "@cloudroom/process-utils";
@@ -202,6 +204,8 @@ const acpScriptInstallerSchema = z.object({
   powershellArgs: z.array(installerArgSchema).max(8).optional(),
   env: installerEnvSchema,
   powershellEnv: installerEnvSchema,
+  /** The script's own downloads refuse http too, redirects included, for a script that checks none of them (#6175). */
+  httpsOnlyDownloads: z.literal(true).optional(),
   /** Windows installs this npm package instead when Git Bash has no unzip (#3441). */
   windowsNpmPackage: npmPackageSchema.optional(),
 });
@@ -266,6 +270,27 @@ export function withKimiMirrorForThisMachine(
   };
 }
 
+// Windows PowerShell 5.1 follows a redirect from https to http (.NET Framework's HttpWebRequest), so for an
+// httpsOnlyDownloads script Invoke-WebRequest follows redirects itself, https only, through the same system proxy.
+// uv's installer downloads uv in a new powershell.exe this can't reach: when the script fetches that installer
+// ($env:UV_INSTALL_URL), uv's archive for this PC comes here too, into the script's own temp folder, which the
+// script deletes, and UV_DOWNLOAD_URL points the installer at it. The arch check is the installer's own (#6175).
+const POWERSHELL_HTTPS_ONLY_DOWNLOADS = [
+  "function Invoke-WebRequest($Uri, $OutFile, [switch]$UseBasicParsing) {",
+  "$u = [uri]$Uri;",
+  "for ($n = 0; $n -lt 10 -and $u.Scheme -eq 'https'; $n++) {",
+  "$q = [Net.WebRequest]::Create($u); $q.AllowAutoRedirect = $false; $r = $q.GetResponse();",
+  "if ([int]$r.StatusCode -lt 300) { $f = [IO.File]::Create($OutFile); try { $r.GetResponseStream().CopyTo($f) } finally { $f.Close(); $r.Close() }; break };",
+  "$u = [uri]::new($u, [string]$r.Headers['Location']); $r.Close() };",
+  "if ($n -ge 10 -or $u.Scheme -ne 'https') { throw ('Refusing to download ' + $Uri + ': it left https for ' + $u) };",
+  "if ($Uri -eq $env:UV_INSTALL_URL) {",
+  "$a = 'i686'; if ([Environment]::Is64BitOperatingSystem) { $a = 'x86_64' };",
+  "try { $t = @{ X86 = 'i686'; X64 = 'x86_64'; Arm64 = 'aarch64' }[[Reflection.Assembly]::LoadWithPartialName('System.Runtime.InteropServices.RuntimeInformation').GetType('System.Runtime.InteropServices.RuntimeInformation').GetProperty('OSArchitecture').GetValue($null).ToString()]; if ($t) { $a = $t } } catch { };",
+  "$zip = 'uv-' + $a + '-pc-windows-msvc.zip'; $dir = Split-Path $OutFile;",
+  "Invoke-WebRequest ($Uri -replace '[^/]+$', $zip) (Join-Path $dir $zip);",
+  "$env:UV_DOWNLOAD_URL = [uri]::new($dir).AbsoluteUri } };",
+].join(" ");
+
 export function acpInstallerCommand(
   installer: AcpInstaller,
   platform: NodeJS.Platform = process.platform,
@@ -281,17 +306,26 @@ export function acpInstallerCommand(
     const url = installer.powershellUrl;
     const sha256 = installer.powershellSha256;
     const env = Object.entries(installer.powershellEnv ?? {});
-    if (powershellArgs.length > 0 || sha256 !== undefined || env.length > 0) {
+    const httpsOnly = installer.httpsOnlyDownloads === true;
+    if (
+      powershellArgs.length > 0 ||
+      sha256 !== undefined ||
+      env.length > 0 ||
+      httpsOnly
+    ) {
       const run = (source: string) =>
         [
           ...env.map(([name, value]) => `$env:${name} = '${value}';`),
+          ...(httpsOnly ? [POWERSHELL_HTTPS_ONLY_DOWNLOADS] : []),
           `& ([scriptblock]::Create(${source}))`,
           ...powershellArgs,
         ].join(" ");
       // A pinned script is downloaded into memory, hashed, and those same
       // bytes run (#3823): no file to outlive a killed install.
+      // withBundledInstaller in the host daemon matches this download and its refusal text.
       const displayCommand = [
         POWERSHELL_TLS12,
+        "$ProgressPreference = 'SilentlyContinue';",
         ...(sha256 === undefined
           ? [run(`(irm ${url})`)]
           : [
@@ -328,25 +362,44 @@ export function acpInstallerCommand(
     // into the install pty: without this, a failed install holds the lock.
     return { ...command, args: ["-NonInteractive", ...command.args] };
   }
+  const httpsOnly = installer.httpsOnlyDownloads === true;
   const script = [
-    'tmp=$(mktemp "${TMPDIR:-/tmp}/provider-installation.XXXXXX")',
-    "trap 'rm -f \"$tmp\"' EXIT",
-    `curl -fsSL ${CURL_HTTPS_ONLY} ${installer.scriptUrl} -o "$tmp"`,
+    // A fresh folder, so one trap removes the script and the curl below. Core's terminal sends each stop signal
+    // to the whole group, rm too: ignored from here on, a second one can't kill the cleanup. Only rm starts after.
+    'tmp=$(mktemp -d "${TMPDIR:-/tmp}/provider-installation.XXXXXX")',
+    `trap 'trap "" HUP INT TERM; rm -rf "$tmp"' EXIT`,
+    // Quit and Stop signal this shell, and dash skips the EXIT trap on a signal. A trap waits for a foreground
+    // command, so each step runs in the background: the trap stops it and leaves through the EXIT trap, failing.
+    "job=",
+    ...Object.entries({ HUP: 129, INT: 130, TERM: 143 }).map(
+      ([signal, code]) =>
+        `trap 'kill $job 2>/dev/null; exit ${code}' ${signal}`,
+    ),
+    'step() { "$@" & job=$!; wait $job; s=$?; job=; return $s; }',
+    // withBundledInstaller in the host daemon matches this download and the refusal text below.
+    `step curl -fsSL ${CURL_HTTPS_ONLY} ${installer.scriptUrl} -o "$tmp/install.sh"`,
     ...(installer.scriptSha256 === undefined
       ? []
       : [
           // A pinned script whose bytes changed never runs (#3823).
-          'sha=$( (sha256sum "$tmp" || shasum -a 256 "$tmp") 2>/dev/null | cut -c1-64)',
+          'sha=$( (sha256sum "$tmp/install.sh" || shasum -a 256 "$tmp/install.sh") 2>/dev/null | cut -c1-64)',
           `{ [ "$sha" = ${installer.scriptSha256} ] || { echo "Refusing to run ${installer.scriptUrl}: its SHA-256 $sha is not the pinned ${installer.scriptSha256}" >&2; exit 1; }; }`,
         ]),
-    [
-      ...Object.entries(installer.env ?? {}).map(
-        ([name, value]) => `${name}='${value}'`,
-      ),
-      'bash "$tmp"',
-      ...installer.args,
-      "</dev/null",
-    ].join(" "),
+    ...(httpsOnly
+      ? [
+          // The script, and any script it pipes to sh (dash takes no exported function), finds this curl first. It
+          // adds the same https-only flags and runs the real curl, which still reads the user's curlrc and proxy.
+          "CLOUDROOM_CURL=$(command -v curl)",
+          `mkdir "$tmp/bin" && printf '#!/bin/sh\\nexec "$CLOUDROOM_CURL" ${CURL_HTTPS_ONLY.replaceAll("'", "")} "$@"\\n' > "$tmp/bin/curl" && chmod +x "$tmp/bin/curl"`,
+          'export CLOUDROOM_CURL PATH="$tmp/bin:$PATH"',
+          // On a noexec folder the shell would skip it for the real curl without a word.
+          `{ "$tmp/bin/curl" --version >/dev/null 2>&1 || { echo "Refusing to run ${installer.scriptUrl}: Cloudroom can't run programs in $tmp/bin (mounted noexec?), so it can't keep its downloads on https" >&2; exit 1; }; }`,
+        ]
+      : []),
+    ...Object.entries(installer.env ?? {}).map(
+      ([name, value]) => `export ${name}='${value}'`,
+    ),
+    ['step bash "$tmp/install.sh"', ...installer.args, "</dev/null"].join(" "),
   ].join(" && ");
   if (platform === "win32" && installer.windowsNpmPackage !== undefined) {
     // OpenCode's script needs unzip, which MinGit lacks (#3441). Git's sh runs
@@ -752,6 +805,7 @@ const cursorNonNegativeIntegerSchema = z
 
 const cursorUsageResponseSchema = z
   .object({
+    billingCycleStart: cursorNonNegativeIntegerSchema.nullish(),
     billingCycleEnd: cursorNonNegativeIntegerSchema.nullish(),
     planUsage: z
       .object({
@@ -775,9 +829,24 @@ const cursorUsageResponseSchema = z
 
 const cursorPlanResponseSchema = z
   .object({
-    planInfo: z.object({ planName: z.string().min(1) }).nullish(),
+    planInfo: z
+      .object({
+        planName: z.string().min(1).nullish(),
+        includedUsagePeriod: z.string().nullish(),
+        includedUsageResetsAt: cursorNonNegativeIntegerSchema.nullish(),
+      })
+      .nullish(),
   })
   .passthrough();
+
+const WEEKLY_PERIOD = "INCLUDED_USAGE_PERIOD_WEEKLY";
+
+/** The X Subscription caps extra spend per calendar month (UTC), apart from its weekly pool. */
+function nextMonthStart(now = new Date()): string {
+  return new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1),
+  ).toISOString();
+}
 
 function normalizeUsage(
   rawUsage: unknown,
@@ -794,19 +863,23 @@ function normalizeUsage(
     };
   }
   const plan = cursorPlanResponseSchema.safeParse(rawPlan);
-  const resetsAt =
-    usage.data.billingCycleEnd == null
-      ? null
-      : new Date(usage.data.billingCycleEnd).toISOString();
+  const planInfo = plan.success ? plan.data.planInfo : null;
+  const { billingCycleStart: start, billingCycleEnd: end } = usage.data;
+  // The X Subscription has one weekly pool and no 3P pool. Without the plan's word, a week-long cycle says so.
+  const weekly = planInfo?.includedUsagePeriod
+    ? planInfo.includedUsagePeriod === WEEKLY_PERIOD
+    : start != null && end != null && end > start && end - start <= 8 * 86_400_000;
+  const reset = (weekly && planInfo?.includedUsageResetsAt) || end;
+  const resetsAt = reset == null ? null : new Date(reset).toISOString();
   const windows: ProviderUsageWindow[] = [];
   const planUsage = usage.data.planUsage;
   // Cursor's own models (Grok, Composer, Auto) and every other model (3P) use separate pools; the total blends them
   // (F#5982). Older responses have only the total.
-  const auto = planUsage?.autoPercentUsed;
-  const api = planUsage?.apiPercentUsed;
+  const auto = weekly ? null : planUsage?.autoPercentUsed;
+  const api = weekly ? null : planUsage?.apiPercentUsed;
   if (planUsage) {
     windows.push({
-      label: "Plan usage",
+      label: weekly ? "Weekly limit" : "Plan usage",
       usedPercent: clampPercent(
         auto != null && api != null ? auto : planUsage.totalPercentUsed,
       ),
@@ -819,7 +892,7 @@ function normalizeUsage(
       usedPercent: clampPercent(api),
       resetsAt,
       // Display only: no model id contains "3p", so a full bar never marks Cursor at its limit. Grok still works, and
-      // on-demand spend may pay for 3P models.
+      // on-demand spend may pay for 3P models. Loops on a 3P model count it (automations' fallback.ts).
       model: "3p",
     });
   }
@@ -836,8 +909,11 @@ function normalizeUsage(
     windows.push({
       label: "On-demand spend",
       usedPercent: clampPercent((pair.used / pair.limit) * 100),
-      resetsAt,
+      resetsAt: weekly ? nextMonthStart() : resetsAt,
       cost: { usedUsdCents: pair.used, limitUsdCents: pair.limit },
+      // On the X Subscription a reached cap pauses only paid extra usage. The weekly pool still works, so this bar
+      // never marks every model at its limit.
+      ...(weekly ? { model: "spend" } : {}),
     });
   }
   return {
@@ -851,6 +927,7 @@ function normalizeUsage(
 function fetchDashboard(
   method: string,
   accessToken: string,
+  timeoutMs = USAGE_FETCH_TIMEOUT_MS,
 ): Promise<Response> {
   return fetch(`${CURSOR_DASHBOARD_URL}/${method}`, {
     method: "POST",
@@ -863,7 +940,7 @@ function fetchDashboard(
       "x-cursor-client-version": "cli-bb-provider-acp",
     },
     body: "{}",
-    signal: AbortSignal.timeout(USAGE_FETCH_TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeoutMs),
   });
 }
 
@@ -956,15 +1033,34 @@ export const CURSOR_ACP_MAINTENANCE: AcpMaintenanceDialect = {
   readUsage: readCursorUsage,
 };
 
+/** The Cursor user a login belongs to. Grok Build's login of that user has the same one. */
+function cursorAccountKey(accessToken: string): string | null {
+  try {
+    const claims = Buffer.from(accessToken.split(".")[1] ?? "", "base64url");
+    const { sub } = JSON.parse(claims.toString("utf8")) as { sub?: unknown };
+    return typeof sub === "string" && sub ? `cursor:${sub}` : null;
+  } catch {
+    return null;
+  }
+}
+
 async function readCursorUsage(): Promise<ProviderUsageResult> {
   const accessToken = await readAccessToken();
   if (!accessToken) {
     return { supported: true, usage: { status: "unauthenticated" } };
   }
+  return readDashboardUsage(accessToken, readAccountEmail());
+}
+
+async function readDashboardUsage(
+  accessToken: string,
+  accountEmail: string | null,
+  timeoutMs = USAGE_FETCH_TIMEOUT_MS,
+): Promise<ProviderUsageResult> {
   try {
     const [usageResponse, planResponse] = await Promise.all([
-      fetchDashboard("GetCurrentPeriodUsage", accessToken),
-      fetchDashboard("GetPlanInfo", accessToken),
+      fetchDashboard("GetCurrentPeriodUsage", accessToken, timeoutMs),
+      fetchDashboard("GetPlanInfo", accessToken, timeoutMs),
     ]);
     if (usageResponse.status === 401 || planResponse.status === 401) {
       return { supported: true, usage: { status: "expired" } };
@@ -976,17 +1072,20 @@ async function readCursorUsage(): Promise<ProviderUsageResult> {
           status: "error",
           message: `Cursor usage request failed (HTTP ${usageResponse.status}).`,
           planLabel: null,
-          accountEmail: readAccountEmail(),
+          accountEmail,
         },
       };
     }
     return {
       supported: true,
-      usage: normalizeUsage(
-        await usageResponse.json(),
-        planResponse.ok ? await planResponse.json() : {},
-        readAccountEmail(),
-      ),
+      usage: {
+        ...normalizeUsage(
+          await usageResponse.json(),
+          planResponse.ok ? await planResponse.json() : {},
+          accountEmail,
+        ),
+        accountKey: cursorAccountKey(accessToken),
+      },
     };
   } catch (error) {
     return {
@@ -995,7 +1094,7 @@ async function readCursorUsage(): Promise<ProviderUsageResult> {
         status: "error",
         message: error instanceof Error ? error.message : String(error),
         planLabel: null,
-        accountEmail: readAccountEmail(),
+        accountEmail,
       },
     };
   }
@@ -1034,11 +1133,105 @@ const readGrokAccount = async (command: string) => {
 };
 
 const grokUsageSchema = z.object({
+  status: z.string().nullish(),
   plan: z.string().nullish(),
   period: z.string().nullish(),
   usedPercent: z.number().nullish(),
   resetsAt: z.string().nullish(),
+  payAsYouGo: z
+    .object({
+      mode: z.string(),
+      usedCents: cursorNonNegativeIntegerSchema.nullish(),
+      limitCents: cursorNonNegativeIntegerSchema.nullish(),
+    })
+    .nullish()
+    .catch(null),
 });
+
+// `grok usage` answers these for a Cursor account. Any other answer (a legacy SuperGrok plan, an API key) is its own.
+const GROK_CURSOR_STATUSES = new Set(["ok", "managedByTeam", "noBillingData"]);
+const GROK_DETAILS_TIMEOUT_MS = 5_000;
+
+const grokAuthSchema = z.object({
+  "cursor::session": z.object({
+    key: z.string().min(1),
+    api_origin: z.string().nullish(),
+    cursor_team_id: z.unknown().optional(),
+    selected_cursor_team_id: z.unknown().optional(),
+  }),
+});
+
+/** Grok Build's saved Cursor login, read only: Grok alone renews it. Null when Grok runs as another team. */
+async function readGrokToken(): Promise<string | null> {
+  const home = process.env.GROK_HOME || path.join(os.homedir(), ".grok");
+  try {
+    const auth = grokAuthSchema.parse(
+      JSON.parse(await readFile(path.join(home, "auth.json"), "utf8")),
+    )["cursor::session"];
+    const team = auth.selected_cursor_team_id;
+    if (team && String(team) !== String(auth.cursor_team_id)) return null;
+    if (auth.api_origin && !CURSOR_DASHBOARD_URL.startsWith(`${auth.api_origin}/`))
+      return null;
+    return auth.key;
+  } catch {
+    return null;
+  }
+}
+
+/** Grok's CLI reads the same plan as Cursor's, but blends a legacy plan's two pools. So its login reads Cursor's
+ *  bars, and the CLI's own numbers stand in when that fails. */
+async function readGrokUsage(
+  cli: z.infer<typeof grokUsageSchema>,
+  accountEmail: string | null,
+): Promise<ProviderUsage> {
+  const { plan, period, usedPercent, resetsAt, payAsYouGo } = cli;
+  const token = GROK_CURSOR_STATUSES.has(cli.status ?? "")
+    ? await readGrokToken()
+    : null;
+  const accountKey = token === null ? null : cursorAccountKey(token);
+  const reset = resetsAt ? Date.parse(resetsAt) : Number.NaN;
+  const own = {
+    ...normalizeUsage(
+      usedPercent == null
+        ? {}
+        : {
+            billingCycleEnd: Number.isFinite(reset) ? reset : null,
+            planUsage: { totalPercentUsed: Math.max(0, usedPercent) },
+            spendLimitUsage:
+              payAsYouGo?.mode === "limited"
+                ? {
+                    individualLimit: payAsYouGo.limitCents,
+                    individualUsed: payAsYouGo.usedCents,
+                  }
+                : null,
+          },
+      {
+        planInfo: {
+          planName: plan || null,
+          includedUsagePeriod: period === "weekly" ? WEEKLY_PERIOD : null,
+        },
+      },
+      accountEmail,
+    ),
+    accountKey,
+  };
+  if (token === null || usedPercent == null) return own;
+  const read = await readDashboardUsage(
+    token,
+    accountEmail,
+    GROK_DETAILS_TIMEOUT_MS,
+  );
+  if (!read.supported || read.usage.status !== "ok") return own;
+  const shared = read.usage;
+  const sharedReset = Date.parse(shared.windows[0]?.resetsAt ?? "");
+  // Another reset or plan is another pool, such as a team's.
+  const samePool =
+    Math.abs(sharedReset - reset) < 2_000 &&
+    (!plan || !shared.planLabel || shared.planLabel === plan);
+  return samePool
+    ? { ...shared, planLabel: shared.planLabel ?? plan ?? null }
+    : { ...own, accountKey: null };
+}
 
 export const GROK_ACP_MAINTENANCE: AcpMaintenanceDialect = {
   loginCommand: "grok login",
@@ -1052,29 +1245,14 @@ export const GROK_ACP_MAINTENANCE: AcpMaintenanceDialect = {
       if (account === null) {
         return { supported: true, usage: { status: "unauthenticated" } };
       }
-      const { plan, period, usedPercent, resetsAt } = await readGrokJson(
+      const cli = await readGrokJson(
         command,
         ["usage", "--json"],
         grokUsageSchema,
       );
       return {
         supported: true,
-        usage: {
-          status: "ok",
-          accountEmail: account.email,
-          planLabel: plan ?? null,
-          windows:
-            usedPercent == null
-              ? []
-              : [
-                  {
-                    label:
-                      period === "monthly" ? "Monthly limit" : "Weekly limit",
-                    usedPercent: clampPercent(usedPercent),
-                    resetsAt: resetsAt ?? null,
-                  },
-                ],
-        },
+        usage: await readGrokUsage(cli, account.email),
       };
     } catch (error) {
       return {
@@ -1274,7 +1452,9 @@ async function probeAntigravityTier(
       new Promise<string | null>((resolve) => {
         const cwd = bridgeTempDir;
         if (cwd === null) return resolve(null);
-        const child = spawn(command, ["acp"], {
+        const child = spawnPortableProcess({
+          command,
+          args: ["acp"],
           cwd,
           env: { ...process.env, ...AGY_NO_AUTO_UPDATE },
           stdio: ["pipe", "pipe", "ignore"],
@@ -1294,7 +1474,7 @@ async function probeAntigravityTier(
             child.pid
           )
             killDescendants(child.pid);
-          child.kill();
+          void killPortableProcess(child, "SIGTERM");
           resolve(value);
         };
         const timer = setTimeout(
@@ -1303,8 +1483,7 @@ async function probeAntigravityTier(
         );
         child.on("error", () => finish(null));
         child.on("exit", () => finish(null));
-        child.stdout.setEncoding("utf8");
-        child.stdout.on("data", (chunk: string) => {
+        child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
           buffer += chunk;
           let newline = buffer.indexOf("\n");
           while (newline !== -1) {
@@ -1325,7 +1504,7 @@ async function probeAntigravityTier(
             } catch {}
           }
         });
-        child.stdin.write(
+        child.stdin!.write(
           `${JSON.stringify({
             jsonrpc: "2.0",
             id: 1,
@@ -1351,7 +1530,9 @@ async function probeAntigravityTier(
 /** `agy models` as execFile runs it, but on Unix in a process group of its own, ended once agy is done: even this
  *  starts the user's MCP servers and leaves them running (#3564). execFile can't start a group. */
 async function runAgyModels(command: string): Promise<void> {
-  const child = spawn(command, ["models"], {
+  const child = spawnPortableProcess({
+    command,
+    args: ["models"],
     detached: supportsProcessGroups(),
     env: { ...process.env, ...AGY_NO_AUTO_UPDATE },
     timeout: USAGE_FETCH_TIMEOUT_MS,
@@ -1361,10 +1542,10 @@ async function runAgyModels(command: string): Promise<void> {
     supportsProcessGroups() && child.pid ? endGroupWithProcess(child) : null;
   let stdout = "";
   let stderr = "";
-  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+  child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
     stdout += chunk;
   });
-  child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+  child.stderr!.setEncoding("utf8").on("data", (chunk: string) => {
     stderr += chunk;
   });
   // Wait for agy's exit, not its pipes' close: an MCP server agy started may hold agy's stderr until its group ends.

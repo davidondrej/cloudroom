@@ -83,6 +83,7 @@ interface RequestThreadTargetReprovisionArgs {
   input: PromptInput[];
   inputGroups?: PromptInput[][];
   initiator: ThreadTurnInitiator;
+  guest?: boolean;
   senderThreadId: string | null;
   systemMessageKind?: SystemMessageKind;
   systemMessageSubject?: SystemMessageSubject | null;
@@ -381,6 +382,7 @@ function appendReprovisionTurnRequest(
             ...planStampForInput(tx, args.thread, args.input),
             execution: args.execution,
             initiator: args.initiator,
+            guest: args.guest,
             senderThreadId: args.senderThreadId,
             systemMessageKind: args.systemMessageKind,
             systemMessageSubject: args.systemMessageSubject,

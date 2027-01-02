@@ -231,6 +231,9 @@ export interface NewThreadComposerState {
   focusPromptBox: () => void;
   pluginComposerHost: PluginComposerHost;
   textEffects: NewThreadPromptBoxProps["textEffects"];
+  executionTarget: "local" | "cloud";
+  /** Why it can't send right now. */
+  submitDisabledReason: string | null;
   isSubmitting: boolean;
   seedEnvironmentSelectionValue: (value: string | null) => void;
   setEnvironmentSelectionValue: (
@@ -275,6 +278,8 @@ export interface NewThreadComposerProps {
   seed?: NewThreadComposerSeed;
   resetKey?: string | number | null;
   preferReadyProviderWhenUnset?: boolean;
+  /** Nobody sees or types here: it doesn't load the project's earlier prompts, or get Cloud ready for it. */
+  isHidden?: boolean;
   onSubmit: (request: NewThreadComposerSubmission) => void | Promise<void>;
   focusRequest?: number;
   children: (state: NewThreadComposerState) => ReactNode;
@@ -642,6 +647,7 @@ export function NewThreadComposer({
   seed,
   resetKey,
   preferReadyProviderWhenUnset = false,
+  isHidden = false,
   onSubmit,
   focusRequest,
   children,
@@ -1179,14 +1185,14 @@ export function NewThreadComposer({
       ? "local"
       : agentExecutionTarget(storedExecutionTarget, cloudPicked, selectedProviderId);
   useEffect(() => {
-    if (executionTarget !== "cloud" || !cloudConnection.data?.ready) return;
+    if (isHidden || executionTarget !== "cloud" || !cloudConnection.data?.ready) return;
     const select = () => void fetchWithAppSurface("/api/v1/cloudroom/account/project", {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ projectId }),
     }).catch(() => {});
     select();
     const timer = setInterval(() => { if (document.visibilityState === "visible") select(); }, 5 * 60_000);
     return () => clearInterval(timer);
-  }, [executionTarget, projectId, cloudConnection.data?.ready]);
+  }, [executionTarget, projectId, cloudConnection.data?.ready, isHidden]);
   const selectedThreadModel = selectedModel;
   const cloudLevels = cloudReasoningLevels(cloudConnection.data, selectedProviderId, selectedThreadModel);
   const cloudFastSupported = executionTarget === "cloud" && cloudServiceTierSupported(cloudConnection.data, selectedProviderId);
@@ -1919,7 +1925,7 @@ export function NewThreadComposer({
   const promptHistoryEnabled = usePromptHistoryEnabled();
   const { data: projectPromptHistory = [] } = useProjectPromptHistory(
     projectId,
-    { enabled: isPaneVisible && promptHistoryEnabled && sidebarNavigationSettled },
+    { enabled: !isHidden && isPaneVisible && promptHistoryEnabled && sidebarNavigationSettled },
   );
   const promptHistoryDrafts = useMemo(
     () => promptHistoryEntriesToDrafts(projectPromptHistory),
@@ -2763,6 +2769,8 @@ export function NewThreadComposer({
           focusPromptBox,
           pluginComposerHost,
           textEffects,
+          executionTarget,
+          submitDisabledReason,
           isSubmitting,
           seedEnvironmentSelectionValue,
           setEnvironmentSelectionValue: changeEnvironment,

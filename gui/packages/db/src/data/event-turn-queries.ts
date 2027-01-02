@@ -8,6 +8,7 @@ import {
   lt,
   lte,
   max,
+  ne,
   notExists,
   or,
   sql,
@@ -672,6 +673,8 @@ export function getLastStoredProviderThreadId(
     allOf(
       eq(events.threadId, threadId),
       isNotNull(events.providerThreadId),
+      // An exiting provider can warn about its old session after a reset (#5307).
+      ne(events.type, "provider/warning"),
       sql`${events.sequence} > ${providerResetSubquery(sql`${threadId}`)}`,
     ),
     [desc(events.sequence)],
@@ -754,6 +757,7 @@ export function listThreadTurnInterruptionEventStates(
           SELECT MAX(p.sequence) FROM events AS p
           WHERE p.thread_id = ${events.threadId}
             AND p.provider_thread_id IS NOT NULL
+            AND p.type <> 'provider/warning'
             AND p.sequence > ${providerResetSubquery(events.threadId)}
         )`,
       ),

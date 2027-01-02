@@ -37,6 +37,7 @@ export default async function plugin(room: RoomPluginApi) {
   let error: string | null = null;
   let repos = new Map<string, string>();
   let wake: (() => void) | null = null;
+  let again = false; // Something changed on the website while a poll was already asking: ask once more, without the wait.
   const checked = new Set<string>(), archiveTries = new Map<string, number>();
   const website = (input: { action: string } & Record<string, unknown>) => room.sdk.cloudroom.org(input);
   const publish = () => room.realtime.publish(STATE_CHANNEL, { at: Date.now() });
@@ -109,7 +110,9 @@ export default async function plugin(room: RoomPluginApi) {
     async start(signal) {
       await loadSaved();
       while (!signal.aborted) {
+        again = false;
         await refresh();
+        if (again || signal.aborted) continue;
         const wait = error ? RETRY_MS : Math.max(MIN_POLL_MS, state?.recheck_ms ?? RETRY_MS);
         await new Promise<void>((resolve) => {
           const timer = setTimeout(resolve, wait);
@@ -262,6 +265,9 @@ export default async function plugin(room: RoomPluginApi) {
       if (change) wake?.();
       return result;
     },
+    // After a save this window sent itself (settings.tsx `setSetup`): asks the website now, not at the next poll.
+    // `changes` drops an answer already on its way, from before the save.
+    refresh: async () => { changes++; again = true; wake?.(); return { ok: true }; },
     githubRepos: async () => {
       const github = await room.sdk.cloudroom.updateEnvironment({ action: "githubRepos" });
       return { login: github.login ?? null, repos: github.available ?? [], pushed: github.pushed ?? {} };

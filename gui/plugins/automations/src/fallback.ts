@@ -91,7 +91,15 @@ export function isModelUnavailableError(
   );
 }
 
+// When each provider last stopped a run at a limit, until the app restarts.
+const stoppedAt = new Map<string, number>();
+// On the X Subscription, these run other makers' models on prepaid credit, which has no bar.
+const CREDIT_PROVIDERS = new Set(["acp-grok", "acp-cursor"]);
+const CREDIT_HOLD_MS = 6 * 3_600_000;
+const JUST_STOPPED_MS = 5 * 60_000;
+
 export function passOver(automationId: string, providerId: string, why: Hold): void {
+  if (why === "limit") stoppedAt.set(providerId, Date.now());
   holds.set(`${automationId}:${providerId}`, { until: Date.now() + HOLD_MS[why], why });
 }
 export function canHealModel(automationId: string, providerId: string): boolean {
@@ -201,23 +209,45 @@ async function atLimit(
     usageCache.set(key, { at: Date.now(), windows });
   }
   if (windows === null) return null;
-  const full = windows.filter(
-    (window) =>
-      window.usedPercent >= 100 &&
-      (typeof window.model !== "string" ||
-        model.toLowerCase().includes(window.model)) &&
-      // Antigravity counts other makers' models apart from Gemini.
-      !(window.label.endsWith("3P") && model.startsWith("gemini")),
+  // On Grok Build and Cursor, Grok, Composer and Auto keep their own pool.
+  const otherMaker = !/default|auto|composer|grok/iu.test(model);
+  const stopped = stoppedAt.get(providerId);
+  const spendLeft = windows.some(
+    (window) => window.label === "On-demand spend" && window.usedPercent < 100,
   );
-  if (full.length)
+  // Right after a stop (`runAgainSoon`), its bar can still be old: one at 90% or more is likely the limit it hit.
+  const justStopped =
+    fresh && stopped !== undefined && Date.now() - stopped < JUST_STOPPED_MS;
+  const full = windows.filter((window) => {
+    if (window.usedPercent < (justStopped ? 90 : 100)) return false;
+    // The X Subscription's spend cap stops only other makers' models.
+    if (window.model === "spend") return otherMaker;
+    // So does an older plan's 3P pool, but extra spend may still pay for them. Unlimited spend has no bar, so a run must
+    // have stopped there first.
+    if (window.model === "3p")
+      return otherMaker && !spendLeft && stopped !== undefined;
+    if (typeof window.model === "string")
+      return model.toLowerCase().includes(window.model);
+    // Antigravity counts other makers' models apart from Gemini.
+    return !(window.label.endsWith("3P") && model.startsWith("gemini"));
+  });
+  const resets = full.map((window) => Date.parse(window.resetsAt ?? "") || 0);
+  // No bar says why a run stopped: the credit is likely gone, so wait 6 hours. The run right after a stop (`fresh`)
+  // always switches, or a daily loop never would.
+  if (
+    !full.length &&
+    otherMaker &&
+    CREDIT_PROVIDERS.has(providerId) &&
+    stopped !== undefined &&
+    (fresh || Date.now() < stopped + CREDIT_HOLD_MS)
+  )
+    resets.push(stopped + CREDIT_HOLD_MS);
+  if (resets.length)
     limitedUntil.set(
       usageKey(target, providerId),
-      Math.max(
-        Date.now() + LIMIT_SUSPECT_MS,
-        ...full.map((window) => Date.parse(window.resetsAt ?? "") || 0),
-      ),
+      Math.max(Date.now() + LIMIT_SUSPECT_MS, ...resets),
     );
-  return full.length > 0;
+  return resets.length > 0;
 }
 
 async function machineLimit(
@@ -340,7 +370,7 @@ function lastEnded(db: Db, automationId: string) {
 }
 
 // run.ts skips a run its plan limit stopped (ADR 0344), or a retired/unavailable model stopped.
-function limitSkipped(db: Db, automationId: string): boolean {
+export function limitSkipped(db: Db, automationId: string): boolean {
   return lastEnded(db, automationId)?.skipReason?.startsWith("plan limit:") === true;
 }
 function modelSkipped(db: Db, automationId: string): boolean {
@@ -406,6 +436,18 @@ async function takeover(
       return agent;
   }
   return undefined;
+}
+
+/** Whether a backup agent can redo a run its plan limit stopped. Not for a loop in its own thread: its next run moves it. */
+export async function hasBackup(
+  sdk: FallbackSdk,
+  automation: AutomationRow,
+): Promise<boolean> {
+  const { automation: loop } = decodeAutomationRow(automation);
+  if ("problem" in loop || loop.execution.mode !== "agent" || automation.targetThreadId !== null)
+    return false;
+  const { execution } = loop;
+  return Boolean(await takeover(sdk, usageHost(sdk, execution.environment), automation, execution));
 }
 
 /** A plan-limit or dead-model skip counts as a failed run here, so the next run switches instead of retrying the same failure (#1807). */
@@ -552,7 +594,7 @@ export async function moveThread(
   return fallbackNote(automation, own, now);
 }
 
-const NAMES: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex", "acp-antigravity": "Antigravity", uncensored: "Uncensored", "cloudroom-agent": "Cloudroom" };
+const NAMES: Record<string, string> = { "claude-code": "Claude Code", codex: "Codex", "acp-antigravity": "Antigravity", "acp-grok": "Grok Build", "acp-cursor": "Cursor", uncensored: "Uncensored", "cloudroom-agent": "Cloudroom" };
 
 /** The line a fallback run's prompt starts with, so its agent knows why it runs and says so: a silent switch made runs
  *  that needed the loop's own agent fail with no reason anyone could see (#2153). Empty on the loop's own agent, and for

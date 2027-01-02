@@ -21,6 +21,17 @@ describe("room-cli guide command output", () => {
     );
   });
 
+  it("room-cli guide threads explains Cloud providers and moves while keeping experiment limits", async () => {
+    await runCommand(["guide", "threads"], registerGuideCommand);
+
+    const output = collectLogLines(vi.mocked(console.log)).join("\n");
+    expect(output).toContain("Cloud requires --provider and --model");
+    expect(output).toContain("room-cli cloud status --json for available harnesses");
+    expect(output).toContain("room-cli thread teleport --self --to cloud");
+    expect(output).not.toContain("forks remain unsupported");
+    expect(output).toContain("It can't fork, move or switch agent");
+  });
+
   it("room-cli guide terminals documents explicit scopes and ID-only mutations", async () => {
     await runCommand(["guide", "terminals"], registerGuideCommand);
 

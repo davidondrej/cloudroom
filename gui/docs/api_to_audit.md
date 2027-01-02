@@ -1222,6 +1222,14 @@ preview folders when it is called. A new kind of credential file must be added
 there. It names files, not the whole folder, because worktrees and attachments
 live in it too.
 
+## Files opened with no link (`experimental_openFileWithoutLinks`) (`@get-bb/plugin-sdk/provider-bridge`)
+
+**What it does.** Opens a file an agent can change once, with no link anywhere
+in its path, and only a regular file with one name. The Claude bridge reads a
+picked skill this way, so a link or hard link can't put a private file into the
+prompt. **Audit before stabilizing** Windows, where it checks only the file's
+own name with `lstat`.
+
 ## Newest model versions (`experimental_hasMillionContext`, `experimental_withVersions`) (`@get-bb/plugin-sdk/provider-bridge`)
 
 **What it does.** The shared rules in `@cloudroom/domain`'s `latest-models.ts`:

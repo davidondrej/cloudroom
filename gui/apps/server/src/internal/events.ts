@@ -80,7 +80,10 @@ import {
 import { applyLoggedThreadLifecycleEvent } from "../services/threads/lifecycle-outcome.js";
 import { settleDanglingBackgroundTasks } from "../services/threads/background-task-reconciliation.js";
 import { loadFailedTurn } from "../services/threads/turn-failed.js";
-import { ANTIGRAVITY_MEDIA_BUDGET_ERROR } from "../services/threads/thread-transcript.js";
+import {
+  ANTIGRAVITY_MEDIA_BUDGET_ERROR,
+  claudeLostSession,
+} from "../services/threads/thread-transcript.js";
 import { isCloudThread } from "../services/cloudroom/commands.js";
 import { clearAcceptedUnconfirmedQueuedRetry } from "../services/threads/queue-waits.js";
 import { applyTurnCompletedEvent } from "./turn-completed-events.js";
@@ -295,6 +298,8 @@ interface AntigravityMediaRecoveryFollowUp {
   threadId: string;
   turnRequestId: string;
   providerThreadId: string | null;
+  /** A lost Claude session, which starts fresh instead (#5307). */
+  lostSession?: true;
 }
 
 type EventEffectFollowUp =
@@ -609,7 +614,8 @@ async function applyEventEffects(
           !followUp &&
           turnCompleted.nextStatus === "error" &&
           turnCompleted.thread &&
-          turnCompleted.thread.providerId === "acp-antigravity" &&
+          (turnCompleted.thread.providerId === "acp-antigravity" ||
+            turnCompleted.thread.providerId === "claude-code") &&
           !isCloudThread(turnCompleted.thread)
         ) {
           const failed = loadFailedTurn(deps.db, entry.threadId);
@@ -617,11 +623,15 @@ async function applyEventEffects(
             failed &&
             !isStandaloneBuiltinCompactCommand(failed.request.input)
           ) {
-            const direct =
-              event.error !== undefined &&
-              ANTIGRAVITY_MEDIA_BUDGET_ERROR.test(event.error.message);
+            // Claude couldn't reopen the session it resumed (#5307): a new one may start on its own.
+            const lostSession =
+              turnCompleted.thread.providerId === "claude-code";
+            const direct = lostSession
+              ? claudeLostSession(deps.db, entry.threadId, failed.requestSequence)
+              : event.error !== undefined &&
+                ANTIGRAVITY_MEDIA_BUDGET_ERROR.test(event.error.message);
             let detailMatched = direct;
-            if (!detailMatched) {
+            if (!detailMatched && !lostSession) {
               const providerErr = getLatestStoredThreadEventOfTypes(deps.db, {
                 threadId: entry.threadId,
                 types: ["provider/error"],
@@ -651,6 +661,7 @@ async function applyEventEffects(
                 threadId: entry.threadId,
                 turnRequestId: failed.request.requestId,
                 providerThreadId: event.providerThreadId ?? null,
+                ...(lostSession ? { lostSession: true as const } : {}),
               };
               // Both follow-ups run together. The retry reports its own outcome if it starts.
               if (parentNotice) {
@@ -809,13 +820,26 @@ async function executeEventFollowUpBestEffort(
       case "antigravity-media-recovery": {
         let recovered = false;
         try {
-          const { recoverAntigravityMediaBudget } = await import(
-            "../services/threads/thread-harness-switch.js"
-          );
-          recovered = await recoverAntigravityMediaBudget(deps, followUp.threadId, {
-            turnRequestId: followUp.turnRequestId,
-            providerThreadId: followUp.providerThreadId,
-          });
+          const { continueInFreshSession, recoverAntigravityMediaBudget } =
+            await import("../services/threads/thread-harness-switch.js");
+          recovered = followUp.lostSession
+            ? (
+                await continueInFreshSession(
+                  deps,
+                  followUp.threadId,
+                  followUp.providerThreadId,
+                  {
+                    turnRequestId: followUp.turnRequestId,
+                    sendAt: null,
+                    reason: "New session",
+                  },
+                  true,
+                )
+              ).delivery === "sent"
+            : await recoverAntigravityMediaBudget(deps, followUp.threadId, {
+                turnRequestId: followUp.turnRequestId,
+                providerThreadId: followUp.providerThreadId,
+              });
         } catch (error) {
           if (
             !(error instanceof ApiError && error.body.code === "no_failed_turn")
@@ -826,7 +850,9 @@ async function executeEventFollowUpBestEffort(
                 turnRequestId: followUp.turnRequestId,
                 ...runtimeErrorLogFields(deps.config, error),
               },
-              "Antigravity media-budget auto-recovery failed",
+              followUp.lostSession
+                ? "Claude fresh-session auto-recovery failed"
+                : "Antigravity media-budget auto-recovery failed",
             );
           }
         } finally {

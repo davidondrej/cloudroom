@@ -462,7 +462,8 @@ export function downloadedInstallerCommand(
 ): ProviderInstallationCommand {
   const osPlatform = options.platform ?? process.platform;
   if (osPlatform === "win32" && options.powershellUrl !== undefined) {
-    const commandText = `${POWERSHELL_TLS12} irm ${options.powershellUrl} | iex`;
+    // Progress bars flood the install pty and slow the download into a timeout (#6194).
+    const commandText = `${POWERSHELL_TLS12} $ProgressPreference = 'SilentlyContinue'; irm ${options.powershellUrl} | iex`;
     return {
       command: "powershell.exe",
       args: [

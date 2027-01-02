@@ -3186,6 +3186,22 @@ it("Cloud loop create and update refuse Local targets (#5895, #2361)", async () 
   expect(automations).not.toHaveBeenCalled();
 });
 
+it("rejects --webhook before applying other loop updates (#4714)", async () => {
+  const id = "abcd1234-0000-4000-8000-000000000001";
+  const automation = { id, name: "Check", thread_id: "proj_test", cron: "0 9 * * *", timezone: "UTC", enabled: true, runs: 1 };
+  const automations = vi.fn().mockResolvedValue({ automation });
+  const update = vi.fn();
+  let cli: PluginCliRegistration | undefined;
+  registerAutomationCli({ bb: { sdk: { cloudroom: { automations } } as never, cli: { register: (r) => void (cli = r) } }, service: { update } as never });
+  for (const args of [[id, "--no-script"], ["auto_test", "--project", "proj_test", "--name", "Changed"]]) {
+    expect(await cli!.run(["update", ...args, "--webhook"], {})).toMatchObject({ exitCode: 1, stderr: expect.stringContaining("--webhook") });
+  }
+  expect(automations).not.toHaveBeenCalled();
+  expect(update).not.toHaveBeenCalled();
+  expect((await cli!.run(["update", id, "--no-script"], {})).exitCode).toBe(0);
+  expect(automations).toHaveBeenCalledWith({ action: "update", id, script: null });
+});
+
 it("loop run says when it turned a paused Cloud loop back on (#5656)", async () => {
   const id = "abcd1234-0000-4000-8000-000000000001";
   const loop = { id, name: "Daily check", thread_id: "proj_test", cron: "0 9 * * *", timezone: "UTC", enabled: true, runs: 1 };

@@ -912,6 +912,116 @@ export function fitLocalCompaction(
   }
 }
 
+/** Cuts a tool result's text to `maxBytes` UTF-8 bytes around a note that says how to get the rest (#4372).
+ *  `kind` "read" keeps the start and names the next offset, "shell" keeps mostly the end, anything else mostly the start.
+ *  `start` is the file line a read began at. Cuts fall between characters, so no emoji is split. */
+export function cutLocalToolText(
+  text: string,
+  maxBytes: number,
+  contextWindow: number,
+  kind: "read" | "shell" | "other",
+  start = 1,
+  fullOutputPath = "",
+): string {
+  const model = `this ${contextWindow}-token local model`;
+  const hint = fullOutputPath ? `Full output: ${fullOutputPath} — read it in smaller parts with offset/limit.`
+    : "Narrow the query or read smaller parts if needed.";
+  const buf = Buffer.from(text, "utf8");
+  const budget = Math.max(64, maxBytes - Math.max(256, Buffer.byteLength(hint) + 100));
+
+  const headMax = kind === "read" ? budget : Math.floor(kind === "shell" ? budget / 3 : (budget * 2) / 3);
+  let head = buf.lastIndexOf(10, headMax);
+  const wholeLines = head > 0 && (kind === "read" || head >= headMax / 2);
+  if (!wholeLines) {
+    head = headMax;
+    while (head > 0 && (buf[head]! & 0xc0) === 0x80) head--;
+  }
+  const first = buf.toString("utf8", 0, head);
+
+  if (kind === "read") {
+    const kept = `${(head / 1024).toFixed(1)} KB of ${(buf.length / 1024).toFixed(1)} KB`;
+    if (!wholeLines) return `${first}\n\n[Line ${start} truncated to ${kept} for ${model}. Use bash (head/sed/grep) to inspect smaller slices.]`;
+    const lines = first.split("\n").length;
+    const end = start + lines - 1;
+    return `${first}\n\n[Truncated for ${model}: showing lines ${start}-${end} (${kept}). Use read with offset=${end + 1} and limit=${Math.max(20, Math.min(200, lines))} to read more.]`;
+  }
+
+  const tailMax = budget - headMax;
+  let tail = buf.indexOf(10, buf.length - tailMax);
+  if (tail < 0 || tail > buf.length - tailMax / 2) {
+    tail = buf.length - tailMax;
+    while (tail < buf.length && (buf[tail]! & 0xc0) === 0x80) tail++;
+  } else {
+    tail++;
+  }
+  const omitted = `${((tail - head) / 1024).toFixed(1)} KB (${buf.toString("utf8", head, tail).split("\n").length - 1} lines)`;
+  return `${first}\n\n[... truncated ${omitted} for ${model}. ${hint} ...]\n\n${buf.toString("utf8", tail)}`;
+}
+
+type LocalToolBlock = { type?: string; text?: string; content?: unknown };
+
+/** Pi keeps up to 50 KB of each tool result and can't cut inside one when it compacts, so one big file read could
+ *  overflow a small local window (#4372, #6303). Under 64k each result gets 0.375 bytes per token of the window
+ *  (6 KB at 16k), before Pi saves it. The results of one reply (`batch`) share twice that.
+ *  `save` keeps the whole of cut output other than a file read in a temp file, as Pi does past 50 KB.
+ *  Returns the replacement for Pi's `tool_result` hook. */
+export function capLocalToolResult(
+  event: { toolName?: string; parentToolCallId?: string; isError?: boolean; input?: { offset?: unknown }; content?: LocalToolBlock[]; details?: { fullOutputPath?: unknown } } | undefined,
+  model: unknown,
+  batch?: { calls: number; used: number },
+  save?: (text: string) => string,
+): { content: LocalToolBlock[] } | undefined {
+  const contextWindow = (model as { contextWindow?: number } | null)?.contextWindow ?? 0;
+  // A nested call's result goes to the script that made it, never to the model.
+  if (!isLocalPiModel(model) || !(contextWindow > 0 && contextWindow < 65536) || event?.parentToolCallId || !Array.isArray(event?.content)) return;
+  const texts = event.content.filter((block) => block?.type === "text" && typeof block.text === "string");
+  const text = texts.map((block) => block.text).join("\n");
+  const bytes = Buffer.byteLength(text);
+  let maxBytes = Math.max(1536, Math.floor(contextWindow * 0.375));
+  if (batch && batch.calls > 0) {
+    // Results come one at a time. Each gets an even share of what is left.
+    maxBytes = Math.max(768, Math.min(maxBytes, Math.floor((maxBytes * 2 - batch.used) / batch.calls--)));
+    batch.used += Math.min(bytes, maxBytes);
+  }
+  if (bytes <= maxBytes) return;
+  const kind = event.toolName === "read" && !event.isError ? "read"
+    : event.toolName === "bash" || event.toolName === "powershell" ? "shell" : "other";
+  const own = event.details?.fullOutputPath;
+  const path = typeof own === "string" ? own : kind !== "read" && save ? save(text) : "";
+  const cut = cutLocalToolText(text, maxBytes, contextWindow, kind, Math.max(1, Math.floor(Number(event.input?.offset)) || 1), path);
+  return { content: event.content.flatMap((block) => (block === texts[0] ? [{ type: "text", text: cut }] : texts.includes(block) ? [] : [block])) };
+}
+
+/** Results saved before this cap, or under a bigger window, get the same fixed limits when sent (#4372).
+ *  We don't guess the request's total size: a wrong guess starved chats and kept Pi from compacting them.
+ *  The saved chat keeps them whole. Our local engines all use OpenAI's format. */
+export function fitLocalRequestToolResults(
+  payload: { messages?: Array<{ role?: string; content?: unknown; tool_call_id?: string; tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }> }> } | null | undefined,
+  model: unknown,
+): void {
+  const contextWindow = (model as { contextWindow?: number } | null)?.contextWindow ?? 0;
+  if (!isLocalPiModel(model) || !(contextWindow > 0 && contextWindow < 65536) || !Array.isArray(payload?.messages)) return;
+  const cap = Math.max(1536, Math.floor(contextWindow * 0.375));
+  const messages = payload.messages;
+  for (const [i, message] of messages.entries()) {
+    if (message?.role !== "assistant" || !Array.isArray(message.tool_calls)) continue;
+    const results: Array<{ content: string; tool_call_id?: string }> = [];
+    for (let j = i + 1; messages[j]?.role === "tool"; j++) {
+      if (typeof messages[j]!.content === "string") results.push(messages[j] as { content: string });
+    }
+    if (!results.some((result) => Buffer.byteLength(result.content) > cap)) continue;
+    const batch = { calls: results.length, used: 0 };
+    for (const result of results) {
+      const call = message.tool_calls.find(({ id }) => id === result.tool_call_id)?.function;
+      let input;
+      try { input = JSON.parse(call?.arguments ?? "{}"); } catch {}
+      const path = /Full output: (.+?)(?: — read it in smaller|\]\s*(?:\n|$))/.exec(result.content)?.[1];
+      const capped = capLocalToolResult({ toolName: call?.name, input, content: [{ type: "text", text: result.content }], details: { fullOutputPath: path } }, model, batch);
+      if (capped) result.content = capped.content[0]!.text!;
+    }
+  }
+}
+
 export const ROOM_PI_EXTENSION_SOURCE = String.raw`
 const inspectCloudroomCommand = (${checkCommandSource("bash")});
 const fitImages = (${fitImages.toString()});
@@ -927,7 +1037,13 @@ const fitLocalMaxTokens = (${fitLocalMaxTokens.toString()});
 const shouldContinueLocalLength = (${shouldContinueLocalLength.toString()});
 const fitLocalSystemPrompt = (${fitLocalSystemPrompt.toString()});
 const fitLocalCompaction = (${fitLocalCompaction.toString()});
-import { readFileSync, renameSync, writeSync } from "node:fs";
+const cutLocalToolText = (${cutLocalToolText.toString()});
+const capLocalToolResult = (${capLocalToolResult.toString()});
+const fitLocalRequestToolResults = (${fitLocalRequestToolResults.toString()});
+import { readFileSync, renameSync, writeFileSync, writeSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { Socket } from "node:net";
 import { StringDecoder } from "node:string_decoder";
 import { isContextOverflow, isRetryableAssistantError } from "@earendil-works/pi-ai";
@@ -1109,6 +1225,8 @@ export default function bbExtension(pi) {
   let brokenToolCalls = 0;
   // The request to our own model that is out now, and the last one it answered. Compaction repeats that one.
   let sent, answered;
+  // The bridge pauses routine compaction after it failed twice the same way (#5151).
+  let compactionHeldUntil = 0;
   pi.on("input", () => {
     consecutiveLengthContinues = 0;
     thinkingOff = false;
@@ -1145,10 +1263,23 @@ export default function bbExtension(pi) {
     const reason = inspectCloudroomCommand(event.input.command);
     if (reason) return { block: true, reason };
   });
+  // The tool calls of the latest reply whose results are still to come, and the bytes the others took.
+  let toolBatch = { calls: 0, used: 0 };
+  const saveToolOutput = (text) => {
+    const path = join(tmpdir(), "pi-output-" + randomBytes(8).toString("hex") + ".log");
+    try {
+      writeFileSync(path, text, { mode: 0o600, flag: "wx" });
+      return path;
+    } catch {
+      return "";
+    }
+  };
+  pi.on("tool_result", (event, ctx) => capLocalToolResult(event, ctx?.model, toolBatch, saveToolOutput));
   // Pi decides whether to retry from the final error text. Classify permanent
   // local failures before the generic HTTP 500 retry policy sees them.
   pi.on("message_end", ({ message }, ctx) => {
     if (message.role === "assistant" && message.stopReason !== "error") brokenToolCalls = 0;
+    if (message.role === "assistant") toolBatch = { calls: (message.content ?? []).filter((part) => part?.type === "toolCall").length, used: 0 };
     if (sent && message.role === "assistant" && message.stopReason !== "error" && message.stopReason !== "aborted") {
       const { input, output, cacheRead, cacheWrite } = message.usage, prompt = input + cacheRead + cacheWrite;
       // Only a prompt that mostly came from the cache is sure to be there again.
@@ -1197,6 +1328,7 @@ export default function bbExtension(pi) {
         delete event.payload.tools;
         delete event.payload.tool_choice;
       }
+      fitLocalRequestToolResults(event.payload, ctx.model);
       if (thinkingOff) Object.assign(event.payload, ["ollama", "lmstudio", "lm-studio"].includes(ctx.model.provider) ? { reasoning_effort: "none" } : { chat_template_kwargs: { enable_thinking: false } });
       // Strict chat templates (Gemma 3) refuse two user messages in a row. Pi sends those after a failed reply or a shortened chat.
       event.payload.messages = event.payload.messages?.reduce((all, message) => {
@@ -1234,6 +1366,7 @@ export default function bbExtension(pi) {
   // them, or not at all. A failed or stopped reply is no answer, nor is a cut-off one Pi is about to retry.
   pi.on("session_before_compact", (event, ctx) => {
     const { preparation, branchEntries, customInstructions, reason, willRetry } = event;
+    if (reason === "threshold" && Date.now() < compactionHeldUntil) return { cancel: true };
     if (!isLocalPiModel(ctx.model)) return summarizeFromCache(answered, event, ctx);
     const messages = branchEntries.filter(({ type, message }) => type === "message" && !["error", "aborted"].includes(message.stopReason));
     if (willRetry && messages.at(-1)?.message.role === "assistant") messages.pop();
@@ -1279,6 +1412,7 @@ export default function bbExtension(pi) {
     if (message.kind === "request") {
       void handleBridgeRequest(message);
     }
+    if (message.kind === "compaction-hold") compactionHeldUntil = Number(message.until) || 0;
   };
   if (typeof Bun !== "undefined") {
     // pi ships as a Bun-compiled binary, and Bun's net.Socket cannot attach
@@ -1418,6 +1552,7 @@ export default function bbExtension(pi) {
 
   pi.on("session_start", async (_event, ctx) => {
     sessionContext = ctx;
+    compactionHeldUntil = 0;
     writeLine(CHILD_TO_BRIDGE_FD, {
       kind: "model-scope",
       ...currentModelScope(),

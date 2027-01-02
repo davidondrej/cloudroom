@@ -47,6 +47,7 @@ export interface AcpAgentDefinition {
         powershellArgs?: readonly string[];
         env?: Readonly<Record<string, string>>;
         powershellEnv?: Readonly<Record<string, string>>;
+        httpsOnlyDownloads?: true;
         windowsNpmPackage?: string;
       }
     | { npmPackage: string };

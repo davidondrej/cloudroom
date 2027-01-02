@@ -33,6 +33,8 @@ export const rpcContract = defineRpcContract({
   deleteSite: { input: z.object({ slug }), output: z.null() },
   /** A link to one file. It works for an hour. */
   fileLink: { input: z.object({ key }), output: z.object({ url: z.string() }) },
+  /** The same for a page of pictures, in the order asked. */
+  previewLinks: { input: z.object({ keys: z.array(key).max(100) }), output: z.object({ urls: z.array(z.string()) }) },
   deleteFile: { input: z.object({ key }), output: z.null() },
 });
 
@@ -81,6 +83,10 @@ export default function sitesPlugin(room: RoomPluginApi): void {
     fileLink: async ({ key }) => {
       const { url } = (await storage({ action: "storage-link", key })) as { url: string };
       return { url };
+    },
+    previewLinks: async ({ keys }) => {
+      const { urls } = (await storage({ action: "storage-links", keys })) as { urls: string[] };
+      return { urls };
     },
     deleteFile: async ({ key }) => {
       await storage({ action: "storage-delete", key });

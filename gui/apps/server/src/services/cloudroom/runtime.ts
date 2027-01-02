@@ -40,8 +40,7 @@ import {
   storageMessage,
   storageSchema,
   unreachableSandbox,
-  WEBSITE_CHILD,
-  connectionFailure,
+  WEBSITE_CHILD, connectionFailure,
   type Capabilities, type Connection, type ConnectionIssue, type ConnectionPhase,
   type DiskState, type LabelChange, type Landed, type SavedConnection, type Storage,
 } from "./protocol.js";
@@ -68,6 +67,8 @@ export interface ThreadState {
   stream?: AbortController & { connected?: boolean; ran?: string[] };
   streamClient?: CloudroomClient;
   streamError?: string;
+  /** When Core last closed this thread's stream with the thread idle, as it does going to sleep: nothing was missed. */
+  endedAt?: number;
   connectionIssues?: Partial<Record<ConnectionPhase, ConnectionIssue>>;
   sleptAtCheck?: number;
   /** True when local status was forced `idle` (via asleep/readHistory) past records, so next connect syncs Core's state. */
@@ -472,14 +473,15 @@ export class CloudRuntime implements SyncHost {
     return Boolean(saved.accountId) && saved.accountId !== (await this.savedConnection())?.account?.id;
   }
 
-  /** Why the sandbox a thread runs in gets nothing from this computer at its agent's request, or null: `keys` for a
-   *  key list (ADR 0342), `environment` for a named Cloud environment (ADR 20261201-163000), `unchecked` when the website
-   *  doesn't confirm its row. This computer holds every key, Default's logins and every project's `.env` files, so only
-   *  a sandbox with every key in Default may take them, as the Mac helper decides (core/src/helper/jobs.rs `scope`).
-   *  Null for threads without a sandbox, like a VM's. */
-  async macLimit(threadId: string): Promise<"keys" | "environment" | "unchecked" | null> {
-    const reach = await this.sandboxReach(threadId).catch(() => undefined);
-    return !reach ? "unchecked" : reach.environment ? "environment" : (reach.allowMac === false || reach.keys) ? "keys" : null;
+  /** Why the sandbox a thread runs in gets nothing from this computer at its agent's request, or null: `guest` when a
+   *  teammate may steer it (web/lib/org-guests.ts, which also takes its Mac access), `keys` for a key list (ADR 0342),
+   *  `environment` for a named Cloud environment (ADR 20261201-163000), `unchecked` when the website doesn't confirm its
+   *  row. This computer holds every key, Default's logins and every project's `.env` files, so only a sandbox with every
+   *  key in Default may take them, as the Mac helper decides (core/src/helper/jobs.rs `scope`). Null for threads without
+   *  a sandbox, like a VM's. */
+  async macLimit(threadId: string, fresh = false): Promise<"guest" | "keys" | "environment" | "unchecked" | null> {
+    const reach = await this.sandboxReach(threadId, undefined, true, fresh).catch(() => undefined);
+    return !reach ? "unchecked" : reach.guest ? "guest" : reach.environment ? "environment" : (reach.allowMac === false || reach.keys) ? "keys" : null;
   }
 
   /** The only keys the sandbox a thread runs in may take from this computer (`loopSecrets`: a Cloud loop's pick, ADR
@@ -494,9 +496,9 @@ export class CloudRuntime implements SyncHost {
   /** `keyList`, with the Cloud environment of the sandbox a thread runs in (null: Default, ADR 20261201-163000), from
    *  the same answer: undefined unless the website found its row. A thread without a sandbox, like a VM's, has every
    *  key and is in Default. `mac`: as `SandboxDirectory.sandboxReach`. */
-  async sandboxReach(threadId: string, saved?: Binding, mac = true): Promise<SandboxReach | undefined> {
+  async sandboxReach(threadId: string, saved?: Binding, mac = true, fresh = false): Promise<SandboxReach | undefined> {
     const sandbox = sandboxThread((binding(this.host.db, threadId) ?? saved)?.coreUrl ?? "");
-    return sandbox ? this.sandboxes.sandboxReach(sandbox, false, mac) : { keys: null, environment: null, allowMac: true, macJobs: true, unlockable: true };
+    return sandbox ? this.sandboxes.sandboxReach(sandbox, fresh, mac) : { keys: null, environment: null, allowMac: true, macJobs: true, unlockable: true };
   }
 
   /** Capture the signed-in account once; check the entire family before changing any thread. */

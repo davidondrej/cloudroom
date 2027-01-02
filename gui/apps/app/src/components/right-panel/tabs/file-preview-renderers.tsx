@@ -1,5 +1,6 @@
 import {
   type CSSProperties,
+  type PointerEvent,
   type ReactNode,
   useEffect,
   useLayoutEffect,
@@ -17,6 +18,7 @@ import {
   SelectItem,
   SelectTrigger,
 } from "@cloudroom/shared-ui/select";
+import { cn } from "@cloudroom/shared-ui/lib/utils";
 import type { FilePreviewLineRange } from "@cloudroom/client-core";
 import { SourceLoadingSkeleton } from "@/components/code/code-loading-skeletons";
 import { SourceCodeHost } from "@/components/code/SourceCodeHost";
@@ -557,7 +559,7 @@ export function FilePreviewImage({
   );
 }
 
-function formatAudioDuration(seconds: number): string {
+function formatDuration(seconds: number): string {
   const total = Math.round(seconds);
   const hrs = Math.floor(total / 3600);
   const mins = Math.floor((total % 3600) / 60);
@@ -598,7 +600,7 @@ export function FilePreviewAudio({
   const ext = path.split(".").at(-1)?.toUpperCase() ?? null;
   const meta: [string, string][] = [];
   if (duration !== null && Number.isFinite(duration)) {
-    meta.push(["Length", formatAudioDuration(duration)]);
+    meta.push(["Length", formatDuration(duration)]);
   }
   if (ext) meta.push(["Format", ext]);
   if (sizeBytes !== null) meta.push(["Size", formatFileSize(sizeBytes)]);
@@ -627,8 +629,10 @@ export function FilePreviewAudio({
 }
 
 const VIDEO_SPEEDS = [
-  -2, -1.5, -1, -0.5, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3,
+  -2, -1.5, -1, -0.5, 0.25, 0.5, 0.75, 1, 1.1, 1.25, 1.5, 1.75, 2, 2.5, 3,
 ];
+/** One click each. The rest sit under More. */
+const QUICK_VIDEO_SPEEDS = [1, 1.1, 1.25, 1.5, 2];
 
 function formatVideoSpeed(speed: number): string {
   return speed < 0 ? `−${Math.abs(speed)}×` : `${speed}×`;
@@ -668,6 +672,51 @@ export function FilePreviewVideo({
   const enteringReverseRef = useRef(false);
   const settingRateRef = useRef(false);
   const pendingReverseUrlRef = useRef<string | null>(null);
+
+  // What the controls show. Every event that changes it reads the video again.
+  const [now, setNow] = useState({
+    time: 0,
+    duration: 0,
+    paused: true,
+    muted: false,
+    waiting: false,
+  });
+  const readVideo = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    setNow({
+      time: video.currentTime,
+      duration: Number.isFinite(video.duration) ? video.duration : 0,
+      paused: video.paused,
+      muted: video.muted,
+      waiting: !video.paused && video.readyState < 3,
+    });
+  };
+
+  // React can hold a new player back for a moment. A local video loads faster, and nobody hears its event. So send it again.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (video && video.readyState > 0)
+      video.dispatchEvent(new Event("loadedmetadata"));
+  }, []);
+
+  // Full screen has the browser's own controls.
+  const [isFullScreen, setIsFullScreen] = useState(false);
+  useEffect(() => {
+    const onChange = () => {
+      const element = document.fullscreenElement;
+      setIsFullScreen(element !== null && element === videoRef.current);
+    };
+    document.addEventListener("fullscreenchange", onChange);
+    return () => document.removeEventListener("fullscreenchange", onChange);
+  }, []);
+  const openFullScreen = () => {
+    const video: (HTMLVideoElement & { webkitEnterFullscreen?(): void }) | null =
+      videoRef.current;
+    // An iPhone only has its own full screen player.
+    if (video?.requestFullscreen) void video.requestFullscreen().catch(() => {});
+    else video?.webkitEnterFullscreen?.();
+  };
 
   const stopReverse = () => {
     reverseAnchorRef.current = null;
@@ -709,18 +758,33 @@ export function FilePreviewVideo({
     setReverseSession({ url, active: true });
   };
 
-  const jump = (seconds: number) => {
+  const seek = (time: number) => {
     const video = videoRef.current;
     if (!video) return;
-    const next = Math.max(0, video.currentTime + seconds);
-    const clamped = Number.isFinite(video.duration)
-      ? Math.min(video.duration, next)
-      : next;
-    lastSelfTargetRef.current = clamped;
-    video.currentTime = clamped;
+    const end = Number.isFinite(video.duration) ? video.duration : Infinity;
+    const target = Math.min(end, Math.max(0, time));
+    lastSelfTargetRef.current = target;
+    video.currentTime = target;
     if (reverseAnchorRef.current !== null) {
-      reverseAnchorRef.current = { time: clamped, wallMs: performance.now() };
+      reverseAnchorRef.current = { time: target, wallMs: performance.now() };
     }
+  };
+
+  const jump = (seconds: number) => {
+    if (videoRef.current) seek(videoRef.current.currentTime + seconds);
+  };
+
+  const scrub = (event: PointerEvent<HTMLElement>) => {
+    const { left, width } = event.currentTarget.getBoundingClientRect();
+    seek(((event.clientX - left) / width) * now.duration);
+  };
+
+  // In reverse the video itself stays paused. Then this starts and stops it through onPlay.
+  const togglePlay = () => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (video.paused) void video.play().catch(() => {});
+    else video.pause();
   };
 
   const selectSpeed = (nextSpeed: number) => {
@@ -796,16 +860,59 @@ export function FilePreviewVideo({
     );
   }
 
+  const isPlaying = reversing || !now.paused;
+  const position = `${now.duration > 0 ? (now.time / now.duration) * 100 : 0}%`;
+  const isQuickSpeed = QUICK_VIDEO_SPEEDS.includes(speed);
+  const jumpButton = (seconds: number) => (
+    <Button
+      key={seconds}
+      type="button"
+      variant="ghost"
+      className="h-10 px-0"
+      onClick={() => jump(seconds)}
+    >
+      {seconds < 0 ? "−" : "+"}
+      {Math.abs(seconds)}s
+    </Button>
+  );
+
   return (
-    <div className="relative pt-4">
+    <div
+      className="relative"
+      // Before the browser's own arrow keys, which jump 1% of the video.
+      onKeyDownCapture={(event) => {
+        if (event.key === "ArrowLeft") jump(-10);
+        else if (event.key === "ArrowRight") jump(10);
+        // A focused button answers to the space bar itself, and so do the browser's controls in full screen.
+        else if (
+          event.key === " " &&
+          event.target === videoRef.current &&
+          !isFullScreen
+        )
+          togglePlay();
+        else return;
+        event.preventDefault();
+        event.stopPropagation();
+      }}
+    >
       <video
         ref={videoRef}
         src={url}
-        title={title}
-        className="block max-h-[34rem] w-full bg-black"
-        controls
+        aria-label={title}
+        tabIndex={0}
+        // Leaves room for the controls under a tall video.
+        className="block max-h-[min(34rem,calc(100dvh-21rem))] w-full bg-black -outline-offset-2"
+        controls={isFullScreen}
+        playsInline
         preload="metadata"
+        onClick={isFullScreen ? undefined : togglePlay}
+        onDurationChange={readVideo}
+        onTimeUpdate={readVideo}
+        onVolumeChange={readVideo}
+        onWaiting={readVideo}
+        onPlaying={readVideo}
         onLoadedMetadata={(event) => {
+          readVideo();
           const video = event.currentTarget;
           if (speed > 0 && video.playbackRate !== speed) {
             applyNativeRate(video, speed);
@@ -819,6 +926,7 @@ export function FilePreviewVideo({
           onError();
         }}
         onPlay={(event) => {
+          readVideo();
           if (speed >= 0) return;
           const video = event.currentTarget;
           if (reversing) {
@@ -830,6 +938,7 @@ export function FilePreviewVideo({
           }
         }}
         onPause={() => {
+          readVideo();
           if (enteringReverseRef.current) {
             enteringReverseRef.current = false;
             return;
@@ -837,6 +946,7 @@ export function FilePreviewVideo({
           if (reversing || reverseAnchorRef.current !== null) stopReverse();
         }}
         onSeeking={(event) => {
+          readVideo();
           const current = event.currentTarget.currentTime;
           const selfTarget = lastSelfTargetRef.current;
           if (selfTarget !== null && Math.abs(current - selfTarget) < 0.05) {
@@ -861,71 +971,155 @@ export function FilePreviewVideo({
           }
           setSpeed(nextRate);
         }}
-        // Before the browser's own arrow keys, which jump 1% of the video.
-        onKeyDownCapture={(event) => {
-          if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
-          event.preventDefault();
-          event.stopPropagation();
-          jump(event.key === "ArrowLeft" ? -10 : 10);
-        }}
       />
-      {/* The Video review plugin adds its buttons to this row. */}
       <div
-        data-video-controls=""
-        className="flex flex-wrap items-center gap-1 px-3 pt-2 tabular-nums"
+        className="px-3 pb-3 pt-2 tabular-nums"
+        // A click on a button leaves the keys on the video: space, arrows, and the Video review plugin's.
+        onMouseDown={(event) => {
+          event.preventDefault();
+          videoRef.current?.focus({ preventScroll: true });
+        }}
       >
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          onClick={() => jump(-10)}
-        >
-          −10s
-        </Button>
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          onClick={() => jump(10)}
-        >
-          +10s
-        </Button>
-        <Select
-          value={String(speed)}
-          onValueChange={(value) => selectSpeed(Number(value))}
-        >
-          <SelectTrigger
-            aria-label="Playback speed"
-            className="h-8 w-auto gap-1 border-transparent bg-transparent px-2.5 text-sm font-medium text-foreground shadow-none hover:bg-state-hover"
-          >
-            <span>{formatVideoSpeed(speed)}</span>
-          </SelectTrigger>
-          <SelectContent>
-            {VIDEO_SPEEDS.map((option) => (
-              <SelectItem key={option} value={String(option)}>
-                {formatVideoSpeed(option)}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        {speed < 0 ? (
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            aria-label={
-              reversing ? "Pause reverse playback" : "Play in reverse"
-            }
-            onClick={() => {
-              const video = videoRef.current;
-              if (!video) return;
-              if (reversing) stopReverse();
-              else startReverse(video);
+        {/* The Video review plugin puts its notes on this line. */}
+        <div data-video-timeline="" className="relative isolate">
+          <div
+            role="slider"
+            tabIndex={0}
+            aria-label="Time"
+            aria-valuemin={0}
+            aria-valuemax={Math.floor(now.duration)}
+            aria-valuenow={Math.floor(now.time)}
+            aria-valuetext={formatDuration(Math.floor(now.time))}
+            className="flex h-5 cursor-pointer touch-none items-center"
+            onPointerDown={(event) => {
+              if (event.button !== 0) return;
+              event.currentTarget.setPointerCapture(event.pointerId);
+              scrub(event);
+            }}
+            onPointerMove={(event) => {
+              if (event.currentTarget.hasPointerCapture(event.pointerId))
+                scrub(event);
             }}
           >
-            <Icon name={reversing ? "Pause" : "Play"} aria-hidden />
-          </Button>
-        ) : null}
+            <span className="h-[3px] w-full overflow-hidden rounded-full bg-foreground/20">
+              <span
+                className="block h-full bg-foreground"
+                style={{ width: position }}
+              />
+            </span>
+            <span
+              className="pointer-events-none absolute z-10 size-3.5 -translate-x-1/2 rounded-full bg-white shadow-[0_0_4px_rgb(0_0_0/.6)]"
+              style={{ left: position }}
+            />
+          </div>
+        </div>
+        <div className="flex justify-between text-xs">
+          <span>{formatDuration(Math.floor(now.time))}</span>
+          <span className="text-muted-foreground">
+            {formatDuration(Math.floor(now.duration))}
+          </span>
+        </div>
+        <div className="mx-auto mt-2 flex max-w-xl flex-col gap-3">
+          <div className="grid grid-cols-[repeat(3,1fr)_auto_repeat(3,1fr)] items-center gap-1">
+            {[-10, -5, -1].map(jumpButton)}
+            <Button
+              type="button"
+              variant="secondary"
+              size="icon"
+              aria-label={isPlaying ? "Pause" : "Play"}
+              className={cn(
+                "mx-1 size-12 rounded-full [&_[data-icon-root]]:size-5",
+                // Only a long wait shows.
+                now.waiting && "animate-pulse [animation-delay:500ms]",
+              )}
+              onClick={togglePlay}
+            >
+              <Icon
+                name={isPlaying ? "Pause" : "Play"}
+                className="fill-current"
+                aria-hidden
+              />
+            </Button>
+            {[1, 5, 10].map(jumpButton)}
+          </div>
+          <div
+            role="group"
+            aria-label="Playback speed"
+            className="grid h-9 grid-cols-6 gap-0.5 rounded-lg bg-foreground/5 p-0.5"
+          >
+            {QUICK_VIDEO_SPEEDS.map((option) => (
+              <Button
+                key={option}
+                type="button"
+                variant="ghost"
+                aria-pressed={speed === option}
+                className={cn(
+                  "h-full p-0",
+                  speed === option
+                    ? "bg-state-active"
+                    : "text-muted-foreground",
+                )}
+                onClick={() => selectSpeed(option)}
+              >
+                {formatVideoSpeed(option)}
+              </Button>
+            ))}
+            <Select
+              value={String(speed)}
+              onValueChange={(value) => selectSpeed(Number(value))}
+            >
+              <SelectTrigger
+                aria-label="More speeds"
+                className={cn(
+                  "h-full justify-center gap-1 border-transparent p-0 font-medium shadow-none hover:bg-state-hover",
+                  isQuickSpeed ? "text-muted-foreground" : "bg-state-active",
+                )}
+              >
+                <span>{isQuickSpeed ? "More" : formatVideoSpeed(speed)}</span>
+              </SelectTrigger>
+              <SelectContent
+                onCloseAutoFocus={(event) => {
+                  event.preventDefault();
+                  videoRef.current?.focus({ preventScroll: true });
+                }}
+              >
+                {VIDEO_SPEEDS.map((option) => (
+                  <SelectItem key={option} value={String(option)}>
+                    {formatVideoSpeed(option)}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="flex items-center justify-center gap-2">
+            {/* The Video review plugin puts its buttons here. */}
+            <div
+              data-video-controls=""
+              className="flex flex-1 gap-2 empty:hidden"
+            />
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label={now.muted ? "Turn sound on" : "Turn sound off"}
+              onClick={() => {
+                const video = videoRef.current;
+                if (video) video.muted = !video.muted;
+              }}
+            >
+              <Icon name={now.muted ? "VolumeOff" : "Volume"} aria-hidden />
+            </Button>
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon"
+              aria-label="Full screen"
+              onClick={openFullScreen}
+            >
+              <Icon name="Maximize2" aria-hidden />
+            </Button>
+          </div>
+        </div>
       </div>
     </div>
   );

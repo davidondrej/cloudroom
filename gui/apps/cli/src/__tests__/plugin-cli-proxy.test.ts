@@ -1086,6 +1086,32 @@ describe("runPluginCliCommand", () => {
       ["deploy", "--credential", "opaque-credential", "--format", "json"],
     ]);
     expect(writes).toEqual([]);
+
+    // Tasks renders its own help: a help request passes through untouched and never reads stdin (#5886).
+    const unread = {
+      isTTY: false,
+      [Symbol.asyncIterator]: () => {
+        throw new Error("stdin was read");
+      },
+    };
+    for (const help of ["--help", "-h"]) {
+      const tasksArgv = ["comment", "TST-1", "--body-stdin", "--author-stdin", help];
+      await expect(
+        runPluginCliCommand("http://localhost", "tasks", tasksArgv, { stdout: output, stderr: output }, unread),
+      ).resolves.toBe(0);
+      expect(requests.at(-1)).toEqual(tasksArgv);
+    }
+    const piped = {
+      isTTY: false,
+      async *[Symbol.asyncIterator]() {
+        yield Buffer.from("--help\n");
+      },
+    };
+    await expect(
+      runPluginCliCommand("http://localhost", "tasks", ["comment", "TST-1", "--body-stdin"], { stdout: output, stderr: output }, piped),
+    ).resolves.toBe(0);
+    expect(requests.at(-1)).toEqual(["comment", "TST-1", "--body=--help"]);
+    expect(writes).toEqual([]);
   });
 
   it("outlives the global fetch headers timeout while a plugin command waits on a human", async () => {

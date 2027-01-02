@@ -20,8 +20,10 @@ import {
   assistantRecoveryKind,
   authFailureRestartReason,
   buildClosingPreToolUseGuard,
+  CLAUDE_MISSING_SESSION_CODE,
   collectResultUserUuids,
   createSessionTranslator,
+  isMissingResumedSession,
   logBridgeMessage,
   versionBlocksContextUsage,
 } from "./sdk-message-helpers.js";
@@ -88,6 +90,7 @@ export class ClaudeSessionLifecycle {
   private cancelTurnSetup: (() => void) | null = null;
   private contextUsageBlocksInput = false;
   private interruptedTurn: (() => void) | null = null;
+  private missingSessionDetail: string | undefined;
   private recoveryHintRaisedThisTurn: "authRequired" | "rateLimited" | null =
     null;
   private restartBeforeNextTurn: ClaudeSessionRestart | null = null;
@@ -557,7 +560,11 @@ export class ClaudeSessionLifecycle {
       message,
       this.attachment.permissionEscalation,
     );
-    this.emitTranslated("sdk/message", { message, threadId: this.threadId });
+    this.emitTranslated(
+      "sdk/message",
+      { message, threadId: this.threadId },
+      isMissingResumedSession(message, this.session.resumedSessionId),
+    );
     this.handlePostMessageEffects(message, providerThreadId);
   }
 
@@ -716,15 +723,27 @@ export class ClaudeSessionLifecycle {
   private emitTranslated(
     method: string,
     params: Record<string, unknown>,
+    missingSession = false,
   ): void {
-    const deltas = this.translator.translate(
-      { jsonrpc: "2.0", method, params },
-      { threadId: this.threadId },
-    );
+    const deltas = this.translator
+      .translate({ jsonrpc: "2.0", method, params }, { threadId: this.threadId })
+      .map((delta) =>
+        missingSession && delta.kind === "provider.error"
+          ? {
+              ...delta,
+              errorInfo: {
+                category: "unknown" as const,
+                providerCode: CLAUDE_MISSING_SESSION_CODE,
+                httpStatusCode: null,
+              },
+            }
+          : delta,
+      );
     this.sendDeltas(deltas);
 
     for (const delta of deltas) {
       if (delta.kind === "provider.error" && delta.willRetry !== true) {
+        if (missingSession) this.missingSessionDetail = delta.detail;
         const category = delta.errorInfo?.category;
         if (category === "connection-failed") {
           this.scheduleRestart({
@@ -793,8 +812,13 @@ export class ClaudeSessionLifecycle {
       }
       return;
     }
-    this.emitSessionError(
-      error instanceof Error ? error.message : String(error),
-    );
+    const message = error instanceof Error ? error.message : String(error);
+    // The SDK throws the same refusal again on exit, after the failed turn was delivered.
+    if (
+      this.missingSessionDetail &&
+      message.split("\n", 1)[0] === `Claude Code returned an error result: ${this.missingSessionDetail}` &&
+      !this.translator.hasOpenTurn(this.threadId)
+    ) return;
+    this.emitSessionError(message);
   }
 }

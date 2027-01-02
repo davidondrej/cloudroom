@@ -200,6 +200,8 @@ export interface ExpandableTimelineRowProps {
   title: TimelineTitle;
   titleContent?: ReactNode;
   collapsedPreview?: ReactNode;
+  /** Follows the title while the row is closed. */
+  collapsedHint?: ReactNode;
   expandable?: boolean;
   horizontalPadding?: TimelineRowHorizontalPadding;
   leadingIcon?: IconName;
@@ -214,7 +216,7 @@ export interface ExpandableTimelineRowProps {
 }
 
 export const ExpandableTimelineRow = memo(function ExpandableTimelineRowImpl({
-  autoExpanded = false, collapsedPreview, expandable = true, forceExpanded = false, headerClassName,
+  autoExpanded = false, collapsedPreview, collapsedHint, expandable = true, forceExpanded = false, headerClassName,
   horizontalPadding = "default", leadingIcon, leadingIconFallback, leadingIconUrl, leadingIconStyle,
   leadingIconClassName, onTitleAction, renderBody, reasoningExpansionKey, resolveSegmentLinkHref,
   summaryClassName, terminalAutoExpanded = false, title, titleContent,
@@ -246,6 +248,9 @@ export const ExpandableTimelineRow = memo(function ExpandableTimelineRowImpl({
       ? "text-subtle-foreground transition-colors hover:text-muted-foreground focus-visible:text-muted-foreground"
       : getCollapsibleHeaderToneClass(expanded);
 
+  const hint = expanded ? null : collapsedHint;
+  const titleView = titleContent ?? <TimelineTitleView title={title} onTitleAction={onTitleAction} resolveSegmentLinkHref={resolveSegmentLinkHref} />;
+
   return (
     <ExpandablePanel
       isExpanded={expanded}
@@ -272,7 +277,8 @@ export const ExpandableTimelineRow = memo(function ExpandableTimelineRowImpl({
       summaryContent={
         <span className={cn("inline-flex min-w-0 max-w-full items-center gap-1.5", summaryClassName)}>
           <TimelineLeadingIcon icon={leadingIcon} fallback={leadingIconFallback} iconUrl={leadingIconUrl} style={leadingIconStyle} className={leadingIconClassName} />
-          {titleContent ?? <TimelineTitleView title={title} onTitleAction={onTitleAction} resolveSegmentLinkHref={resolveSegmentLinkHref} />}
+          {hint ? <span className="inline-flex shrink-0">{titleView}</span> : titleView}
+          {hint}
         </span>
       }
       summaryContentClassName={TIMELINE_ROW_HEADER_CONTENT_CLASS_NAME}

@@ -84,7 +84,10 @@ import {
   type CodexBridgeState,
 } from "./session-state.js";
 
-type RoomThreadResumeParams = ThreadResumeParams & { excludeTurns: boolean };
+type RoomThreadResumeParams = ThreadResumeParams & {
+  excludeTurns: boolean;
+  runtimeWorkspaceRoots: string[];
+};
 
 // Product contract: Codex derives its user agent from clientInfo.name ("bb").
 const CODEX_INITIALIZE_PARAMS = {
@@ -585,6 +588,8 @@ function buildThreadOpenRpc(args: {
       params: {
         threadId: construct.request.providerThreadId,
         excludeTurns: true,
+        // Else Codex makes the folders saved in the chat file writable, and that file can come from a Cloud sandbox.
+        runtimeWorkspaceRoots: [construct.cwd],
         ...shared,
       },
       gitWritableRoots: workspace.gitWritableRoots,

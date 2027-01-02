@@ -66,6 +66,8 @@ export interface PluginListItem {
   updateState: PluginUpdateState;
   /** Last install, update, on/off, or settings change by the user. 0 when the server doesn't say. */
   changedAt: number;
+  /** Whether it ever ran on this computer. Only known for Director. */
+  ranBefore?: boolean;
 }
 
 export interface PluginListResult {
@@ -125,6 +127,7 @@ export function toPluginListItem(plugin: InstalledPlugin): PluginListItem {
     publisherLabel: plugin.publisherLabel,
     sourceDisplay: plugin.sourceDisplay,
     changedAt: plugin.changedAt ?? 0,
+    ranBefore: plugin.ranBefore,
     updateState: {
       outcome: state.outcome ?? null,
       detail: state.detail ?? null,

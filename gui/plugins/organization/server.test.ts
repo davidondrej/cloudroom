@@ -115,6 +115,42 @@ it("asks the website for invites as an app that shows who runs each team, and ke
   }
 });
 
+it("asks again at once after a refresh that lands while a poll is running, and drops that poll's older answer (#5872)", async () => {
+  const answer = (orgId: string) => ({ org: null, invites: [{ orgId, name: "Acme", admins: ["a@acme.test"] }], mine: [], taken: [], recheck_ms: 60_000 });
+  let first!: (value: unknown) => void, polls = 0;
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "organization",
+    sdk: { cloudroom: { org: async () => (polls++ ? answer("new") : new Promise((resolve) => { first = resolve; })) } },
+  });
+  await organization(bb);
+  const poll = harness.runService("poll");
+  try {
+    await vi.waitFor(() => expect(polls).toBe(1));
+    await harness.callRpc("refresh", {});
+    first(answer("old"));
+    await vi.waitFor(() => expect(harness.realtimeSignals).toHaveLength(1));
+    expect(await harness.callRpc("state", {})).toMatchObject({ state: { invites: [{ orgId: "new" }] } });
+    expect(polls).toBe(2);
+  } finally {
+    poll.controller.abort();
+    await poll.done;
+  }
+});
+
+it("stops at once when it is stopped while a poll is running", async () => {
+  let answer!: (value: unknown) => void;
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "organization",
+    sdk: { cloudroom: { org: () => new Promise((resolve) => { answer = resolve; }) } },
+  });
+  await organization(bb);
+  const poll = harness.runService("poll");
+  await vi.waitFor(() => expect(answer).toBeTypeOf("function"));
+  poll.controller.abort();
+  answer({ org: null, invites: [], mine: [], taken: [], recheck_ms: 60_000 });
+  await poll.done;
+});
+
 it("never offers an invite without its admins: one saved by an older app, or sent by an older website (security fix)", async () => {
   // Saved by an app from before the fix: the team's name alone.
   const old = { account: "acct", org: null, invites: [{ orgId: "o1", name: "Acme" }], mine: [], taken: [], recheck_ms: 60_000 };

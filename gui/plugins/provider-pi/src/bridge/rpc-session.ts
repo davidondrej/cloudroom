@@ -47,6 +47,9 @@ export {
 
 const EXTENSION_CHANNEL_TIMEOUT_MS = 30_000;
 const MANUAL_COMPACTION_TIMEOUT_MS = 10 * 60_000;
+/** How long routine compaction pauses after the same compaction error twice in a row (#5151). */
+const COMPACTION_HOLD_MS = 10 * 60_000;
+const freshCompaction = () => ({ started: false, error: "", count: 0, heldUntil: 0 });
 
 interface PendingChannelCall {
   readonly finish: (value: unknown) => void;
@@ -204,6 +207,7 @@ export class PiRpcSession {
   private pendingPostCompactTokens: number | null = null;
   private observedModel: PiRpcSessionState["model"] | undefined;
   private registeredLocalProviders: string | undefined;
+  private compaction = freshCompaction();
 
   constructor(
     private readonly options: PiRpcSessionOptions,
@@ -480,6 +484,7 @@ export class PiRpcSession {
     try {
       const spawnArgs = buildSessionSpawnArgs(this.options, staged.promptArgs);
       this.extensionReady = makeDeferred();
+      this.compaction = freshCompaction();
 
       const localProvidersEnv =
         this.options.localProvidersEnv ?? (await buildPiLocalProvidersEnv());
@@ -505,6 +510,7 @@ export class PiRpcSession {
             child === this.attempts.active &&
             typeof event["type"] === "string"
           ) {
+            this.trackCompaction(child, event as PiRpcEvent);
             this.sequencer.acceptStdoutEvent(event as PiRpcEvent);
           }
         },
@@ -686,6 +692,34 @@ export class PiRpcSession {
         if (event["willRetry"] !== true) this.isProcessing = false;
         break;
     }
+  }
+
+  /** Pi retries a failing routine compaction on every turn (#5151). After the same error twice in a row, the
+   *  extension skips threshold compaction for a while. Overflow and /compact always run. Pi also ends a cut-off
+   *  reply's second retry with an error but no compaction_start; that, and an aborted one, count for nothing. */
+  private trackCompaction(child: PiRpcChild, event: PiRpcEvent): void {
+    const state = this.compaction;
+    if (event.type === "compaction_start") state.started = true;
+    if (event.type !== "compaction_end") return;
+    const started = state.started;
+    state.started = false;
+    if (!started || event["aborted"] === true) return;
+    const message = event["errorMessage"];
+    if (typeof message !== "string") {
+      if (state.heldUntil > 0) child.sendChannel({ kind: "compaction-hold", until: 0 });
+      this.compaction = freshCompaction();
+      return;
+    }
+    // A pause keeps its deadline; once it ends, the streak starts over. A failed /compact only ends a streak.
+    if (Date.now() < state.heldUntil) return;
+    const error = message.replace(/^(Auto-compaction|Context overflow recovery) failed: /, "");
+    const count = state.heldUntil === 0 && error === state.error ? state.count + 1 : 1;
+    const next = (this.compaction = freshCompaction());
+    if (event["reason"] === "manual") return;
+    Object.assign(next, { error, count });
+    if (count < 2) return;
+    next.heldUntil = Date.now() + COMPACTION_HOLD_MS;
+    child.sendChannel({ kind: "compaction-hold", until: next.heldUntil });
   }
 
   private async fetchCurrentLeaf(timeoutMs: number): Promise<void> {

@@ -172,6 +172,7 @@ export interface FollowUpPromptBoxProps {
   cloudShortcutModels?: readonly string[] | undefined;
   permission: ExecutionPermissionConfig;
   executionReadOnly?: boolean;
+  hideExecutionControls?: boolean;
   permissionReadOnly?: boolean;
   permissionInToolbar?: boolean;
   typeahead: TypeaheadConfig;
@@ -251,6 +252,7 @@ function FollowUpPromptBoxWithComposer({
   cloudShortcutModels,
   permission,
   executionReadOnly,
+  hideExecutionControls = false,
   permissionReadOnly,
   permissionInToolbar = false,
   typeahead,
@@ -634,7 +636,9 @@ function FollowUpPromptBoxWithComposer({
   const modifierSubmitHint = (action: "queue" | "steer"): string =>
     onModifierSubmit ? `, ${modifierSubmitShortcutLabel()} to ${action}` : "";
   const executionControlsDisabled =
-    (executionReadOnly ?? false) || hasPendingInteraction;
+    (executionReadOnly ?? false) ||
+    hideExecutionControls ||
+    hasPendingInteraction;
   const executionCommandsEnabled =
     !execution.disabled &&
     !executionControlsDisabled &&
@@ -686,7 +690,12 @@ function FollowUpPromptBoxWithComposer({
   const footerStart = useMemo(
     () => (
       <>
-        <ExecutionControls {...execution} disabled={execution.disabled || executionControlsDisabled} />
+        {hideExecutionControls ? null : (
+          <ExecutionControls
+            {...execution}
+            disabled={execution.disabled || executionControlsDisabled}
+          />
+        )}
         {permissionInToolbar ? (
           <div className="ml-auto flex shrink-0 items-center">
             {permissionControl}
@@ -694,7 +703,13 @@ function FollowUpPromptBoxWithComposer({
         ) : null}
       </>
     ),
-    [execution, executionControlsDisabled, permissionControl, permissionInToolbar],
+    [
+      execution,
+      executionControlsDisabled,
+      hideExecutionControls,
+      permissionControl,
+      permissionInToolbar,
+    ],
   );
   const fastModeCommand = useMemo(
     () =>

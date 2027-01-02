@@ -55,6 +55,7 @@ import { settleDanglingBackgroundTasksForStoppedThreadInTransaction } from "../t
 import { NotificationBuffer } from "../lib/notification-buffer.js";
 import { requireHostDataDir, saveChatFileCopyForThread } from "../threads/thread-storage.js";
 import { cloudroom } from "./commands.js";
+import { byGuest } from "./cloud-threads.js";
 import { CloudroomError, RECORD_VALUES, values, type CloudroomClient } from "./client.js";
 import { clonePlace, projectRepository, remoteKey, retry, SKIPPED } from "./project-copy.js";
 import { sessionNotFound, telemetryErrorCode } from "./protocol.js";
@@ -62,7 +63,7 @@ import { SandboxBusyError, sandboxThread } from "./sandboxes.js";
 import { scrub } from "./setup-telemetry.js";
 import { claudeTranscriptThrough, cloudForkPoint, FORK_HARNESSES, isFiles, localCheckpoint, sourceCode } from "./fork.js";
 import { assertTeleportAllowed } from "./teleport.js";
-import { binding, localTeleports, teleportProgress } from "./store.js";
+import { binding, localTeleports, teleportProgress, type Binding } from "./store.js";
 
 type Harness = "codex" | "pi" | "uncensored" | "cloudroom-agent" | "claude-code" | "acp-cursor" | "acp-opencode" | "acp-antigravity" | "acp-grok";
 const VM_SESSIONS: Record<Harness, string> = {
@@ -316,6 +317,8 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
     else if (harness === "acp-opencode") await importOpenCode(deps, threadId, environment, nativeId, session);
     else await installNative(harness, nativeId, vmPath, session, environment.path);
     const local = { branch: await git(environment.path, ["branch", "--show-current"]), head: await git(environment.path, ["rev-parse", "HEAD"]) };
+    // Before the save below, which also stops the move when the account changed while the website answered this.
+    const hold = await teammateHold(deps, saved);
     // Saved before the switch: a failed save on the website, or an app quit right after, is sent again (#3640, #5304).
     if (account && !await cloudroom(deps).sync.willMoveToLocal(threadId, saved.sessionId, account))
       throw new ApiError(409, "teleport_unavailable", "This computer could not save the move, or the Cloudroom account changed. Try again.");
@@ -332,12 +335,15 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
         { db: tx, hub, logger: deps.logger },
         { threadId },
       );
-      for (const message of queued)
+      for (const message of queued) {
+        const guest = byGuest(message.id);
+        const held = guest ? TEAMMATE_WROTE : hold;
         createQueuedThreadMessageInTransaction(tx, {
-          threadId, content: message.content, model: message.model, reasoningLevel: message.reasoningLevel,
+          threadId, guest, content: message.content, model: message.model, reasoningLevel: message.reasoningLevel,
           permissionMode: message.permissionMode, serviceTier: message.serviceTier,
-          waitingOn: null, sendAt: null, payload: { kind: "inline" }, systemNotice: null,
+          waitingOn: null, sendAt: null, payload: { kind: "inline" }, systemNotice: null, ...(held ? { failureReason: held } : {}),
         });
+      }
       tx.delete(cloudroomCommands).where(eq(cloudroomCommands.threadId, threadId)).run();
       tx.delete(cloudroomThreads).where(eq(cloudroomThreads.threadId, threadId)).run();
       tx.delete(threadPluginMetadata).where(and(eq(threadPluginMetadata.threadId, threadId), inArray(threadPluginMetadata.pluginId, ["cloudroom.teleport", "cloudroom.project-copy"]))).run();
@@ -369,6 +375,23 @@ async function run(deps: AppDeps, threadId: string, step: (value: TeleportLocalS
   await client.close(saved.sessionId, randomUUID(), frozen?.id).catch((error: unknown) =>
     deps.logger.warn({ threadId, error }, "Cloud session did not close after Teleport to Local"));
   return { conflicts: kept.length };
+}
+
+const TEAMMATE_WROTE = "A teammate wrote this in Cloud. It runs on this computer only if you click Send now.";
+const TEAMMATE_STEERS = "A teammate could steer this thread in Cloud, so this waits for you. Check it, then click Send now.";
+const TEAMMATE_UNCHECKED = "Cloudroom couldn't confirm that no teammate could steer this thread in Cloud, so this waits for you. Check it, then click Send now.";
+
+/** Why a message Cloud queued waits for the user's Send now once the thread is Local (its `failureReason`), or null to
+ *  run as before (docs/scopes/organizations.md#multiplayer-threads). A teammate's own (web/lib/org-guests.ts `say`)
+ *  always waits. In a thread a teammate may steer, every one waits: its agent has root in its sandbox, so its Core can
+ *  make up any queued message or edit, also one that reads as the user's (docs/scopes/security.md). So does each one of a
+ *  sandbox the website can't answer for. Asked once Core's freeze holds, when no teammate can queue anything, and fresh,
+ *  so a lost signal (`recheckReach`) leaves no older answer. An owner's unlock ends the mark, so it counts as none. A
+ *  thread without a sandbox (a VM's) has no teammates. */
+async function teammateHold(deps: AppDeps, saved: Binding): Promise<string | null> {
+  const sandbox = sandboxThread(saved.coreUrl);
+  const reach = sandbox ? await cloudroom(deps).sandboxes.sandboxReach(sandbox, true, false).catch(() => undefined) : null;
+  return reach === undefined ? TEAMMATE_UNCHECKED : reach?.guest ? TEAMMATE_STEERS : null;
 }
 
 const WORKTREE_SETUP_TIMEOUT_MS = 20 * 60_000;

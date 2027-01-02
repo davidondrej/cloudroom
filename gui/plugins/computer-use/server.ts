@@ -206,6 +206,21 @@ function withoutBlockedTools(text: string): string {
     .join("\n");
 }
 
+// Cua ends its description with a JSON schema. Don't offer the fallback holdToApp refuses.
+function withoutForegroundFallback(text: string): string {
+  const header = /^input_schema:\r?\n/m.exec(text);
+  if (!header) return text;
+  const start = header.index + header[0].length;
+  try {
+    const schema = JSON.parse(text.slice(start));
+    if (!schema?.properties?.foreground_fallback) return text;
+    delete schema.properties.foreground_fallback;
+    return `${text.slice(0, start)}${JSON.stringify(schema, null, 2)}\n`;
+  } catch {
+    return text;
+  }
+}
+
 // Cloudroom starts Cua Driver without --grant existing-profile, so it refuses the user's own browser profile (#1555).
 function consentHint(platform: string) {
   return `Cloudroom doesn't let Cua Driver attach to the user's own browser profile. Use browser-harness, or open a new tab in the existing browser window (${newTabShortcut(platform)} / File > New Tab). Don't launch a separate browser instance unless the user asks.`;
@@ -1008,6 +1023,7 @@ export default async function computerUsePlugin(room: RoomPluginApi) {
               ),
             );
           });
+        if (tool === "run_steps") return { exitCode: 0, stdout: withoutForegroundFallback(text) };
         return { exitCode: 0, stdout: tool ? text : withoutBlockedTools(text) };
       }
       case "call":

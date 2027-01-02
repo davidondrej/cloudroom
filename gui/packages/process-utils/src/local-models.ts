@@ -734,18 +734,30 @@ export function findDetectedStarterModel(
   return matches.find((m) => m.engine === "llamacpp") ?? matches[0];
 }
 
-/**
- * LM Studio's models folder, found the way `lms import` finds it: the home in
- * ~/.lmstudio-home-pointer, else ~/.cache/lm-studio, else ~/.lmstudio; then that home's
- * `downloadsFolder` setting, else its `models` folder.
- */
-function lmStudioModelsDir(): string {
+/** Resolve LM Studio's home the same way as `lms import`. */
+function lmStudioHome(): string {
   let home = join(homedir(), ".lmstudio");
   try {
     home = readFileSync(join(homedir(), ".lmstudio-home-pointer"), "utf8").trim() || home;
   } catch {
     if (existsSync(join(homedir(), ".cache", "lm-studio"))) home = join(homedir(), ".cache", "lm-studio");
   }
+  return home;
+}
+
+function lmStudioOrigin(): string {
+  try {
+    const config = join(lmStudioHome(), ".internal", "http-server-config.json");
+    const { port } = JSON.parse(readFileSync(config, "utf8")) as { port?: unknown };
+    if (typeof port === "number" && Number.isInteger(port) && port > 0 && port <= 65535) {
+      return `http://127.0.0.1:${port}`;
+    }
+  } catch {}
+  return "http://127.0.0.1:1234";
+}
+
+function lmStudioModelsDir(): string {
+  const home = lmStudioHome();
   try {
     const settings = JSON.parse(readFileSync(join(home, "settings.json"), "utf8")) as {
       downloadsFolder?: unknown;
@@ -1602,7 +1614,7 @@ async function probeLmStudioRaw(timeoutMs: number): Promise<{
   baseUrl: string;
   entries: ProbedLmStudioModel[];
 }> {
-  const origin = "http://127.0.0.1:1234";
+  const origin = lmStudioOrigin();
   const baseUrl = `${origin}/v1`;
   interface LmStudioEntry {
     key?: string;
@@ -1824,7 +1836,7 @@ export async function detectLocalInference(options?: {
     probeOpenAiLocal("http://127.0.0.1:8080", "llamacpp", "llamacpp", timeoutMs),
     probeOpenAiLocal("http://127.0.0.1:8000", "vllm", "local", timeoutMs),
   ]);
-  // Only run `lms runtime ls` when LM Studio is already listening on 1234 — running `lms`
+  // Only run `lms runtime ls` when LM Studio is already listening — running `lms`
   // while LM Studio is closed silently wakes up LM Studio's background service.
   const lmStudioRuntimes = lmstudioRaw.running
     ? await probeLmStudioRuntimes(lmsCli, timeoutMs)
@@ -2214,6 +2226,9 @@ export async function ensureLocalEngineForModel(
   if (!engine) return null;
   const started = await startLocalEngine(engine, signal);
   if (!started) {
+    if (engine === "lmstudio") {
+      throw new Error(`Could not start LM Studio. Check that its server is running at ${lmStudioOrigin()}.`);
+    }
     throw new Error(`Could not start ${ENGINE_DISPLAY_NAMES[engine]}.`);
   }
   // Only probe llama.cpp on explicit selection. Sending must stay stoppable while the model loads.
@@ -2280,7 +2295,8 @@ async function startLocalEngineUncached(
       : "Ollama did not respond within 30 seconds. Wait for it to start and try again.");
   }
   if (engine === "lmstudio") {
-    if (await waitForUrlOk("http://127.0.0.1:1234/v1/models", 500, signal)) return true;
+    const url = `${lmStudioOrigin()}/v1/models`;
+    if (await waitForUrlOk(url, 500, signal)) return true;
     await clearLmStudioUnusable();
     const lms = findLmsBinary();
     if (!lms) throw new Error("LM Studio CLI (lms) is not installed.");
@@ -2289,7 +2305,7 @@ async function startLocalEngineUncached(
       timeout: 15_000,
       windowsHide: true,
     });
-    return waitForUrlOk("http://127.0.0.1:1234/v1/models", 8_000, signal);
+    return waitForUrlOk(url, 8_000, signal);
   }
   if (await waitForUrlOk(`http://127.0.0.1:${LLAMACPP_PORT}/v1/models`, 500, signal)) return true;
   if (!hasManagedGgufFiles() && (await waitForUrlOk("http://127.0.0.1:8080/v1/models", 300, signal))) return true;
@@ -2990,7 +3006,7 @@ async function assertLmStudioCanLoad(
 ): Promise<void> {
   let response: Response;
   try {
-    response = await fetch("http://127.0.0.1:1234/v1/chat/completions", {
+    response = await fetch(`${lmStudioOrigin()}/v1/chat/completions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({

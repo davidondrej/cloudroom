@@ -341,7 +341,7 @@ async function cloudThreadAgent(
 
 async function withCloudAgents(threads: Sdk["threads"], result: unknown) {
   const { automations = [] } = result as {
-    automations?: (Pick<CloudAutomation, "kind" | "thread_id" | "agent" | "agents"> & {
+    automations?: (Pick<CloudAutomation, "kind" | "thread_id" | "session_id" | "session_thread_id" | "agent" | "agents"> & {
       thread_agent?: CloudAutomation["agent"];
       project_id?: string | null;
     })[];
@@ -359,9 +359,12 @@ async function withCloudAgents(threads: Sdk["threads"], result: unknown) {
         });
         // A project loop's home is its project (no thread hosts it).
         const home = automation.thread_id.startsWith("proj_") ? automation.thread_id : null;
+        // A shared child's loop is filed under its parent. Until the child syncs, only the project is known.
+        const threadId = automation.session_thread_id ?? automation.thread_id;
+        const unsyncedChild = !automation.session_thread_id && automation.session_id?.startsWith("cr_child_");
         const thread = home
           ? null
-          : await threads.get({ threadId: automation.thread_id }).catch(() => null);
+          : await threads.get({ threadId }).catch(() => null);
         return {
           ...automation,
           project_id:
@@ -375,7 +378,7 @@ async function withCloudAgents(threads: Sdk["threads"], result: unknown) {
             : {}),
           agent: (automation.agent ?? automation.thread_agent)
             ? summary((automation.agent ?? automation.thread_agent)!)
-            : thread
+            : thread && !unsyncedChild
               ? await cloudThreadAgent(threads, thread)
               : null,
         };

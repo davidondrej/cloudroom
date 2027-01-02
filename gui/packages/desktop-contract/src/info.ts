@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { RoomDesktopBrowserApi } from "./browser.js";
+import type { RoomDesktopTalkBarApi } from "./talk-bar.js";
 import { roomDesktopVersionFeedPlatformSchema } from "./version-feed.js";
 import type { AppCommandId, AppShortcutInput } from "@cloudroom/domain";
 
@@ -90,6 +91,8 @@ export const roomDesktopWindowStateSchema = z
   .object({
     isFullScreen: z.boolean(),
     isFocused: z.boolean().optional(),
+    /** Minimized, or hidden with its app. Not set while it's only behind other windows. */
+    isHidden: z.boolean().optional(),
   })
   .strict();
 export type RoomDesktopWindowState = z.infer<typeof roomDesktopWindowStateSchema>;
@@ -113,6 +116,7 @@ export type RoomDesktopCloseWindowRequestHandler = () => boolean;
 
 export interface RoomDesktopApi extends RoomDesktopInfo {
   browser: RoomDesktopBrowserApi;
+  talkBar?: RoomDesktopTalkBarApi;
   checkForUpdates(): Promise<RoomDesktopInfo>;
   getInfo(): Promise<RoomDesktopInfo>;
   getWindowState?(): Promise<RoomDesktopWindowState>;

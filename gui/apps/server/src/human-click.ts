@@ -555,7 +555,7 @@ export function installHumanClick(
       !verifier.enabled ||
       approved.has(context.req.raw) ||
       verifier.verify(header, method, path) ||
-      // A signed-in phone or other Mac may change Mac/Thread access, manage the VPS, answer an app-only card (GPU) or its team's setup script, share or copy its team's API keys, or give a sandbox more memory, CPUs or disk, nothing else.
+      // A signed-in phone or other Mac may change Mac/Thread access, manage the VPS, answer an app-only card (GPU) or its team's setup script, edit that script as an admin, share or copy its team's API keys, or give a sandbox more memory, CPUs or disk, nothing else.
       // The relay runs in this process; a machine on the relay is not a person.
       ((action === "mac-access" ||
         action === "thread-access" ||
@@ -563,6 +563,7 @@ export function installHumanClick(
         action === "interaction-respond" ||
         action === "resize-offer" ||
         action === "team-script" ||
+        action === "team-setup" ||
         action === "team-skill-add" ||
         action === "team-key") &&
         getGateAuthKind(context) === "session" &&
@@ -577,6 +578,7 @@ export function installHumanClick(
       action === "interaction-respond" ||
       action === "resize-offer" ||
       action === "team-script" ||
+      action === "team-setup" ||
       action === "team-skill-add" ||
       action === "team-key"
     )

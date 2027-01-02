@@ -75,6 +75,7 @@ import { z } from "zod";
 import {
   appDataDir,
   assertPathExists,
+  resolveCorePath,
   resolveDataDirFromEnv,
   resolveDesktopBridgePath,
   resolveDesktopIconPath,
@@ -120,6 +121,7 @@ import {
   DEFAULT_APPLICATION_MENU_ACCELERATORS,
   resolveApplicationMenuAccelerators,
 } from "./desktop-menu-shortcuts.js";
+import { createTalkBar, type TalkBar } from "./talk-bar.js";
 import {
   clearOwnedRuntimePidFile,
   reapStaleOwnedRuntime,
@@ -450,6 +452,9 @@ let desktopBrowserBrokerClient: ReturnType<
   typeof createDesktopBrowserBrokerClient
 > | null = null;
 let currentAppKeybindings: AppKeybindings = [];
+let talkBar: TalkBar | null = null;
+/** The app window the user was in last. */
+let lastApplicationWindow: BrowserWindow | null = null;
 let currentLiteMode = false;
 let currentApplicationMenuAccelerators = DEFAULT_APPLICATION_MENU_ACCELERATORS;
 let desktopUpdateService: DesktopUpdateService | null = null;
@@ -757,11 +762,17 @@ function sendDesktopInfoChanged(): void {
 }
 
 function getDesktopWindowState(
-  browserWindow: Pick<BrowserWindow, "isFullScreen" | "isFocused"> | null,
+  browserWindow: Pick<
+    BrowserWindow,
+    "isFullScreen" | "isFocused" | "isMinimized" | "isVisible"
+  > | null,
 ): RoomDesktopWindowState {
   return {
     isFullScreen: browserWindow?.isFullScreen() ?? false,
     isFocused: browserWindow?.isFocused() ?? true,
+    isHidden:
+      browserWindow !== null &&
+      (browserWindow.isMinimized() || !browserWindow.isVisible()),
   };
 }
 
@@ -1295,6 +1306,10 @@ async function refreshSystemConfig(
       currentAppKeybindings,
     );
     refreshApplicationMenu();
+    talkBar?.setShortcut(
+      currentAppKeybindings.find(({ command }) => command === "talkBar.open")
+        ?.shortcut ?? null,
+    );
   } catch (error) {
     if (token !== systemConfigRefreshToken) {
       return;
@@ -1495,11 +1510,16 @@ function registerApplicationWindow(browserWindow: DesktopBrowserWindow): void {
     sendDesktopWindowStateChanged(browserWindow);
   });
   (browserWindow as BrowserWindow).on("focus", () => {
+    lastApplicationWindow = browserWindow as BrowserWindow;
     sendDesktopWindowStateChanged(browserWindow);
   });
   (browserWindow as BrowserWindow).on("blur", () => {
     sendDesktopWindowStateChanged(browserWindow);
   });
+  for (const change of ["minimize", "hide"] as const)
+    (browserWindow as BrowserWindow).on(change as "hide", () =>
+      sendDesktopWindowStateChanged(browserWindow),
+    );
   (browserWindow as BrowserWindow).on("will-move", () => {
     const bounds = browserWindow.getBounds();
     const cursor = screen.getCursorScreenPoint();
@@ -1517,7 +1537,41 @@ function registerApplicationWindow(browserWindow: DesktopBrowserWindow): void {
     desktopBrowserBroker?.releaseWindow(webContentsId);
     applicationWindowWebContentsIds.delete(webContentsId);
     activeVoiceWebContentsIds.delete(webContentsId);
+    if (lastApplicationWindow === browserWindow) lastApplicationWindow = null;
+    if (applicationWindowWebContentsIds.size === 0) talkBar?.rest();
   });
+  talkBar?.warm();
+}
+
+const TALK_BAR_WINDOW_MS = 15_000;
+/** The app window that records and sends for the talk bar, loaded and ready to hear from it. */
+async function getTalkBarWindow(): Promise<BrowserWindow | null> {
+  const appWindow =
+    lastApplicationWindow ??
+    getFocusedApplicationWindow() ??
+    // Returns once its page has loaded, which can hang. The next press finds the window.
+    (await new Promise<BrowserWindow | null>((resolve, reject) => {
+      const timer = setTimeout(resolve, TALK_BAR_WINDOW_MS, null);
+      createApplicationWindow({ initialUrl: currentWindowUrl, stateKey: null })
+        .then((created) => resolve(created as BrowserWindow | null), reject)
+        .finally(() => clearTimeout(timer));
+    }));
+  if (appWindow?.webContents.isLoadingMainFrame()) {
+    const { webContents } = appWindow;
+    const isReady = await new Promise<boolean>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        webContents.off("did-stop-loading", done);
+        if (!appWindow.isDestroyed()) appWindow.off("closed", done);
+        resolve(!appWindow.isDestroyed() && !webContents.isLoadingMainFrame());
+      };
+      const timer = setTimeout(done, TALK_BAR_WINDOW_MS);
+      webContents.once("did-stop-loading", done);
+      appWindow.once("closed", done);
+    });
+    if (!isReady) return null;
+  }
+  return appWindow;
 }
 
 /** "unverified": a program on this computer's port could not prove it is this user's Cloudroom, so it was not attached. */
@@ -2452,6 +2506,7 @@ function handleBeforeQuit(event: Event): void {
 
 async function finishQuit(): Promise<void> {
   try {
+    talkBar?.setShortcut(null);
     desktopBrowserBrokerClient?.stop();
     desktopBrowserBroker?.dispose();
     stopSystemConfigSync();
@@ -3526,7 +3581,8 @@ async function runDesktopApp(): Promise<void> {
           return;
         }
         const lastWindow = BrowserWindow.getAllWindows().every(
-          (other) => other === browserWindow || other.isDestroyed(),
+          (other) =>
+            other === browserWindow || other.isDestroyed() || talkBar?.owns(other) === true,
         );
         if (quitting || !lastWindow) return;
         const retry = () => {
@@ -3988,6 +4044,15 @@ async function runDesktopApp(): Promise<void> {
   });
   app.once("will-quit", () => recordingAppDetector?.stop());
   registerDesktopUpdateIpc();
+  talkBar = createTalkBar({
+    preloadPath: join(paths.appPath, "dist", "talk-bar-preload.cjs"),
+    helperPath: () => resolveCorePath({ paths }),
+    getAppWindow: getTalkBarWindow,
+    isRecordingElsewhere: ({ webContents }) =>
+      [...activeVoiceWebContentsIds].some((id) => id !== webContents.id),
+    isAppSender: isPrivilegedAppSender,
+    log: writeDesktopLog,
+  });
   startDesktopVitals((vitals) => {
     desktopVitals = vitals;
     sendDesktopInfoChanged();

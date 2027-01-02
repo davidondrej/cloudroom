@@ -93,6 +93,7 @@ interface ClientTurnRequestedEventArgs {
   retryOf?: TurnRequestRetryMarker;
   /** The queued row's ID when the queue delivered this request. */
   queueDelivered?: string;
+  guest?: boolean;
   environmentId: string | null;
   execution: ResolvedThreadExecutionOptions;
   initiator: ThreadTurnInitiator;
@@ -240,6 +241,7 @@ function buildClientTurnRequestedEventData(
     ...(args.queueDelivered
       ? { queueDelivered: true, queuedMessageId: args.queueDelivered }
       : {}),
+    ...(args.guest ? { guest: true } : {}),
     senderThreadId: args.senderThreadId,
     ...appSurfaceField(),
     ...(args.systemMessageKind !== undefined

@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
 import {
+  glob,
   mkdir,
   mkdtemp,
   readFile,
@@ -280,13 +281,33 @@ async function compilePluginCss(
   });
   const tokens = new Set(ownScanner.scan());
 
+  const usedFiles = new Set<string>();
+  // A parent .gitignore can hide the entire plugin from Tailwind.
+  if (ownScanner.files.length === 0) {
+    const pattern = "**/*.{js,jsx,ts,tsx,mjs,cjs,mts,cts,html}";
+    // Glob exclusions interpret brackets in the plugin path as wildcards.
+    const skipped = new Set(["dist", "node_modules", ".bundled-runtime"]);
+    for await (const entry of glob(pattern, {
+      cwd: rootDir,
+      withFileTypes: true,
+      exclude: (entry) => skipped.has(entry.name),
+    })) {
+      if (entry.isFile()) usedFiles.add(join(entry.parentPath, entry.name));
+    }
+  }
+
   if (depSources.length > 0) {
     const depFiles = await Promise.all(
       new Scanner({ sources: depSources }).files.map((f) => realpath(f)),
     );
-    const usedFiles = [...new Set(depFiles.filter((f) => bundledFiles.has(f)))];
+    for (const file of depFiles) {
+      if (bundledFiles.has(file)) usedFiles.add(file);
+    }
+  }
+
+  if (usedFiles.size > 0) {
     const payloads = await Promise.all(
-      usedFiles.map(async (f) => ({
+      [...usedFiles].map(async (f) => ({
         content: await readFile(f, "utf8"),
         extension: extname(f).slice(1),
       })),

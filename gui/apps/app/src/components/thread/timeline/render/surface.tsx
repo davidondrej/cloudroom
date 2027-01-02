@@ -4,7 +4,7 @@ import type { TimelineRow } from "@cloudroom/server-contract";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Skeleton } from "@cloudroom/shared-ui/skeleton";
-import { isComputerUseRow } from "@cloudroom/thread-view";
+import { isComputerUseRow, showsLiveThinking } from "@cloudroom/thread-view";
 import type { PromptMentionLinkResolver } from "@/components/promptbox/editor/prompt-mention-link";
 import { ConversationTimeline } from "@/components/ui/conversation.js";
 import { HeightTransition } from "@/components/ui/height-transition.js";
@@ -12,6 +12,7 @@ import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { useLiteMode } from "@/hooks/useLiteMode";
 import { getLocalAttachmentPreviewSrc } from "@/lib/composer/image-previews";
 import { toUserAttachmentImageSrc } from "@/lib/links/content-urls";
+import { useThreadProvider } from "../../thread-provider-context.js";
 import { ComputerUseWaitsContext } from "../ComputerUseChapterRow.js";
 import { LoopOffer } from "../LoopOffer.js";
 import { MessageEditBlockedContext } from "../message/action-bar.js";
@@ -132,6 +133,26 @@ function OlderMessagesSentinel(props: {
   );
 }
 
+/** The running turn's newest finished thought. It stays up while tools run, until the next thought or the reply. */
+function latestThought(rows: readonly TimelineRow[]): string | undefined {
+  let replying = true;
+  for (let index = rows.length - 1; index >= 0; index--) {
+    const row = rows[index]!;
+    if (row.kind === "turn") return undefined;
+    if (row.kind === "conversation") {
+      // A steer lands inside the running turn. Any other message starts a new one.
+      if (row.role === "user" && row.turnRequest.kind === "message") return undefined;
+      if (row.role === "assistant" && replying) return undefined;
+      continue;
+    }
+    if (row.kind === "system" && row.systemKind === "operation" && row.operationKind === "reasoning") {
+      return row.detail ?? undefined;
+    }
+    replying = false;
+  }
+  return undefined;
+}
+
 export function ThreadTimelineSurface(props: ThreadTimelineSurfaceProps) {
   const {
     activeThinking, activeTurnStartedAt, contextBoundarySeq, hasOlderTimelineRows = false, hostConnectionNotice,
@@ -169,12 +190,16 @@ export function ThreadTimelineSurface(props: ThreadTimelineSurfaceProps) {
   // "No internet" stands in for "Working..." until it's back.
   const noInternet = useNoInternet(timelineRows.at(-1), showOngoingIndicator);
   const showThinking = activeThinking !== null && ongoingIndicatorLabel === undefined;
+  const liveThinking = showsLiveThinking(useThreadProvider().providerId) && (sysConfig.data?.generalSettings?.showThinking ?? true);
+  const thinkingText = showThinking && activeThinking.text.trim().length > 0
+    ? activeThinking.text
+    : liveThinking && showOngoingIndicator && ongoingIndicatorLabel === undefined ? latestThought(timelineRows) : undefined;
   // Nothing spins in Lite mode, so a timer shows that the agent isn't stuck.
   const workingSince = liteMode ? activeTurnStartedAt : undefined;
   const canLoadOlder = hasOlderTimelineRows && onLoadOlderRows !== undefined && !isThreadTimelinePending && !timelineError;
 
   return (
-    <TimelineReasoningExpansionProvider key={threadId}>
+    <TimelineReasoningExpansionProvider key={threadId} liveThreadId={liveThinking ? threadId : undefined}>
       <ConversationTimeline className="flex-1">
         {leadingContent}
         {canLoadOlder ? (
@@ -243,8 +268,10 @@ export function ThreadTimelineSurface(props: ThreadTimelineSurfaceProps) {
         ) : null}
         <HeightTransition visible={showOngoingIndicator && noInternet !== true}>
           <TimelineWorkingIndicator
-            key={showThinking ? activeThinking.id : (ongoingIndicatorLabel ?? "working")}
-            details={showThinking && activeThinking.text.trim().length > 0 ? activeThinking.text : undefined}
+            // Live thinking keeps one line for the whole turn, so each thought replaces the last one in place.
+            key={showThinking && !liveThinking ? activeThinking.id : (ongoingIndicatorLabel ?? "working")}
+            details={thinkingText}
+            liveThinking={liveThinking}
             reasoningId={activeThinking?.id}
             isThinking={showThinking}
             label={ongoingIndicatorLabel}

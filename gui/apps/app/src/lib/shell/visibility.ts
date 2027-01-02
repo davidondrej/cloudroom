@@ -6,16 +6,48 @@ const listeners = new Set<() => void>();
 let revision = 0;
 let isWindowFocused = false;
 let isWatchingWindow = false;
+/** While the talk bar works in this window: what it was before. */
+let wasVisible: boolean | null = null;
+let stopWatchingBorrowed: (() => void) | undefined;
 
 function emit(): void {
   revision += 1;
   for (const listener of [...listeners]) listener();
 }
 
+/** The talk bar records in this window, so even a hidden one says "visible". Until it's done, nothing here believes that. */
+export function setWindowBorrowed(isBorrowed: boolean): void {
+  if (isBorrowed) {
+    if (wasVisible !== null) return;
+    wasVisible = isDocumentVisible();
+    // Minimized meanwhile, the page itself doesn't hear of it.
+    stopWatchingBorrowed = getRoomDesktopInfo()?.onWindowStateChange?.((state) => {
+      if (state.isHidden !== true || wasVisible !== true) return;
+      wasVisible = false;
+      emit();
+    });
+  } else if (wasVisible !== null) {
+    const before = wasVisible;
+    wasVisible = null;
+    stopWatchingBorrowed?.();
+    if (before !== isDocumentVisible()) emit();
+  }
+}
+
 export function isDocumentVisible(): boolean {
   return (
-    typeof document === "undefined" || document.visibilityState === "visible"
+    wasVisible ??
+    (typeof document === "undefined" || document.visibilityState === "visible")
   );
+}
+
+function onVisibilityChange(): void {
+  if (wasVisible === null) emit();
+}
+
+function onFocus(): void {
+  if (wasVisible !== null) wasVisible = true;
+  emit();
 }
 
 /**
@@ -44,9 +76,9 @@ export function subscribeToDocumentVisibility(
 ): () => void {
   if (typeof document === "undefined") return () => {};
   if (listeners.size === 0) {
-    document.addEventListener("visibilitychange", emit);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("pageshow", emit);
-    window.addEventListener("focus", emit);
+    window.addEventListener("focus", onFocus);
     // Older desktop apps don't report window focus: then this is all we have.
     if (getRoomDesktopInfo()?.platform === "windows") {
       window.addEventListener("blur", emit);
@@ -55,9 +87,9 @@ export function subscribeToDocumentVisibility(
   listeners.add(listener);
   return () => {
     if (!listeners.delete(listener) || listeners.size > 0) return;
-    document.removeEventListener("visibilitychange", emit);
+    document.removeEventListener("visibilitychange", onVisibilityChange);
     window.removeEventListener("pageshow", emit);
-    window.removeEventListener("focus", emit);
+    window.removeEventListener("focus", onFocus);
     window.removeEventListener("blur", emit);
   };
 }

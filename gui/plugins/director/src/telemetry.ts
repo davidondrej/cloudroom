@@ -3,7 +3,7 @@ import type { PluginTelemetry, PluginTelemetryValue } from "@cloudroom/plugin-sd
 type Props = Record<string, PluginTelemetryValue>;
 
 /** Clicks only the app knows about. Every other click is counted from its RPC call. */
-export const UI_KEYS = ["tour_1", "tour_2", "tour_3", "tour_skip", "tour_on", "modal", "learnings", "logs", "log_row", "digest"] as const;
+export const UI_KEYS = ["tour_1", "tour_skip", "tour_on", "modal", "learnings", "logs", "log_row", "digest"] as const;
 
 /** Director usage tracking (docs/scopes/director.md → Tracking). Rare key moments go out one by one. Anything frequent
  *  is only added up in memory and leaves as one `director_usage` event an hour. Never text, titles, or IDs. */

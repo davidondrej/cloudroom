@@ -83,6 +83,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Prompt suggestion model", "predict next prompt sonnet haiku luna helium antigravity model"],
     ["Skill suggestions", "save as skill card repeat workflow hint nudge"],
     ["Review buttons", "code review second opinion another model gpt opus gemini offer"],
+    ["Show thinking", "thoughts reasoning live stream expand"],
     ["Collapse finished turns", "timeline worked for flat expand fold"],
     ["Default thread followup behavior", "queue steer enter follow up message"],
   ]),

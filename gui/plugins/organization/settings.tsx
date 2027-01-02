@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
-import { experimental_Icon as Icon, useRoomNavigate, useRpc } from "@cloudroom/plugin-sdk/app";
+import { experimental_Icon as Icon, useRoomNavigate, useRpc, useSdk } from "@cloudroom/plugin-sdk/app";
 import { useConfirm } from "@cloudroom/shared-ui/confirm-dialog";
-import type { OrgChange, orgRpcContract, OrgSettings } from "./contract.js";
+import { settingsSchema, type OrgChange, type orgRpcContract, type OrgSettings } from "./contract.js";
 
 type Org = NonNullable<OrgSettings["org"]>;
 type Change = (change: OrgChange) => Promise<boolean>;
@@ -10,7 +10,7 @@ export const primary = "inline-flex items-center gap-1.5 rounded-md bg-primary p
 export const errorText = (failure: unknown) => (failure instanceof Error ? failure.message : String(failure));
 
 export function SettingsTab({ pane }: { pane: "settings" | "environment" }) {
-  const rpc = useRpc<typeof orgRpcContract>();
+  const rpc = useRpc<typeof orgRpcContract>(), { cloudroom } = useSdk();
   const [view, setView] = useState<OrgSettings | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -19,16 +19,23 @@ export function SettingsTab({ pane }: { pane: "settings" | "environment" }) {
   const reload = useCallback(() => void rpc.call("githubRepos", {}).then(setList, () => setList({ login: null, repos: [] })), [rpc]);
   useEffect(reload, [reload]);
   const github: GithubRepos = { list, named: (repo) => list?.repos.find(same(repo)) ?? repo, reload };
-  const change: Change = async (input) => {
+  const run = async (send: () => Promise<OrgSettings>) => {
     setBusy(true); setError(null);
-    try { setView(await rpc.call("settings", { change: input })); return true; }
-    catch (failure) { setError(errorText(failure)); return false; }
+    try { setView(await send()); return true; }
+    catch (failure) { setError(errorText(failure).replace(/^HTTP \d+: /, "")); return false; }
     finally { setBusy(false); }
   };
+  const change: Change = (input) => run(() => rpc.call("settings", { change: input }));
+  // The setup script takes the admin's own click (gui routes.ts `team-setup`), so it is sent from this window.
+  const setSetup = (setup: string) => run(async () => {
+    const saved = settingsSchema.parse(await cloudroom.setTeamSetup({ setup }));
+    void rpc.call("refresh", {}).catch(() => {});
+    return saved;
+  });
   const org = view?.org;
   const shown = error && <p role="alert" className="text-xs text-destructive">{error}</p>;
   if (!org) return shown || (!view && <p className="text-xs text-muted-foreground">Loading…</p>);
-  if (pane === "environment") return <div className="space-y-6"><Environment org={org} busy={busy} change={change} github={github} />{shown}</div>;
+  if (pane === "environment") return <div className="space-y-6"><Environment org={org} busy={busy} change={change} setSetup={setSetup} github={github} />{shown}</div>;
   return (
     <div className="space-y-6">
       <div className="grid items-start gap-4 md:grid-cols-2">
@@ -261,7 +268,7 @@ function ConnectGithub({ connected }: { connected: () => void }) {
 
 // The team's shared Cloud environment (docs/scopes/org-cloud-environment.md): admins edit, members see names only.
 // Matches the Environment tab of /org on the website; keep the two in sync.
-function Environment({ org, busy, change, github }: { org: Org; busy: boolean; change: Change; github: GithubRepos }) {
+function Environment({ org, busy, change, setSetup, github }: { org: Org; busy: boolean; change: Change; setSetup: (setup: string) => Promise<boolean>; github: GithubRepos }) {
   const admin = org.role === "admin", shared = org.environment, save = (patch: object) => change({ action: "environment", ...patch });
   return (
     <>
@@ -276,7 +283,7 @@ function Environment({ org, busy, change, github }: { org: Org; busy: boolean; c
       </div>
       <div className="grid items-start gap-4 md:grid-cols-2">
         <Repos title="Extra repos" repos={shared.repos} admin={admin} busy={busy} save={(repos) => save({ repos })} github={github} />
-        <Editor title="Setup script" value={shared.setup} max={20000} busy={busy} readOnly={!admin} save={(setup) => save({ setup })}
+        <Editor title="Setup script" value={shared.setup} max={20000} busy={busy} readOnly={!admin} save={setSetup}
           placeholder={admin ? "# Runs once in each new team sandbox.\npip install -q duckdb" : "No setup script."} />
       </div>
     </>

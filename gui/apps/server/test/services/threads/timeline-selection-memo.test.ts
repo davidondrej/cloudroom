@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { formatThreadTimelineText } from "@cloudroom/thread-view";
 import {
   encodeClientTurnRequestIdNumber,
   LOCAL_WORKFLOW_TASK_TYPE,
@@ -694,6 +695,43 @@ function warningRow(turnId: string): RowSpec {
 }
 
 describe("latest timeline selection memo", () => {
+  it("keeps a tell recorded inside an open turn before its reply in a limited log", () => {
+    for (const initiator of ["user", "agent"]) {
+      withTestThread((testThread) => {
+        const state = initialState();
+        const tell = userRequest(2, { kind: "new-turn" }, "Check changes");
+        tell.data!.initiator = initiator;
+        if (initiator === "agent") tell.data!.senderThreadId = "thr_parent";
+        append(testThread, [
+          ...startTurn(state),
+          completeTurn(state, "turn-1"),
+          { type: "turn/started", turnId: "turn-2" },
+          tell,
+          agentToolCall("item/completed", "turn-2", "tool"),
+          itemRow("item/completed", "turn-2", {
+            id: "reply", type: "agentMessage", text: "Changes checked",
+          }),
+          { type: "turn/completed", turnId: "turn-2", data: { status: "completed" } },
+        ]);
+        for (const completedTurnDisplay of ["collapse", "flat"] as const) {
+          for (const segmentLimit of [1, 2]) {
+            const { response } = buildThreadTimelineWithProfile(testThread.db, testThread.thread, {
+              completedTurnDisplay,
+              eventBudget: 200,
+              includeDiagnosticOperations: false,
+              maxInlineOutputChars: 32_000,
+              maxSeq: 0,
+              page: { kind: "latest", segmentLimit },
+            });
+            const log = formatThreadTimelineText(response.rows);
+            expect.soft(log, `${initiator} ${completedTurnDisplay} ${segmentLimit}`)
+              .toMatch(/Check changes.*Changes checked/s);
+          }
+        }
+      });
+    }
+  });
+
   it("matches a cold build over randomized streaming, out-of-order deltas, rewrites, prunes and context clears", () => {
     let reused = 0;
     let rebuilt = 0;

@@ -25,6 +25,7 @@ fn canonical_harness(kind: Kind, provider: Option<&str>) -> &'static str {
     match kind {
         Kind::Codex => "codex",
         Kind::Pi if provider.is_some_and(|p| p.eq_ignore_ascii_case("uncensored")) => "uncensored",
+        Kind::Pi if provider.is_some_and(|p| p.eq_ignore_ascii_case("cloudroom")) => "cloudroom",
         Kind::Pi => "pi",
         Kind::Cursor => "cursor",
         Kind::Claude => "claude-code",

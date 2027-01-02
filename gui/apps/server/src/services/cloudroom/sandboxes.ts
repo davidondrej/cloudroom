@@ -3133,6 +3133,11 @@ export class SandboxDirectory {
     return this.call(body, "org");
   }
 
+  /** A member's answer to the team's setup script. Only routes.ts `team-script`, behind the user's click, calls this. */
+  async teamScript(body: Record<string, unknown>): Promise<unknown> {
+    return this.call(body, "org-script");
+  }
+
   /** Sharing, copying and removing a team API key. Only routes.ts `team-key`, behind the user's click, calls this. */
   async teamKey(body: Record<string, unknown>): Promise<unknown> {
     return this.call(body, "org-key");

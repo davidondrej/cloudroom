@@ -610,6 +610,11 @@ export function createModelDiscovery(): ModelDiscoveryService {
         if (error instanceof Error && isMissingExecutableError(error.cause)) {
           throw error.cause;
         }
+        if (dialect?.id === "hermes" && !startupSettled) {
+          throw new Error(
+            "Hermes could not start a session to list models. Check the Hermes gateway and try again.",
+          );
+        }
         process.stderr.write(
           `acp bridge: ACP-native model discovery for "${agent.command}" failed: ${
             error instanceof Error ? error.message : String(error)

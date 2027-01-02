@@ -299,6 +299,28 @@ describe("automations server plugin harness", () => {
     await harness.dispose();
   });
 
+  it("shows a shared child's loop agent without borrowing the parent's model before sync (#272)", async () => {
+    const { harness } = await bootAutomationsPlugin();
+    const child = { thread_id: THREAD_ID, session_id: "cr_child_1" };
+    harness.sdk.stub("cloudroom.automations", async () => ({
+      automations: [
+        { ...child, session_thread_id: "thr_child" },
+        { ...child, session_id: "cr_child_2" },
+        { thread_id: THREAD_ID },
+      ],
+    }));
+    harness.sdk.stub("threads.defaultExecutionOptions", async ({ threadId }: { threadId: string }) =>
+      threadId === "thr_child" ? { model: "sonnet", reasoningLevel: "high" } : { model: "opus", reasoningLevel: "xhigh" },
+    );
+    const list = await harness.callRpc("cloud_automations", { action: "list" });
+    await harness.dispose();
+    expect(list).toMatchObject({ automations: [
+      { agent: { model: "sonnet", reasoningLevel: "high" } },
+      { agent: null },
+      { agent: { model: "opus", reasoningLevel: "xhigh" } },
+    ] });
+  });
+
   it("Workflow scan finds Local and Cloud loops outside Personal and keeps Personal loops (#5460)", async () => {
     const { harness } = await bootAutomationsPlugin();
     await createAgentAutomation(harness, { name: "Local digest" });
@@ -1188,6 +1210,26 @@ describe("automations server plugin harness", () => {
     await harness.dispose();
   });
 
+  it("refuses --thread on Local loops and keeps --target-thread working (#726)", async () => {
+    const { harness } = await bootAutomationsPlugin();
+    const create = [
+      "create", "--project", PROJECT_ID, "--name", "Check", "--at", new Date(Date.now() + 60_000).toISOString(),
+      "--prompt", "Check this branch", "--provider", "codex", "--model", "gpt-5", "--json",
+    ];
+    const refused = { exitCode: 1, stderr: expect.stringContaining("--target-thread") };
+    const invalid = await harness.runCli([...create, "--thread", THREAD_ID]);
+    expect(await harness.callRpc("automations_list", { projectId: PROJECT_ID })).toEqual([]);
+    expect(invalid).toMatchObject(refused);
+
+    const result = await harness.runCli([...create, "--target-thread", THREAD_ID]);
+    const loop = automationResponseSchema.parse(JSON.parse(result.stdout ?? ""));
+    expect(loop.execution).toMatchObject({ targetThreadId: THREAD_ID });
+    expect(await harness.runCli([
+      "update", loop.id, "--project", PROJECT_ID, "--name", "Changed", "--thread=thr_other",
+    ])).toMatchObject(refused);
+    await harness.dispose();
+  });
+
   it("rejects conflicting targets and invalid permission modes before updating", async () => {
     const { harness } = await bootAutomationsPlugin();
     const created = await createAgentAutomation(harness);
@@ -1485,6 +1527,45 @@ describe("automations server plugin harness", () => {
       ]),
     );
 
+    await harness.dispose();
+  });
+
+  it.each([
+    ["local", "queued", "skipped"],
+    ["local", "dequeued", "succeeded"],
+    ["cloud", "sending", "skipped"],
+    ["cloud", "queued", "skipped"],
+    ["cloud", "dequeued", "succeeded"],
+    ["cloud", "requested", "skipped"],
+    ["cloud", "completed", "succeeded"],
+  ] as const)("settles an archived %s target with its loop prompt %s (#4712)", async (executionTarget, state, expected) => {
+    const { harness } = await bootAutomationsPlugin();
+    const loop = await createAgentAutomation(harness, { targetThreadId: THREAD_ID });
+    const args = { projectId: PROJECT_ID, automationId: loop.id };
+    const sent = new Promise<unknown[]>((resolve) => {
+      harness.sdk.stub("threads.send", async ({ input }: { input: unknown[] }) => {
+        resolve(input);
+        return state === "requested" || state === "completed"
+          ? { ok: true, delivery: "sent" }
+          : { ok: true, delivery: "queued", queuedMessage: { id: "q_loop", content: input } };
+      });
+    });
+    const [input] = await Promise.all([sent, harness.callRpc("automations_run", args)]);
+    // Archive hides Cloud prompts still being sent, even though they remain in the outbox.
+    const queue = state === "sending" ? [] : [{ id: state === "queued" ? "q_loop" : "other", content: input }];
+    harness.sdk.stub("threads.queuedMessages.list", async () => queue);
+    harness.sdk.stub("threads.events.list", async ({ types }: { types: string[] }) => [
+      ...(state === "requested" ? [{ type: "client/turn/requested", createdAt: Date.now(), data: { input, target: { kind: "new-turn" } } }] : []),
+      { type: "turn/completed", data: { status: "completed" } },
+      { type: "turn/started", scope: { turnId: state === "dequeued" ? "q_loop" : "other" } },
+    ].filter((event) => types.includes(event.type)));
+    await harness.emitThreadEvent("thread.idle", {
+      thread: makeThreadResponse({ id: THREAD_ID, projectId: PROJECT_ID, executionTarget, archivedAt: Date.now(), queuedMessageCount: queue.length }),
+      lastAssistantText: null,
+    });
+    const { runs } = automationRunListResponseSchema.parse(await harness.callRpc("automations_runs", args));
+    expect(runs[0]?.status).toBe(expected);
+    if (expected === "skipped") expect(runs[0]?.skipReason).toBe(`target thread ${THREAD_ID} is archived`);
     await harness.dispose();
   });
 

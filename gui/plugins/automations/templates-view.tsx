@@ -37,7 +37,7 @@ export interface TemplateProject {
 export type LoopTarget = "cloud" | "local";
 
 // failing: on, but its last run failed (a "Skipped: ..." Cloud run only waits, like the Overview's grey badge).
-export type TemplateRepo = { name: string; enabled: boolean; failing: boolean; hidden?: boolean };
+export type TemplateRepo = { name: string; enabled: boolean; failing: boolean; cron: string | null; hidden?: boolean };
 // A repo with several copies shows its best one: on and working, then on but failing, then off.
 export const repoRank = (repo: TemplateRepo | undefined) => !repo ? -1 : !repo.enabled ? 0 : repo.failing ? 1 : 2;
 type Choice = { label: string; agent: Awaited<ReturnType<typeof templateAgents>>; permissionMode: PermissionMode };
@@ -444,8 +444,13 @@ function TemplateCard({
   addedRepos: ReadonlyMap<string, TemplateRepo>;
   templates: LoopTemplatesState;
 }) {
-  const usage = templates.usage?.[template.id];
   const on = repos.length > 0;
+  // Show a shared schedule for the running repos, or for paused copies when all are off.
+  const [first, ...others] = [...addedRepos.values()].filter(repo => repo.enabled === on);
+  const cron = first ? first.cron : template.cron;
+  const mixed = others.some(repo => repo.cron !== cron);
+  // The weekly estimate is calculated for the catalog schedule only.
+  const usage = !mixed && cron === template.cron ? templates.usage?.[template.id] : undefined;
   const action = templateAction(template);
   const dot = (
     <span aria-hidden className="text-muted-foreground/40">
@@ -502,7 +507,7 @@ function TemplateCard({
               aria-hidden
             />
             <span className="font-medium text-foreground">
-              {cronCadence(template.cron)}
+              {mixed ? "Varies by repo" : cron ? cronCadence(cron) : "Custom schedule"}
             </span>
             {usage ? (
               <>
@@ -627,7 +632,7 @@ export function LoopSideMenu<T extends string>({
  * `projects` is every project this Mac knows, hidden ones too; null while they load. */
 export function templateCopies(
   entries: readonly OverviewEntry[] | null,
-  cloudRows: readonly Pick<CloudAutomation, "name" | "project_id" | "enabled" | "last_error">[],
+  cloudRows: readonly Pick<CloudAutomation, "name" | "project_id" | "enabled" | "last_error" | "cron">[],
   projects: readonly TemplateProject[] | null,
   catalog: readonly Pick<LoopTemplate, "name" | "previousNames" | "localOnly">[],
 ): Map<string, Map<string, TemplateRepo>> {
@@ -641,7 +646,8 @@ export function templateCopies(
     const enabled = "enabled" in automation && automation.enabled;
     const failing = "lastRunStatus" in automation && automation.lastRunStatus === "failed";
     const hidden = projects?.find((p) => p.id === project.id)?.hidden === true;
-    add(automation.name, project.id, { name: project.name, enabled, failing, ...(hidden ? { hidden: true } : {}) });
+    const cron = "trigger" in automation && automation.trigger.triggerType === "schedule" ? automation.trigger.cron : null;
+    add(automation.name, project.id, { name: project.name, enabled, failing, cron, ...(hidden ? { hidden: true } : {}) });
   }
   // Local-only templates' Cloud copies were retired on purpose (Thread cleanup), so they neither count nor block
   // the repo's Local copy.
@@ -654,7 +660,7 @@ export function templateCopies(
     const failing = automation.last_error !== null && !automation.last_error.startsWith("Skipped: ");
     // A project this Mac doesn't have (deleted, or another Mac's) reads as in the Overview's Repos menu.
     const name = project?.name ?? (projectId === PERSONAL_PROJECT_ID ? "Personal" : "Other");
-    add(automation.name, projectId, { name, enabled: automation.enabled, failing, ...(project?.hidden ? { hidden: true } : {}) });
+    add(automation.name, projectId, { name, enabled: automation.enabled, failing, cron: automation.cron, ...(project?.hidden ? { hidden: true } : {}) });
   }
   return byName;
 }

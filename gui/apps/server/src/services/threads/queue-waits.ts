@@ -4,6 +4,7 @@ import {
   deleteQueuedThreadMessage,
   getThread,
   hasQueuedRetryOfTurnRequest,
+  isGuestQueuedMessage,
   listQueuedThreadMessages,
   listStoredClientTurnRequestRowsByKeys,
   listStoredTurnInputAcceptedRowsByClientRequestIds,
@@ -18,7 +19,7 @@ import {
   type QueuedThreadMessageRow,
 } from "@cloudroom/db";
 import { and, eq, sql } from "drizzle-orm";
-import { permissionModeSchema } from "@cloudroom/domain";
+import { isStandaloneBuiltinCompactCommand, permissionModeSchema } from "@cloudroom/domain";
 import type {
   ClientTurnRequestId,
   PromptInput,
@@ -35,6 +36,7 @@ import {
   emitPluginMessageDispatched,
   emitPluginMessageQueued,
 } from "../plugins/plugin-thread-events.js";
+import { compactRetryQueuedAt } from "./compact-follow-up.js";
 import {
   parseStoredTurnRequestEvent,
   type TurnRequestRetryMarker,
@@ -155,6 +157,7 @@ export interface SettleQueueRowArgs {
 
 /** The message a queued row will carry, as the queueing site supplies it. */
 export interface QueuedDispatchMessage {
+  guest?: boolean;
   input: PromptInput[];
   execution: ResolvedThreadExecutionOptions;
   senderThreadId: string | null;
@@ -208,6 +211,7 @@ export function recordQueuedMessageWait(
         const created = createQueuedThreadMessageInTransaction(tx, {
           threadId: args.thread.id,
           content: args.message.input,
+          guest: args.message.guest,
           senderThreadId: args.message.senderThreadId,
           model: args.message.execution.model,
           reasoningLevel: args.message.execution.reasoningLevel,
@@ -329,6 +333,7 @@ export function holdUnconfirmedQueuedMessage(
           visibility: "agent-only" as const,
         })),
         senderThreadId: claimed.senderThreadId,
+        guest: isGuestQueuedMessage(claimed.id),
         model: args.execution.model,
         reasoningLevel: args.execution.reasoningLevel,
         permissionMode: claimed.permissionMode,
@@ -463,6 +468,7 @@ export function requeueRefusedTurnRequest(
           visibility: "agent-only" as const,
         })),
     senderThreadId: request.senderThreadId,
+    guest: request.guest,
     model: request.execution.model,
     reasoningLevel: request.execution.reasoningLevel,
     permissionMode,
@@ -470,7 +476,9 @@ export function requeueRefusedTurnRequest(
     waitingOn: args.waitingOn ?? { kind: "thread-busy" },
     sendAt: null,
     // Ahead of what queued since, so it keeps its order (#1584).
-    queuedAt: row.createdAt,
+    queuedAt: isStandaloneBuiltinCompactCommand(request.input)
+      ? compactRetryQueuedAt(deps.db, args.threadId, row.createdAt)
+      : row.createdAt,
     payload: isFreshSteer
       ? { kind: "inline" }
       : {

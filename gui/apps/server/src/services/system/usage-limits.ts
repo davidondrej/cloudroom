@@ -41,21 +41,29 @@ export async function getProviderUsageLimits(
   const providers = registrations
     .filter((registration) => registration.info.maintenance.usage)
     .map((registration) => registration.info);
+  let cursorUsage: Promise<ProviderUsage | null> | undefined;
   const entries = await mapProviderMaintenanceRequests(
     providers,
     async (provider): Promise<[string, ProviderUsage] | null> => {
       if (!provider.maintenance.usage) return null;
       const bridgeLaunch = resolveBridgeLaunchForProviderId(deps, provider.id);
       if (bridgeLaunch === null) return null;
-      const saved =
+      const usesCursorAccount =
+        provider.id === "acp-cursor" || provider.id === "acp-grok";
+      if (
         (provider.id === "claude-code" ||
-          (provider.id === "codex" && query.hostId === undefined)) &&
+          ((provider.id === "codex" || usesCursorAccount) &&
+            query.hostId === undefined)) &&
         plugins !== undefined &&
         hostId ===
           readPrimaryHostIdFromDataDir({ dataDir: deps.config.dataDir })
-          ? await savedAccountUsage(plugins, provider.id).catch(() => null)
-          : null;
-      if (saved !== null) return [provider.id, saved];
+      ) {
+        const lookup = usesCursorAccount
+          ? (cursorUsage ??= savedAccountUsage(plugins, "acp-cursor"))
+          : savedAccountUsage(plugins, provider.id);
+        const saved = await lookup.catch(() => null);
+        if (saved !== null) return [provider.id, saved];
+      }
       try {
         const result = await callHostRetryableOnlineRpc(deps, {
           hostId,
@@ -143,11 +151,8 @@ const savedAccountsSchema = z.array(
   }),
 );
 
-/** A saved Claude or Codex account in use (Accounts plugin) runs this computer's turns, so its usage wins over the
- *  CLI's own login (#3558, #3759). Reads the plugin's cached usage: no extra provider call. Other machines stay on their
- *  own login here, since the usage box reads it through this route as that machine's row. A Codex read that names this
- *  computer stays on its own login too: the usage box and Accounts page show it as "This Mac". Same mapping as
- *  provider-usage. */
+/** The selected account runs this computer's turns. For Codex, Cursor and Grok, naming the computer
+ *  requests its own login for the "This Mac" row. Grok and Cursor share one account and plan. */
 async function savedAccountUsage(
   plugins: PluginService,
   provider: string,
@@ -197,7 +202,14 @@ async function savedAccountUsage(
       resetsAt: new Date(account.limitedUntil).toISOString(),
     });
   if (!windows.length && account.error)
-    return { status: "error", message: account.error, ...known };
+    return {
+      status: "error",
+      message:
+        provider === "acp-cursor"
+          ? "Provider usage could not be loaded."
+          : account.error,
+      ...known,
+    };
   return {
     status: "ok",
     ...known,

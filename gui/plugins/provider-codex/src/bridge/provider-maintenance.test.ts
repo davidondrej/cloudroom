@@ -176,7 +176,7 @@ describe("Codex provider maintenance", () => {
       expect(fallback).toMatchObject({
         command: "powershell.exe",
         displayCommand:
-          "try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }; $env:CODEX_NON_INTERACTIVE='1'; irm https://chatgpt.com/codex/install.ps1 | iex",
+          "try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }; $ProgressPreference = 'SilentlyContinue'; $env:CODEX_NON_INTERACTIVE='1'; irm https://chatgpt.com/codex/install.ps1 | iex",
       });
       const script = fallback?.args.at(-1) ?? "";
       // Raw Path and its kind before, written back with that kind after.
@@ -185,7 +185,7 @@ describe("Codex provider maintenance", () => {
       );
       expect(script).toContain("$k.SetValue('Path', $p, $t)");
       expect(script).toContain(
-        "-Command 'try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }; $env:CODEX_NON_INTERACTIVE=''1''; irm https://chatgpt.com/codex/install.ps1 | iex'",
+        "-Command 'try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }; $ProgressPreference = ''SilentlyContinue''; $env:CODEX_NON_INTERACTIVE=''1''; irm https://chatgpt.com/codex/install.ps1 | iex'",
       );
       // Windows command lines escape double quotes in ways PowerShell misreads.
       expect(script).not.toContain('"');
