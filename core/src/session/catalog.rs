@@ -688,6 +688,7 @@ impl Manager {
                 | runtime::Kind::OpenClaw
                 | runtime::Kind::AgentZero
                 | runtime::Kind::Omp
+                | runtime::Kind::Grok
                 | runtime::Kind::Dsh
                 | runtime::Kind::A0Lite => {
                     let capabilities = runtime::cursor::capabilities(*kind);
@@ -698,7 +699,8 @@ impl Manager {
                         runtime::Kind::OpenCode => runtime::OPENCODE_REASONING_LEVELS,
                         runtime::Kind::Hermes => runtime::HERMES_REASONING_LEVELS,
                         runtime::Kind::Devin => runtime::DEVIN_REASONING_LEVELS,
-                        runtime::Kind::Droid => runtime::DROID_REASONING_LEVELS,
+                        runtime::Kind::Droid | runtime::Kind::Grok =>
+                            runtime::DROID_REASONING_LEVELS,
                         runtime::Kind::Kimi => runtime::KIMI_REASONING_LEVELS,
                         runtime::Kind::Antigravity => runtime::antigravity::LEVELS,
                         runtime::Kind::OpenClaw => runtime::OPENCLAW_REASONING_LEVELS,
@@ -845,6 +847,7 @@ impl Manager {
                     | runtime::Kind::OpenClaw
                     | runtime::Kind::AgentZero
                     | runtime::Kind::Omp
+                    | runtime::Kind::Grok
             ) && session.reasoning.as_deref() != Some(reasoning)
             {
                 return Err(Error::Conflict("invalid reasoning effort"));

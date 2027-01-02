@@ -234,12 +234,12 @@ describe("acpProviderDeclaration", () => {
       parameterizedModelPicker: true,
       primaryModels: [
         "default",
-        "grok-4.6",
-        "gpt-5.6-sol",
-        "claude-opus-5-5",
-        "claude-fable-5-2",
-        "claude-fable-5",
-        "composer-2.5",
+        "grok-*-beta",
+        "grok-*",
+        "gpt-*-sol",
+        "claude-opus-*",
+        "claude-fable-*",
+        "composer-*",
       ],
       reasoningProbePriorityModelIds: ["grok-4.6", "grok-4.5"],
       acpLaunchSpec: {
@@ -317,6 +317,28 @@ describe("acpProviderDeclaration", () => {
         ],
       },
     });
+    // Agent Zero: its release commit, hash-checked, and variables that make the script install that release (#6175).
+    const a0 = `https://raw.githubusercontent.com/agent0ai/a0-connector/9e0b625990f9d52e0fb23ea19218ef6c86440b86`;
+    const a0Installer = byId.get("acp-agent-zero")?.experimental_bridgeOptions
+      ?.acpInstaller as Record<string, Record<string, string>>;
+    expect(a0Installer).toMatchObject({
+      scriptUrl: `${a0}/install.sh`,
+      scriptSha256:
+        "017f4a9c3867409898561699526d8047a4255f32ebf21217bf24bf18160f1ea6",
+      powershellUrl: `${a0}/install.ps1`,
+      powershellSha256:
+        "4b525efe4a3c52df47e2d28f404adce5ede7ccfd8a328323b7a55203af320bc0",
+    });
+    for (const env of [a0Installer.env, a0Installer.powershellEnv]) {
+      expect(env).toMatchObject({
+        A0_PACKAGE_SPEC: `a0 @ https://github.com/agent0ai/a0-connector/archive/9e0b625990f9d52e0fb23ea19218ef6c86440b86.zip`,
+        A0_RUNTIME_CONSTRAINTS: `${a0}/constraints/a0-runtime.txt`,
+        A0_BUILD_CONSTRAINTS: `${a0}/constraints/a0-build.txt`,
+      });
+      expect(env?.["UV_INSTALL_URL"]).toMatch(
+        /^https:\/\/github\.com\/astral-sh\/uv\/releases\/download\/0\.13\.4\/uv-installer\.(?:sh|ps1)$/u,
+      );
+    }
     expect(
       byId.get("acp-opencode")?.capabilities.supportsManualCompaction,
     ).toBe(true);
@@ -326,13 +348,37 @@ describe("acpProviderDeclaration", () => {
     expect(byId.get("acp-cursor")?.capabilities.supportsManualCompaction).toBe(
       false,
     );
-    expect(byId.get("acp-opencode")?.capabilities.permissionModes).toEqual([
-      "full",
-    ]);
-    expect(byId.get("acp-cursor")?.capabilities.permissionModes).toEqual([
-      "accept-edits",
-      "full",
-    ]);
+  });
+
+  it("pins which agents offer Manual, so each one is a deliberate choice", () => {
+    // Local ACP agents run with no OS sandbox, so Manual is only as strong as the agent's own approvals
+    // (docs/scopes/security.md). A new agent, or a change to an agent's modes, must update this list on purpose.
+    const full = ["full"];
+    const manual = ["accept-edits", "full"];
+    expect(
+      Object.fromEntries(
+        KNOWN_ACP_AGENTS.map((agent) => [
+          agent.id,
+          acpProviderDeclaration(agent).capabilities.permissionModes,
+        ]),
+      ),
+    ).toEqual({
+      "acp-antigravity": manual,
+      "acp-cursor": manual,
+      "acp-opencode": full,
+      "acp-omp": manual,
+      "acp-dsh": manual,
+      "acp-grok": manual,
+      "acp-fx": manual,
+      "acp-hermes-agent": manual,
+      "acp-openclaw": manual,
+      "acp-devin": full,
+      "acp-droid": manual,
+      "acp-kilo": manual,
+      "acp-cline": manual,
+      "acp-kimi": manual,
+      "acp-agent-zero": full,
+    });
   });
 
   it("keeps each agent's own reasoning ladder and installed-only visibility", () => {
@@ -343,8 +389,10 @@ describe("acpProviderDeclaration", () => {
       "low",
       "medium",
       "high",
+      "xhigh",
+      "max",
     ]);
-    expect(grok.experimental_visibility).toBe("installed");
+    expect(grok.experimental_visibility).toBeUndefined();
     expect(grok.strings?.signInCommand).toBe("grok login");
     expect(grok.experimental_modelDiscoveryRestart).toBe(true);
 

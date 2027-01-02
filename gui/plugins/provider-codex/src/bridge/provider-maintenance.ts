@@ -4,6 +4,7 @@ import { basename, dirname, join, sep } from "node:path";
 import {
   experimental_commandOutput as commandOutput,
   experimental_compareVersions as compareVersions,
+  experimental_CURL_HTTPS_ONLY as CURL_HTTPS_ONLY,
   experimental_findCliExecutable as findCliExecutable,
   experimental_formatCommand as formatCommand,
   experimental_installationRunUnavailable as installationRunUnavailable,
@@ -12,6 +13,7 @@ import {
   experimental_npmGlobalInstallCommand as npmGlobalInstallCommand,
   experimental_npmGlobalInstallSource as npmGlobalInstallSource,
   experimental_npmLatestVersion as npmLatestVersion,
+  experimental_POWERSHELL_TLS12 as POWERSHELL_TLS12,
   experimental_probeCliVersion as probeCliVersion,
   experimental_probeNpmGlobalPackage as probeNpmGlobalPackage,
   experimental_versionFrom as versionFrom,
@@ -34,12 +36,11 @@ const MIN_CODEX_VERSION = "0.136.0";
 const MIN_CODEX_REWIND_VERSION = "0.143.0";
 const CODEX_PACKAGE_NAME = "@openai/codex";
 
-const POSIX_INSTALL_SCRIPT =
-  "curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh";
+// https only and TLS 1.2, so nothing on the path can swap the script (#6175).
+const POSIX_INSTALL_SCRIPT = `curl -fsSL ${CURL_HTTPS_ONLY} https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh`;
 
 // Windows has no sh and often no Node (#475); preserve user Path registry type around install.ps1.
-const WINDOWS_INSTALL_DISPLAY =
-  "$env:CODEX_NON_INTERACTIVE='1'; irm https://chatgpt.com/codex/install.ps1 | iex";
+const WINDOWS_INSTALL_DISPLAY = `${POWERSHELL_TLS12} $env:CODEX_NON_INTERACTIVE='1'; irm https://chatgpt.com/codex/install.ps1 | iex`;
 
 const WINDOWS_SAFE_INSTALL_SCRIPT = [
   "$k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment')",

@@ -1648,6 +1648,14 @@ export interface PluginProviderDeclaration {
      * redundant probe. The default is therefore the safe one.
      */
     scope?: PluginProviderModelCatalogScope;
+    /**
+     * `"workspace"` only: the agent asks the user before it loads a folder's
+     * own code (Pi's project trust), so bb may list any folder. Unset, bb lists
+     * a folder only for a thread of the agent there (a model change or a
+     * switch). A create and the picker use that folder's last list, else the
+     * machine-wide one.
+     */
+    experimental_asksFolderTrust?: boolean;
   };
   /**
    * Daemon environment variables this provider's bridge may read. Provider

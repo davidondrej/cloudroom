@@ -7,6 +7,70 @@ afterEach(() => vi.useRealTimers());
 const fallback = makeThreadResponse({ id: "thr_fallback", executionTarget: "local", status: "idle", providerId: "claude-code" });
 const cloud = makeThreadResponse({ id: "thr_cloud", executionTarget: "cloud", status: "active", providerId: "claude-code" });
 
+it.each([["auto", "rejected"], ["cloud", "expired"], ["cloud", "saved"]])("opens the Director in %s when scan data is %s (#6021)", async (environment, sync) => {
+  const state: { scanPending?: { at: number } | null } = {};
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "director",
+    sdk: {
+      cloudroom: {
+        status: async () => ({ account: { id: "acct_fake" }, ready: true }),
+        claudeAuth: async () => ({ state: "connected" }),
+        director: async ({ state: patch }) => {
+          if (sync === "rejected" && (patch as typeof state | undefined)?.scanPending) throw new Error("Sync failed");
+          Object.assign(state, patch);
+          if (sync === "expired" && state.scanPending) state.scanPending = null;
+          return { threadId: null, reviewed: 0, approved: 0, goal: 30, lessons: [], state };
+        },
+      },
+      projects: { list: async () => [] },
+      threads: {
+        list: async () => Array.from({ length: 5 }, (_, i) => ({ ...fallback, id: `thr_${i}`, visibility: "visible" as const })),
+        events: { list: async () => [{ type: "client/turn/requested", data: { initiator: "user", input: [{ type: "text", text: "Always check the tests before pushing." }] } }] } as never,
+        spawn: async () => cloud,
+      },
+    },
+  });
+  await bb.storage.kv.set("config", { environment });
+  await bb.storage.kv.set("agentSet", true);
+  await directorPlugin(bb);
+  await expect(harness.callRpc("open", null)).resolves.toEqual({ threadId: cloud.id });
+  const expected = sync === "saved" ? /scan my 5 recent threads/ : /couldn't sync your thread scan.*::director-scan\{/;
+  expect(harness.sdk.callsTo("threads.spawn")).toMatchObject([[{ executionTarget: "cloud", prompt: expect.stringMatching(expected) }]]);
+  if (sync !== "saved") expect(await bb.storage.kv.get("state")).toMatchObject({ scanPending: null });
+  await harness.dispose();
+});
+
+it.each([["Codex is ready and the others are stuck", true], ["every check fails", false]])("picks an agent or says why on a slow PC's first start: %s", async (_, codexReady) => {
+  vi.useFakeTimers();
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "director",
+    sdk: {
+      cloudroom: {
+        status: async () => ({ account: { id: "acct_fake" }, ready: true }),
+        claudeAuth: async () => ({ state: "connected" }),
+        director: async () => ({ threadId: null, reviewed: 0, approved: 0, goal: 30, lessons: [] }),
+      },
+      projects: { list: async () => [] },
+      system: {
+        config: async () => ({ generalSettings: { hiddenProviderIds: [] } }),
+        providerStates: async ({ providerId }: { providerId?: string }) => {
+          if (!codexReady) throw new Error("timed out");
+          return providerId === "codex" ? { providers: [{ providerId, status: "ready" }] } : new Promise(() => {});
+        },
+        executionOptions: async () => ({ models: [{ id: "gpt-6.3-astra", model: "gpt-6.3-astra", displayName: "GPT-6.3 Astra", defaultReasoningEffort: "high", supportedReasoningEfforts: [] }] }),
+      },
+      threads: { list: async () => [], spawn: async () => cloud },
+    } as never,
+  });
+  await directorPlugin(bb);
+  const opened = harness.callRpc("open", null).catch((error: Error) => error.message);
+  await vi.advanceTimersByTimeAsync(10_000);
+  // "Sign in to an agent" is wrong here: nobody knows whether they are signed in.
+  expect(await opened).toEqual(codexReady ? { threadId: cloud.id } : expect.stringMatching(/^Couldn't check your agents/));
+  expect(harness.sdk.callsTo("threads.spawn")).toMatchObject(codexReady ? [[{ providerId: "codex" }]] : []);
+  await harness.dispose();
+});
+
 /** Auto, no main chat, a live Local fallback, already welcomed. `remoteThreadId` is the account's Cloud Director. */
 async function openTwice(remoteThreadId: string | null, ready: boolean) {
   const { bb, harness } = createFakePluginHost({

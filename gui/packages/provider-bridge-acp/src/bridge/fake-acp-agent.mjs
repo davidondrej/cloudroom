@@ -920,6 +920,9 @@ async function handlePrompt(message) {
 }
 
 async function handleMessage(message) {
+  // Model SSH taking a moment to forward a wake's cancellation to the agent.
+  if (sendingWakeFileUpdates && message.method === "session/cancel")
+    await sleep(20);
   if (requestLog) {
     appendFileSync(requestLog, `${JSON.stringify(message)}\n`);
   }

@@ -499,6 +499,33 @@ describe("plugin settings + storage", () => {
       expect(rerunRow.count).toBe(1);
     });
 
+    it("contains a late database query only when the plugin was unloaded", async () => {
+      const rootDir = await writePlugin(workDir, {
+        name: "bb-plugin-sqler",
+        serverSource: sqlerSource,
+      });
+      await service.installPath(rootDir);
+      const api = service.getApi("sqler");
+      if (!api) throw new Error("sqler plugin did not load");
+      const closed = api.storage.database();
+      closed.close();
+      const contained = (query: () => unknown) =>
+        Promise.resolve().then(query).catch(service.handleUncaughtException);
+      expect(await contained(() => closed.prepare("SELECT 1").get())).toBe(
+        false,
+      );
+
+      const db = api.storage.database();
+      const statement = db.prepare("SELECT 1").pluck();
+      const transaction = db.transaction(() => statement.get());
+      expect(transaction.immediate()).toBe(1);
+      await service.reload("sqler");
+      expect(await contained(() => db.prepare("SELECT 1").get())).toBe(true);
+      expect(await contained(() => statement.get())).toBe(true);
+      expect(await contained(transaction)).toBe(true);
+      expect(await contained(transaction.immediate)).toBe(true);
+    });
+
     it("rejects a changed migration statement at an applied index", async () => {
       const rootDir = await writePlugin(workDir, {
         name: "bb-plugin-migration-collision",

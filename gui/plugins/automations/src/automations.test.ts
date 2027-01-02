@@ -3172,14 +3172,30 @@ describe("automation service", () => {
   });
 });
 
-it("a Cloud loop update refuses --target-thread instead of claiming it moved (#2361)", async () => {
+it("Cloud loop create and update refuse Local targets (#5895, #2361)", async () => {
   const automations = vi.fn();
   let cli: PluginCliRegistration | undefined;
   registerAutomationCli({ bb: { sdk: { cloudroom: { automations } } as never, cli: { register: (r) => void (cli = r) } }, service: {} as never });
+  const create = ["create", "--cloud", "--project", "proj_test", "--name", "test", "--in", "1h", "--prompt", "hello"];
+  for (const flag of ["--target-thread", "--environment", "--new-environment"]) {
+    expect(await cli!.run([...create, flag, "worktree"], {})).toMatchObject({ exitCode: 1, stderr: expect.stringContaining(flag) });
+  }
   expect(await cli!.run(["update", "00000000-0000-4000-8000-000000000000", "--target-thread", "thr_x"], {})).toMatchObject({ exitCode: 1, stderr: expect.stringContaining("Cloud loop can't move") });
   // #3392: nor switch its thread mode.
   expect(await cli!.run(["update", "00000000-0000-4000-8000-000000000000", "--same-thread"], {})).toMatchObject({ exitCode: 1, stderr: expect.stringContaining("works only with create") });
   expect(automations).not.toHaveBeenCalled();
+});
+
+it("loop run says when it turned a paused Cloud loop back on (#5656)", async () => {
+  const id = "abcd1234-0000-4000-8000-000000000001";
+  const loop = { id, name: "Daily check", thread_id: "proj_test", cron: "0 9 * * *", timezone: "UTC", enabled: true, runs: 1 };
+  const automations = vi.fn()
+    .mockResolvedValueOnce({ automation: { ...loop, resumed: true } })
+    .mockResolvedValueOnce({ automation: { ...loop, resumed: false } });
+  let cli: PluginCliRegistration | undefined;
+  registerAutomationCli({ bb: { sdk: { cloudroom: { automations } } as never, cli: { register: (r) => void (cli = r) } }, service: {} as never });
+  expect((await cli!.run(["run", id], {})).stdout).toContain("Cloud loop resumed and will run within a minute");
+  expect((await cli!.run(["run", id], {})).stdout).toContain("Cloud loop will run within a minute");
 });
 
 it("Cloud loop CLI keeps IDs after boolean flags and resolves unique 8+ char short IDs (#392)", async () => {
@@ -3489,6 +3505,10 @@ it("loop list shows the Local loops when the Cloud lookup stalls, before Connect
     stderr:
       "Cloud loops unavailable: the Cloud loop lookup took over 20 seconds\n",
   });
+  // Scripts must never mistake the same Local-only result for a complete list (#5594).
+  const json = await list("--json");
+  expect(json.exitCode).toBe(1);
+  expect(JSON.parse(json.stdout!)).toMatchObject({ error: { code: "cloud_loops_unavailable" } });
   // A page stays strict: an empty page would look like the end of the list.
   expect(await list("--limit", "5")).toMatchObject({
     exitCode: 1,
@@ -3670,6 +3690,7 @@ it("loop list --active leaves out finished loops, Local and Cloud, before paging
   expect(cloudCalls).toBe(1);
   // A finished Cloud loop's thread isn't looked up, so its failed lookup can't fail an active page.
   lookupDown = true;
+  expect((await cli!.run([...list, "--json"], {})).exitCode).toBe(1);
   expect(await names(...list, ...page)).toEqual(["cloud on"]);
   expect(await names("list", "--cloud", "--active")).toEqual([
     "cloud on",
@@ -4124,7 +4145,7 @@ describe("automation CLI --script-file", () => {
         typeof argv === "string" ? argv.split(" ") : argv,
         threadId ? { threadId } : {},
       );
-    const refused = "so it can't make, change, run or turn on this loop";
+    const refused = "so it can't make, change, run, pause, resume or delete this loop";
     try {
       // Auto gets an Auto loop; Manual gets one only when it asks, since it waits for approvals.
       const auto = JSON.parse((await run(agent, "thr_auto")).stdout!);
@@ -4145,7 +4166,7 @@ describe("automation CLI --script-file", () => {
       expect(full.execution.permissionMode).toBe("full");
       const scripted = JSON.parse((await run(script, "thr_env")).stdout!);
       for (const id of [full.id, scripted.id]) {
-        for (const command of ["run", "resume", "update --name x"]) {
+        for (const command of ["run", "pause", "resume", "update --name x", "delete --yes"]) {
           const [verb, ...rest] = command.split(" ");
           const argv = `${verb} ${id} --project proj_test ${rest.join(" ")}`;
           expect((await run(argv.trim(), "thr_manual")).stderr).toContain(
@@ -4158,6 +4179,40 @@ describe("automation CLI --script-file", () => {
         (await run(`${own} --permission-mode full`, "thr_manual")).stderr,
       ).toContain(refused);
       expect((await run(`${own} --name y`, "thr_manual")).exitCode).toBe(0);
+    } finally {
+      await t.cleanup();
+    }
+  });
+
+  it("an Auto thread can pause and delete its own Local loop but not broader loops (#5096)", async () => {
+    const t = await setup();
+    const auto = { threadId: "thr_auto" };
+    const project = ["--project", "proj_test"];
+    const create = ["create", ...project, "--name", "a", "--in", "30m"];
+    try {
+      const script = idFrom((await t.cli.run([...create, "--script", "echo hi"], {})).stdout);
+      const agent = [...create, "--prompt", "hi", "--provider", "codex", "--model", "gpt-5"];
+      const full = idFrom((await t.cli.run(agent, {})).stdout);
+      const own = idFrom((await t.cli.run(agent, auto)).stdout);
+      for (const [id, reason] of [
+        [script, "its script would run outside this thread's sandbox"],
+        [full, "it runs in Full Access"],
+      ] as const) {
+        const paused = await t.cli.run(["pause", id, ...project], auto);
+        expect(paused.exitCode).toBe(1);
+        expect(paused.stderr).toContain(reason);
+        expect(getAutomation(t.db, id)?.enabled).toBe(true);
+        const deleted = await t.cli.run(["delete", id, ...project, "--yes"], auto);
+        expect(deleted.exitCode).toBe(1);
+        expect(deleted.stderr).toContain(reason);
+        expect(getAutomation(t.db, id)?.enabled).toBe(true);
+      }
+      expect((await t.cli.run(["pause", own, ...project], auto)).exitCode).toBe(0);
+      expect(getAutomation(t.db, own)?.enabled).toBe(false);
+      expect((await t.cli.run(["resume", own, ...project], auto)).exitCode).toBe(0);
+      expect(getAutomation(t.db, own)?.enabled).toBe(true);
+      expect((await t.cli.run(["delete", own, ...project, "--yes"], auto)).exitCode).toBe(0);
+      expect(getAutomation(t.db, own)).toBeNull();
     } finally {
       await t.cleanup();
     }
@@ -4960,6 +5015,53 @@ describe("loop fallback", () => {
     vi.resetModules();
     ({ loopAgent, passOver } = await import("./fallback.js"));
   });
+  it("uses the quota of the login that runs each Local loop (#6046)", async () => {
+    const { executeAgentRun } = await import("./run.js");
+    const db = createTestDb();
+    const spawn = vi.fn(async () => ({ id: "thr_run", status: "active", archivedAt: null, deletedAt: null }));
+    let picked = false;
+    const sdk = {
+      threads: { spawn },
+      plugins: { callRpc: async () => [{ id: picked ? "work" : "local", inUse: true, remoteReady: picked }] },
+      environments: { get: async () => ({ hostId: "other" }) },
+      cloudroom: { automations: async () => ({ agents: [
+        { provider: "codex", model: "gpt-6.3-astra" },
+        { provider: "acp-antigravity", model: "gemini-4-neon" },
+      ] }) },
+      system: {
+        config: async () => ({ primaryHostId: "main" }),
+        usageLimits: async ({ hostId, providerId }: { hostId?: string; providerId: string }) => {
+          const full = hostId === "other" || (!hostId && picked)
+            ? ["claude-code", "codex"]
+            : hostId === "remote" ? ["claude-code"] : [];
+          const usedPercent = full.includes(providerId) ? 100 : 20;
+          return { [providerId]: { status: "ok", windows: [{ label: "Weekly", usedPercent }] } };
+        },
+        providerStates: async ({ providerId }: { providerId: string }) => ({ providers: [{ providerId, status: "ready" }] }),
+      },
+    };
+    for (const [environment, expected, useAccount] of [
+      [{ type: "host", hostId: "remote", workspace: { type: "personal" } }, "codex"],
+      [{ type: "reuse", environmentId: "env_other" }, "acp-antigravity"],
+      [{ type: "host", hostId: "main", workspace: { type: "personal" } }, "claude-code"],
+      [{ type: "project-default" }, "claude-code"],
+      [{ type: "host", hostId: "laptop", workspace: { type: "personal" } }, "acp-antigravity", true],
+    ] as const) {
+      picked = useAccount === true;
+      const execution = {
+        mode: "agent", prompt: "check", providerId: "claude-code", model: "claude-opus-5-5",
+        reasoningLevel: "high", permissionMode: "full", environment,
+      } as const;
+      const automation = createScheduledAutomation(db, 1, `auto_${spawn.mock.calls.length}`, undefined, execution);
+      passOver(automation.id, execution.providerId, "limit");
+      const { run } = createManualRun(db, { automationId: automation.id, runMode: "agent", now: 2 });
+      await executeAgentRun({ ...createAutomationServiceRoom(), sdk } as never, db, {
+        automation: { ...automation, lastRunStatus: "failed" }, run, execution, onFailure: (error) => { throw error; },
+      });
+      expect(spawn).toHaveBeenLastCalledWith(expect.objectContaining({ providerId: expected }));
+    }
+  });
+
   // Codex usage shows on a Mac with only a Cloud login and no CLI, so usage alone can't pick it.
   it("switches to the other agent only when it is ready on the loop's machine", async () => {
     let codexHealth = "not_installed";
@@ -5139,6 +5241,7 @@ describe("loop fallback", () => {
       // Signed out, the app falls back to the same preset.
       cloudroom: { automations: async () => settings ?? Promise.reject(new Error("signed out")), snippets: async () => null },
       system: {
+        executionOptions: async () => ({ models: [{ model: "gpt-6.3-astra", isDefault: true }] }),
         // Usage that can't be read counts as free.
         usageLimits: async ({ providerId }: { providerId: string }) => ({
           [providerId]: providerId === "acp-antigravity"
@@ -5205,6 +5308,10 @@ describe("loop fallback", () => {
     };
     expect([await run(), await run(), moves]).toEqual(["codex", "codex", ["acp-antigravity", "codex"]]);
     expect(texts[1]).toContain("this run is on Codex · gpt-6-luna instead of this loop's own Claude Code · claude-opus-5-5[1m], because Claude Code is at its plan limit");
+    // Healing the fallback model must still bring this thread back to Claude after the reset (#5091).
+    await run("model unavailable: model_rejected");
+    expect([await run(), thread.model]).toEqual(["codex", "gpt-6.3-astra"]);
+    expect(texts.at(-1)).toContain("instead of this loop's own Claude Code");
     // Usage is read again after its one-minute cache.
     vi.useFakeTimers({ toFake: ["Date"] });
     onTestFinished(() => void vi.useRealTimers());
@@ -6264,6 +6371,246 @@ print(readers.drop_invented(sys.argv[2], {"c-1a2b3c4d", "c-abcdefab"}))`,
   });
 });
 
+describe("workflow scan credential masking (#2823)", () => {
+  const key = ["fk7Qa92L", "mZx81TrPw"].join(""); // made up, split for the secret scan
+  const fence = "```";
+  const python = (script: string, ...args: string[]) => {
+    const run = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        `import json, os, sys, time; sys.path.insert(0, sys.argv[1]); import extract, readers\n${script}`,
+        join(import.meta.dirname, "../skills/workflow-scan"),
+        ...args,
+      ],
+      { encoding: "utf8", timeout: 20_000 },
+    );
+    expect(run.stderr).toBe("");
+    return JSON.parse(run.stdout);
+  };
+
+  it("hides a labeled value and keeps ordinary text", () => {
+    const cases: [string, string][] = [
+      [
+        "The password is Bluebird!42. Please log in",
+        "The password is [masked]",
+      ],
+      [
+        `my API key is ${key}. Build an app`,
+        "my API key is [masked]. Build an app",
+      ],
+      [`API key: ${key}`, "API key: [masked]"],
+      [
+        `here is the Acme API key ${key} use it`,
+        "here is the Acme API key [masked] use it",
+      ],
+      [
+        `Here is my API key:\n${key}\nThanks`,
+        "Here is my API key: [masked] Thanks",
+      ],
+      [`${key} is my Acme key`, "[masked] is my Acme key"],
+      [`${key} is my API key`, "[masked] is my API key"],
+      ["I changed my password to orchid", "I changed my password to [masked]"],
+      [
+        "Your password has been reset to Maple!42",
+        "Your password has been reset to [masked]",
+      ],
+      ["Password: Maple!42&orchid", "Password: [masked]"],
+      [
+        "**Database password:** `Maple2584!`",
+        "**Database password:** `[masked]",
+      ],
+      ["Password\nMaple2584!", "Password [masked]"],
+      [
+        `The password:\n${fence}\nMaple2584!\n${fence}\nThanks`,
+        "The password: [masked] Thanks",
+      ],
+      ["| **Password** | x |", "| **Password** [masked]"],
+      [
+        "| User | Password |\n|---|---|\n| bob | maple |",
+        "| User | Password | |---|---| [masked]",
+      ],
+      [
+        "User | Password\n--- | ---\nbob | orchid",
+        "User | Password --- | --- [masked]",
+      ],
+      [
+        "Name | API Tokens\n--- | ---\nci | qz81Lmx92Kpa",
+        "Name | API Tokens --- | --- [masked]",
+      ],
+      [
+        "| Host | Pwd |\n|---|---|\n| db1 | orchid |",
+        "| Host | Pwd | |---|---| [masked]",
+      ],
+      ["The OAuth 2.0 token is Zebra551x", "The OAuth 2.0 token is [masked]"],
+      [
+        "The verification token is 834216",
+        "The verification token is [masked]",
+      ],
+      ["password for staging is Zebra551x", "password for staging is [masked]"],
+      ["password is wrong, use Hunter22x", "password is wrong, use [masked]"],
+      ["Test credentials: admin / Hunter22x", "Test credentials: [masked]"],
+      [
+        'Use "orchid grove" as your password.',
+        'Use "[masked]" as your password.',
+      ],
+      ["Use 'Bob's garden' as the password", "Use '[masked]' as the password"],
+      [
+        "Use Bluebird! as your **password**",
+        "Use [masked] as your **password**",
+      ],
+      [
+        'The passphrase is "the river runs west".',
+        'The passphrase is "[masked]',
+      ],
+      [
+        "Here are the passwords we use\n- orchid\n- grove",
+        "Here are the passwords we use [masked]",
+      ],
+      [
+        "Passwords for staging\n- web: orchid\n- db: maple",
+        "Passwords for staging [masked]",
+      ],
+      [
+        "My password\nBluebird!42 (for staging)",
+        "My password [masked] (for staging)",
+      ],
+      [
+        `Here is the password:\n~~~\n${"orchid grove ".repeat(6)}\n~~~`,
+        "Here is the password: [masked]",
+      ],
+      [
+        `my ollama key is ${"a1b2c3d4".repeat(4)}.Xk3LmN8pQr2sTv5wYz7bC9dF`,
+        "my ollama key is [masked]",
+      ],
+      ["authorization: basic dxnlcjpwyxnz", "authorization: basic [masked]"],
+      // The rules before #2823 still run first: a new rule never takes the label their mask needs.
+      [
+        "Authorization: Basic\nToken: Zebra551xq",
+        "Authorization: Basic Token: [masked]",
+      ],
+      ["auth:\nauthkey: kX81mQz2LpT", "auth: [masked] [masked]"],
+      ["Password Bluebird!42\n:)", "Password [masked] :)"],
+      // The value on the line after "is:", also after a blank line.
+      ["Your new password is:\n\nHunter22x", "Your new password is: [masked]"],
+      [`My API key is:\n${key}`, "My API key is: [masked]"],
+      // A code fence whose language tag the old rules took for the value.
+      ...["sh", "bash", "text", "json", "env"].flatMap((tag) =>
+        ["password:", "token:"].map((label): [string, string] => [
+          `${label}\n${fence}${tag}\nexport X=Hunter22x\n${fence}\nThanks`,
+          `${label} [masked] Thanks`,
+        ]),
+      ),
+      ["the pwd is Hunter22x", "the pwd is [masked]"],
+      ["the password is the-summer-orchard", "the password is [masked]"],
+      ...[
+        "The password is required",
+        "Passwords should be:\n- unique\n- long",
+        "The token is?\nPlease confirm",
+        "Use your password to log in",
+        "the password reset page is broken, please fix it",
+        "The auth token is expired after an hour",
+        "Fix the token bug from commit a1b2c3d4e5f6",
+        "the secret scan is in thread thr_kjs8d5qg9n",
+        "The secret name is database_password",
+        "The tokenizer is 30% faster",
+        "revert 9f8e7d6c5b4a39281706f5e4d3c2b1a",
+        "order 4929123412341234 was paid twice",
+        "the createOAuth2AccessToken function returns null",
+        "getAccessToken() returns null",
+        "ids like V1StGXR8Z5jdHi6BmyT are the key takeaway",
+        "set max_tokens to 4096, 8k tokens is the limit",
+        "Reset my password\nThen deploy the site",
+        "pwd\nnpm run deploy",
+        "pwd | pbcopy",
+        "Password reset flow\n- step one\n- step two",
+        "| Model | Input tokens | Output tokens |\n|---|---|---|\n| opus | 1200 | 340 |",
+        "Model | Token cost | Tokens used\n--- | --- | ---\nopus | $0.12 | 1200",
+        // Usage reports below a label: their own header says they are counts.
+        ...["Tokens:", "Token usage:", "Tokens used:"].flatMap((label) => [
+          `${label}\n| Model | Input tokens | Output tokens |\n|---|---|---|\n| opus | 1200 | 340 |`,
+          `${label}\nModel | Token cost | Tokens used\n--- | --- | ---\nopus | $0.12 | 1200`,
+        ]),
+        // A label only points at its own value, never at code names, tickets, files or emails on its line.
+        "Fix password reset in getOAuth2Token() for ticket ABC-1234",
+        "The token refresh in src/auth/tokenStore2.ts v2.3.1 for bob42@example.com",
+        "The token is refreshed every hour",
+        "The API key is getOAuth2Token()",
+      ].map((text): [string, string] => [text, text.replace(/\n/g, " ")]),
+    ];
+    expect(
+      python(
+        "print(json.dumps([extract.clean(t) for t in json.loads(sys.argv[2])]))",
+        JSON.stringify(cases.map(([text]) => text)),
+      ),
+    ).toEqual(cases.map(([, masked]) => masked));
+  });
+
+  it("keeps later text outside reader and session limits when a mask shortens a message", () => {
+    const excerpts = python(
+      `text = "The password is orchid. " + "background " * 42 + "\\nHiddenTail"
+chat = extract.record("claude-code", "s", "p", 1, None, "demo", [text, "x " * 150, "y " * 75, "HiddenFollowUp"], text)
+print(json.dumps([extract.chat_block(chat, 900), extract.chat_block(chat, 6000, full=True).split("last agent reply: ")[1]]))`,
+    );
+    for (const excerpt of excerpts) {
+      expect(excerpt).toContain("The password is [masked]");
+      expect(excerpt).not.toContain("Hidden");
+    }
+  });
+
+  it("stays fast on long pasted text", () => {
+    const slow = python(
+      "def took(t, old): s = time.perf_counter(); extract.clean(t, old=old); return time.perf_counter() - s\nprint(json.dumps([t[:7] for t in ['123456,' * 15000, 'my token ' * 11000, 'token: ' * 14000, '- reset my password\\n' * 5000, '| Password | x |\\n' * 6000, '| Password |\\n' + '-' * 50000 + '+\\n| x |', '* ' * 50000 + '|', '| Password |\\n' + '|' * 50000 + '-x\\n| x |'] for old in (False, True) if took(t, old) > 3]))",
+    );
+    expect(slow).toEqual([]);
+  });
+
+  it("masks chats an older version saved, in the index and in a reader's slice", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bb-2823-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const result = python(
+      `d, key = sys.argv[2], sys.argv[3]; os.makedirs(d + "/slices")
+old = {"title": "API key: " + key, "first": "x", "user": ["my API key is " + key, "password orchidgrove is what we use", "The verification token 834216 is valid", "User | Pwd --- | --- bob | orchid", "getAccessToken() returns null"], "reply": "Password Bluebird!"}
+new = {**old, "title": "t", "user": ["password: kept as saved"], "reply": "", "masks": extract.MASKS}
+open(d + "/index.jsonl", "w").write(json.dumps(old) + "\\n" + json.dumps(new) + "\\n")
+open(d + "/slices/progress.json", "w").write("null")
+open(d + "/slices/slice-01.txt", "w").write("### c-1a2b3c4d · repo: token: app · 1 msgs\\ntitle: API key: " + key + "\\n> hi\\n")
+untitled = [extract.record("claude-code", "s", "p", 1, None, None, [t], "")["title"] for t in ["My password\\nBluebird!42 (for staging)", "Authorization: Basic password\\n**41230317**"]]
+long = [extract.record("claude-code", "s", "p", 1, None, None, [t], "")["user"][0][-30:] for t in ["a " * 290 + "my API key is " + key + " and more", "| User | Password |\\n|---|---|\\n" + "| bob | maple |\\n" * 50 + "tail words"]]
+print(json.dumps({"index": [[c["title"], *c["user"], c["reply"]] for c in extract.load(d)], "slice": readers.slice_text(d, "01"), "untitled": untitled, "long": long}))`,
+      dir,
+      key,
+    );
+    expect(result).toEqual({
+      index: [
+        [
+          "API key: [masked]",
+          "my API key [masked]",
+          "password [masked]",
+          "The verification token [masked]",
+          "User | Pwd [masked]",
+          "getAccessToken() returns null",
+          "Password [masked]",
+        ],
+        ["t", "password: kept as saved", ""],
+      ],
+      slice:
+        "### c-1a2b3c4d · repo: token: app · 1 msgs\ntitle: API key: [masked]\n> hi\n",
+      // An untitled chat's title: the first message masked twice, as before #2823, then the new rules.
+      untitled: [
+        "My password [masked] (for staging)",
+        "Authorization: Basic [masked] [masked]",
+      ],
+      // Cut where the old rules cut, so the new masks bring in no text they left out, and a value across the cut stays hidden.
+      long: [
+        " a a a my API key is [masked]…",
+        "Password | |---|---| [masked]…",
+      ],
+    });
+  });
+});
+
 describe("scan readers on Windows (#2810)", () => {
   it("start the app's ROOM_CLI_CMD when it exists, else room-cli on PATH", async () => {
     const dir = await mkdtemp(join(tmpdir(), "bb-2810-"));
@@ -7123,6 +7470,25 @@ describe("workflow scan cleanup (#3076)", () => {
       .toEqual(["copied", "current", "legacy", "standalone"]);
   });
 
+  it("indexes JSONL chats when Windows blocks SQLite and reports only databases present (#5066)", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "room-5066-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const sessions = join(dir, ".pi/agent/sessions");
+    await mkdir(sessions, { recursive: true });
+    await writeFile(join(sessions, "chat.jsonl"), JSON.stringify({
+      type: "message", message: { role: "user", content: "Review the latest release notes" },
+    }));
+    await writeFile(join(dir, "_sqlite3.py"), 'raise ImportError("DLL load failed")');
+    await writeFile(join(dir, "state.db"), "");
+    const extract = join(import.meta.dirname, "../skills/workflow-scan/extract.py");
+    const result = spawnSync("python3", ["-B", extract, "index", join(dir, "scan")], {
+      encoding: "utf8",
+      env: { ...process.env, HOME: dir, USERPROFILE: dir, HERMES_HOME: dir, PYTHONPATH: dir },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout).by_agent).toEqual({ pi: 1, "hermes error: ImportError": 1 });
+  });
+
   it("reads OpenCode 2's session_v2 tables and each session OpenCode 1 left behind once (#4323)", async () => {
     const dir = await mkdtemp(join(tmpdir(), "bb-4323-"));
     onTestFinished(async () => {
@@ -7211,6 +7577,22 @@ describe("buildFixLoopPrompt", () => {
       }),
     ).toContain('Fix my paused Cloud loop "Daily digest" (11111111-1111-4111-8111-111111111111).');
   });
+});
+
+it("keeps reading startup items after a non-dictionary plist (#5100)", () => {
+  const script = [
+    "import collect, io, json, plistlib",
+    "files = {'a.plist': plistlib.dumps([]), 'b.plist': plistlib.dumps({'ProgramArguments': ['Demo']}, fmt=plistlib.FMT_BINARY)}",
+    "collect.glob.glob = lambda pattern: list(files) if 'LaunchDaemons' in pattern else []",
+    "collect.open = lambda path, mode: io.BytesIO(files[path])",
+    "print(json.dumps(collect.startup_items()))",
+  ].join("\n");
+  const out = spawnSync("python3", ["-B", "-c", script], {
+    cwd: join(import.meta.dirname, "../skills/cyber-scan"),
+    encoding: "utf8",
+  });
+  expect(out.status, out.stderr).toBe(0);
+  expect(JSON.parse(out.stdout)).toEqual(["a.plist -> unreadable", "b.plist -> Demo"]);
 });
 
 describe("cyber scan repo discovery (#2762)", () => {

@@ -192,6 +192,8 @@ export interface ChromiumCookieSource {
   keychainAccount: string | undefined;
   linuxSecretApplication: string | undefined;
   platform: NodeJS.Platform;
+  /** The app's data folder: the snapshot is staged in its `.cloudroom-tmp`. */
+  dataDir: string;
 }
 
 export async function readChromiumCookies(
@@ -202,6 +204,7 @@ export async function readChromiumCookies(
   try {
     return await withCookieDatabaseSnapshot(
       source.cookieDatabasePath,
+      source.dataDir,
       (database) => readChromiumCookieDatabase(database, keys),
     );
   } catch (error) {

@@ -604,7 +604,7 @@ export function registerSpawnCommand(
     )
     .option(
       "--model <model>",
-      "Model ID for the thread. Omit to use the project's remembered default for the resolved provider",
+      "Model ID for the thread. Required with --machine cloud or --experiment. Otherwise omit to use the project's remembered default for the resolved provider",
     )
     .option(
       "--reasoning-level <level>",

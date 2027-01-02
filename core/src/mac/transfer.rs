@@ -285,11 +285,14 @@ pub(super) async fn push(socket: &str, source: &str, target: &str) -> io::Result
     // name that a cancel removes, with any staged pieces. `used` refuses a taken name before the unpack and again
     // right before the move, after `mkdir -p` made any `..` real; POSIX `mv` can't refuse to replace, so a
     // microsecond race remains. `place` prints where the copy landed. Kept short for the Ask-first dialog.
+    // Older helpers unpack directly into existing folders. Probe a disposable file there for timestamp support (#686).
     let unpack = |pieces: &str| {
         format!(
             "d={}; n={}; p=$(dirname -- \"$d\"); mkdir -p -- \"${}\" || exit 1; used() {{ [ -e \"$d\" ] || [ -L \"$d\" ] && \
              printf '%s already exists; nothing was copied\\n' \"$d\" >&2; }}; if [ -d \"$d\" ]; then x=$d; to=${{d%/}}/$n; \
-             else used && exit 1; x=$(mktemp -d \"$p/.cloudroom.XXXXXX\"); trap 'rm -rf \"$x\"{pieces}; exit 1' 1 2 15; to=$d; fi; ",
+             else used && exit 1; x=$(mktemp -d \"$p/.cloudroom.XXXXXX\"); trap 'rm -rf \"$x\"{pieces}; exit 1' 1 2 15; to=$d; fi; \
+             mtime=; ( [ -n \"$x\" ] && probe=$(mktemp \"$x/.cloudroom.XXXXXX\" 2>/dev/null) || exit 0; \
+             trap 'rm -f -- \"$probe\"' EXIT; touch -h -t 200001010000 \"$probe\" 2>/dev/null ) || mtime=-m; ",
             quote(target),
             literal(&name.to_string_lossy()),
             if target.ends_with('/') { 'd' } else { 'p' },
@@ -303,7 +306,7 @@ pub(super) async fn push(socket: &str, source: &str, target: &str) -> io::Result
         |staged: Option<&str>| json!({"name":name.to_string_lossy(),"to":target,"staged":staged});
     let out = if size <= LIMIT as u64 {
         let input = fs::read(&archive.0)?;
-        let unpack = format!("{}tar -xzf - -C \"$x\"; {place}exit $s", unpack(""));
+        let unpack = format!("{}tar $mtime -xzf - -C \"$x\"; {place}exit $s", unpack(""));
         match run(socket, unpack, &input, true, copy(None)).await? {
             (Some(0), stdout, _) => stdout,
             (_, _, stderr) => return Err(failed(&stderr)),
@@ -323,7 +326,7 @@ pub(super) async fn push(socket: &str, source: &str, target: &str) -> io::Result
         // Only the unpack changes the Mac, so Ask first asks once. It removes the staging itself, and an
         // unknown outcome (`?`) leaves it alone, so cleanup never deletes files an unpack is still reading.
         let unpack = format!(
-            "{}cat {dir}/* | tar -xzf - -C \"$x\"; {place}rm -rf {dir}; exit $s",
+            "{}cat {dir}/* | tar $mtime -xzf - -C \"$x\"; {place}rm -rf {dir}; exit $s",
             unpack(&format!(" {dir}"))
         );
         // Read-only commands from any sandbox may write in /tmp/cloudroom.*, even after `stage` checked it, so the Mac

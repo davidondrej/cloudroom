@@ -66,6 +66,26 @@ async function withCheckoutMutationAdmission<T>(
   });
 }
 
+export async function withCheckoutMutationLock<T>(args: {
+  checkoutPath: string;
+  resolveGitDir: () => Promise<string>;
+  work: ProcessLocalQueuedLockWork<T>;
+  signal?: AbortSignal;
+}): Promise<T> {
+  return withCheckoutMutationAdmission(
+    args.checkoutPath,
+    async () => {
+      const gitDir = await args.resolveGitDir();
+      return withProcessLocalQueuedLocks({
+        locks: [{ key: path.resolve(gitDir) }],
+        signal: args.signal,
+        work: args.work,
+      });
+    },
+    args.signal,
+  );
+}
+
 async function tryResolveCheckoutMutationLockSpec(
   checkoutPath: string,
   options: GitProcessOptions,

@@ -19,6 +19,7 @@ import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import { seedHost, seedPrimaryHost, seedThreadFixture, seedTurnStarted } from "../helpers/seed.js";
 import { withTestHarness } from "../helpers/test-app.js";
 import { checksOutCrlf, repoPlace } from "../../src/services/cloudroom/project-copy.js";
+import { binding } from "../../src/services/cloudroom/store.js";
 import { landForkCode, sourceCode } from "../../src/services/cloudroom/fork.js";
 import {
   allowance,
@@ -221,6 +222,27 @@ function localCloud(home: string, workspace = home) {
     sessionWorkspace: async () => ({ path: workspace, branch: null, head: null }),
   } as unknown as CloudroomClient;
 }
+
+it.skipIf(process.platform !== "linux")("Teleport suggests .gitignore for oversized changes only when Git lists the files", async () => {
+  const home = await mkdtemp(join(tmpdir(), "teleport-size-"));
+  try {
+    const workspace = join(home, "project");
+    await mkdir(workspace);
+    await writeFile(join(workspace, "large.bin"), Buffer.alloc(2 * 1024 ** 2));
+    await writeFile(join(workspace, ".gitignore"), "large.bin\n");
+    const copy = () => cloudChanges(localCloud(home), workspace, null, Date.now(), 1);
+    await expect(copy()).rejects.toMatchObject({
+      body: { code: "cloud_changes_too_large", message: expect.not.stringContaining("add them to .gitignore") },
+    });
+
+    execFileSync("git", ["init", "-q", workspace]);
+    execFileSync("git", ["-C", workspace, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base"]);
+    await writeFile(join(workspace, ".gitignore"), "");
+    await expect(copy()).rejects.toThrow("add them to .gitignore");
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+});
 
 it.skipIf(process.platform !== "linux")("Teleport removes its archive when the pack response is lost", async () => {
   const home = await mkdtemp(join(tmpdir(), "teleport-lost-response-"));
@@ -467,6 +489,33 @@ it.skipIf(process.platform !== "linux")("A Windows Teleport refuses a link out o
   } finally {
     Object.defineProperty(process, "platform", platform);
     await rm(home, { recursive: true, force: true });
+  }
+});
+
+it.skipIf(process.platform !== "linux")("Mac Teleport skips absorbed AppleDouble metadata but copies real ._ files", async () => {
+  const temp = mkdtempSync(join(tmpdir(), "cloudroom-teleport-mac-"));
+  const root = join(temp, "local");
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  try {
+    mkdirSync(root);
+    mkdirSync(join(temp, "docs"));
+    const files = ["docs/note", "docs/._note", "docs/._.", "docs/draft", "docs/._draft"];
+    for (const file of files) writeFileSync(join(temp, file), file);
+    const archive = execFileSync("tar", ["-czf", "-", "-C", temp, ...files]);
+    // macOS tar can list sidecars but fold them into the file and folder on extraction.
+    writeFileSync(join(temp, "tar"), `#!/bin/sh
+if [ "$1" = -xzf ]; then set -- "$@" --exclude=docs/._note --exclude=docs/._.; fi
+exec /usr/bin/tar "$@"
+`, { mode: 0o755 });
+    vi.stubEnv("PATH", temp + ":" + process.env.PATH);
+    Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+    await applyChanges(root, archive, "run", null, temp);
+    expect(readFileSync(join(root, "docs/note"), "utf8")).toBe("docs/note");
+    expect(readFileSync(join(root, "docs/._draft"), "utf8")).toBe("docs/._draft");
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+    vi.unstubAllEnvs();
+    rmSync(temp, { recursive: true, force: true });
   }
 });
 
@@ -754,21 +803,34 @@ it.skipIf(process.platform !== "linux").each(["process_lost", "failed"])("rescue
     });
     const service = cloudroom(deps);
     vi.spyOn(service, "teleportClient").mockResolvedValue(client);
-    vi.spyOn(service, "freezeForTeleport").mockResolvedValue({ id: "move", check: vi.fn(), end: vi.fn() });
+    const frozen = { id: "move", check: vi.fn(), end: vi.fn() };
+    const freeze = vi.spyOn(service, "freezeForTeleport").mockResolvedValue(frozen);
     const gone = new CloudroomError("Cloudroom rejected the request (HTTP 409): process unavailable; history does not restore execution", 409);
     vi.spyOn(service, "control").mockRejectedValue(Object.assign(new ApiError(409, "cloudroom_unavailable", gone.message), { cause: gone }));
+    const signedIn = { website: "http://127.0.0.1:1", userId: "acct", token: "t" };
+    const account = vi.spyOn(service.sandboxes, "account").mockResolvedValue(signedIn);
+    const markLocal = vi.spyOn(service.sandboxes, "markLocal").mockResolvedValue(true);
+    const recheck = vi.spyOn(service.sandboxes, "recheckReach");
     const move = () => harness.app.request(`/api/v1/cloudroom/threads/${thread.id}/teleport`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ action: "local" }) });
     vi.stubEnv("ROOM_PI_BRIDGE_SESSION_DIR", folder);
     try {
       expect((await move()).status).toBe(409);
       expect((await move()).status).toBe(409);
+      // Another account signed in mid-move: the move can't be saved under the first, so it stays in Cloud (#5304).
+      freeze.mockImplementationOnce(async () => { account.mockResolvedValue({ ...signedIn, userId: "other" }); return frozen; });
+      expect(await (await move()).json()).toMatchObject({ code: "teleport_unavailable" });
+      account.mockResolvedValue(signedIn);
       expect(client.close).not.toHaveBeenCalled();
       expect(getThread(db, thread.id)?.executionTarget).toBe("cloud");
+      expect(binding(db, thread.id)?.sessionId).toBe("cr_pi");
       const result = await move();
       expect(result.status, await result.text()).toBe(200);
       expect(JSON.parse(readFileSync(join(folder, "native.jsonl"), "utf8"))).toMatchObject({ id: "native", cwd: folder });
       expect(getThread(db, thread.id)).toMatchObject({ executionTarget: "local", status: "idle" });
+      // Asked by the landing itself, not by its send, which can wait behind another move (#5871).
+      expect(recheck).toHaveBeenCalledOnce();
       expect(client.close).toHaveBeenCalledWith("cr_pi", expect.any(String), "move");
+      await vi.waitFor(() => expect(markLocal).toHaveBeenCalledWith(thread.id, "cr_pi", "acct"));
     } finally {
       vi.unstubAllEnvs();
     }

@@ -7,6 +7,7 @@ import { tagOf, type CloudThreadState } from "./cloud-threads.js";
 import { mentionsOpenAISide401 } from "./codex-errors.js";
 import {
   endedTurn,
+  historyProgress,
   projectRecord,
   projectRecords,
   projectShown,
@@ -18,7 +19,7 @@ import {
 } from "./events.js";
 import { checkMemoryKill, closeMemoryOffer } from "./memory-offer.js";
 import { codexOutage } from "./openai-status.js";
-import { connectionFailure, connectionOrReplayFailed, continuedFrom, sessionNotFound, young } from "./protocol.js";
+import { connectionFailure, connectionOrReplayFailed, continuedFrom, isCloudThread, sessionNotFound, young } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { hostedSiteSchema, openHostedBrowserTab } from "./hosting-tab.js";
 import { sandboxThread } from "./sandboxes.js";
@@ -56,26 +57,26 @@ export class CloudStream {
   ) {}
 
   /** An opened thread whose sandbox sleeps reads its history from the website, never waking it (#237). It's shown only:
-   *  the thread's state notes where its jobs stood, and the stream that follows starts there and acts on it. `again`
-   *  reads even past a read that reached this cursor (an archive's catch-up). */
-  readHistory(threadId: string, again = false): Promise<void> {
+   *  the thread's state notes where its jobs stood, and the stream that follows starts there and acts on it. A CLI retry or
+   *  archive catch-up can read past a cursor the screen already reached. */
+  readHistory(threadId: string, reason: "screen" | "archive" | "cli" = "screen"): Promise<void> {
     const saved = binding(this.rt.host.db, threadId), session = saved?.sessionId, at = `${session}:${saved?.cursor}`;
     const entry = this.rt.state(threadId), last = entry.historyState;
     if (last === "reading") return entry.historyRead ?? Promise.resolve();
-    if (!saved || !session || (!again && last === at) || (last?.startsWith("retry:") && Date.now() < Number(last.slice(6)))) return Promise.resolve();
+    if (!saved || !session || (reason === "screen" && last === at) || (last?.startsWith("retry:") && Date.now() < Number(last.slice(6)))) return Promise.resolve();
     entry.historyState = "reading";
     const read = (async () => {
       let reached: string | undefined; // Set by the last page: a read cut short runs again.
       try {
         if (!await this.rt.sandboxes.followsThreads().catch(() => false)) return;
         let fetchAfter = saved.cursor;
-        if (fetchAfter === 0 && !this.rt.host.hasShownEvents(threadId)) {
+        if (fetchAfter === 0 && this.needsEarlier(threadId, session)) {
           const cached = this.rt.host.cloudHistoryCache?.get<SessionRecord>(threadId, session);
           if (cached && cached.fromStart && cached.records.length > 0 && !this.rt.peek(threadId)?.stream) {
-            await this.earlierSessions(threadId, continuedFrom(cached.records));
+            await this.earlierSessions(threadId, session, continuedFrom(cached.records), reason === "cli");
             const currentAfterEarlier = binding(this.rt.host.db, threadId);
             if (!currentAfterEarlier || currentAfterEarlier.sessionId !== session || this.rt.peek(threadId)?.stream) return;
-            const cachedTypes = projectShown(this.rt.host.db, threadId, cached.records).types;
+            const cachedTypes = projectShown(this.rt.host.db, threadId, cached.records, "more").types;
             if (cachedTypes.length) this.rt.notify(threadId, [...new Set(cachedTypes)], false);
             fetchAfter = binding(this.rt.host.db, threadId)?.cursor ?? fetchAfter;
           }
@@ -89,7 +90,7 @@ export class CloudStream {
               // Cache write failures (e.g. disk full) must never block network history replay.
             }
           }
-          if (first && fetchAfter === 0 && !this.rt.host.hasShownEvents(threadId)) await this.earlierSessions(threadId, continuedFrom(page.records));
+          if (first && fetchAfter === 0 && this.needsEarlier(threadId, session)) await this.earlierSessions(threadId, session, continuedFrom(page.records), reason === "cli");
           const current = binding(this.rt.host.db, threadId);
           if (!current || current.sessionId !== session || this.rt.peek(threadId)?.stream) return;
           const state: CloudThreadState = this.rt.threadStates.get(threadId) ?? { ...this.rt.firstState(threadId), session, actFrom: 0 };
@@ -97,16 +98,18 @@ export class CloudStream {
           const until = Math.max(-1, ...page.records.filter((record) => recordSaving(record) === "alone").map((record) => record.sequence));
           const history = state.history?.session === session ? state.history : until >= 0 ? { session, from: current.cursor } : undefined;
           if (history && until >= (history.until ?? -1)) this.rt.threadStates.set(threadId, { ...state, history: { ...history, until } });
-          const eventTypes = page.records.length ? projectShown(this.rt.host.db, threadId, page.records).types : [];
+          if (page.more && !page.records.length) throw new Error("Cloud history page did not advance");
+          const eventTypes = projectShown(this.rt.host.db, threadId, page.records, page.more ? "more" : undefined).types;
           if (page.records.some((record) => record.kind === "rewind" || record.kind === "context_cleared")) this.rt.host.notifyThread(threadId, ["history-rewritten"]);
           if (eventTypes.length) this.rt.notify(threadId, [...new Set(eventTypes)], false);
           // An archive's catch-up is the child's last read, and no stream follows to act on it: its tells to its parent
           // go now. The read starts past the saved cursor, so none was sent before.
-          if (again) for (const record of page.records) if (record.kind === "parent_tell" && record.sequence > (state.actFrom ?? Infinity)) this.children.tellParent(threadId, record.data);
+          if (reason === "archive") for (const record of page.records) if (record.kind === "parent_tell" && record.sequence > (state.actFrom ?? Infinity)) this.children.tellParent(threadId, record.data);
           const nextCursor = binding(this.rt.host.db, threadId)?.cursor;
           if (nextCursor !== undefined && nextCursor > current.cursor) this.rt.state(threadId).needsStatusSync = true;
-          if (!page.more || !page.records.length) { reached = `${session}:${nextCursor}`; break; }
-          pageAfter = binding(this.rt.host.db, threadId)!.cursor;
+          if (!page.more) { reached = `${session}:${nextCursor}`; break; }
+          if (!nextCursor || nextCursor <= pageAfter) throw new Error("Cloud history page did not advance");
+          pageAfter = nextCursor;
           page = await this.rt.sandboxes.records(threadId, session, pageAfter);
         }
         // The saved history may have finished messages the app still lists as queued.
@@ -123,33 +126,54 @@ export class CloudStream {
     return read;
   }
 
+  private needsEarlier(threadId: string, session: string): boolean {
+    const pending = historyProgress(this.rt.host.db, threadId);
+    return pending ? pending.session !== session : !this.rt.host.hasShownEvents(threadId);
+  }
+
   /** A thread nothing is shown of here yet, whose session continues earlier ones (a switch or move made elsewhere),
    *  shows their history first: up to 5 sessions, oldest first, from the website's saved records (#237, App 4). */
-  private earlierSessions(threadId: string, from: string | undefined): Promise<void> {
-    if (!from) return Promise.resolve();
+  private earlierSessions(threadId: string, session: string, from: string | undefined, exporting = false): Promise<void> {
+    if (binding(this.rt.host.db, threadId)?.sessionId !== session) return Promise.resolve();
+    if (!from) {
+      if (historyProgress(this.rt.host.db, threadId)) return Promise.reject(new Error("Missing Cloud history continuation"));
+      return Promise.resolve();
+    }
     const entry = this.rt.state(threadId);
     if (!entry.earlierLoad) {
-      entry.earlierLoad = this.loadEarlier(threadId, from).finally(() => { const s = this.rt.peek(threadId); if (s) s.earlierLoad = undefined; });
+      entry.earlierLoad = this.loadEarlier(threadId, session, from, exporting).finally(() => { const s = this.rt.peek(threadId); if (s) s.earlierLoad = undefined; });
     }
     return entry.earlierLoad;
   }
 
-  private async loadEarlier(threadId: string, from: string): Promise<void> {
-    if (this.rt.host.hasShownEvents(threadId)) return;
+  private async loadEarlier(threadId: string, current: string, from: string, exporting: boolean): Promise<void> {
+    const db = this.rt.host.db, resume = historyProgress(db, threadId);
     const chain: { session: string; first: { records: SessionRecord[]; more: boolean } }[] = [];
     for (let session: string | undefined = from; session && chain.length < 5 && !chain.some((item) => item.session === session);) {
-      const first = await this.rt.sandboxes.records(threadId, session, 0);
+      const first = await this.rt.sandboxes.records(threadId, session, session === resume?.session ? resume.after : 0);
       chain.unshift({ session, first });
+      if (session === resume?.session) break;
       session = continuedFrom(first.records);
     }
-    if (this.rt.host.hasShownEvents(threadId)) return;
-    for (const { session, first } of chain) {
-      // Each session with its own agent, and where its last page left off.
-      let earlier: EarlierSession = { session, after: 0, nativeId: null, turnId: null, harness: sessionHarness(first.records) };
-      for (let page = first; page.records.length;) {
-        const shown = projectShown(this.rt.host.db, threadId, page.records.filter((record) => record.session_id === session && record.sequence > earlier.after), earlier);
+    if (resume && chain[0]?.session !== resume.session) throw new Error("Cloud session history changed during retry");
+    if (binding(db, threadId)?.sessionId !== current || !this.needsEarlier(threadId, current)) return;
+    const start = ({ session, first }: typeof chain[number]): EarlierSession =>
+      ({ session, after: 0, nativeId: null, turnId: null, harness: sessionHarness(first.records) });
+    for (const [index, item] of chain.entries()) {
+      const { session, first } = item, next = chain[index + 1];
+      let earlier = session === resume?.session ? { ...resume, harness: resume.harness ?? sessionHarness(first.records) } : start(item);
+      for (let page = first; ; ) {
+        const active = binding(db, threadId);
+        if (active?.sessionId !== current || active.cursor !== 0) return;
+        const records = page.records.filter((record) => record.session_id === session && record.sequence > earlier.after);
+        // The last page can be empty. Screens also show the current session while older uploads are missing.
+        if (!records.length && (page.more || (exporting && !earlier.after))) throw new Error("Earlier Cloud history is not available yet");
+        const remaining = page.more ? "more" : next ? start(next) : {
+          session: current, after: 0, nativeId: null, turnId: null, harness: null,
+        };
+        const shown = projectShown(db, threadId, records, remaining, earlier);
+        earlier = shown.earlier ?? earlier;
         if (shown.types.length) this.rt.notify(threadId, [...new Set(shown.types)], false);
-        earlier = { ...shown.earlier ?? earlier, after: Math.max(shown.earlier?.after ?? 0, page.records.at(-1)!.sequence) };
         if (!page.more) break;
         page = await this.rt.sandboxes.records(threadId, session, earlier.after);
       }
@@ -249,7 +273,7 @@ export class CloudStream {
       entry.stream = undefined;
       entry.streamClient = undefined;
     }
-    const controller = new AbortController();
+    const controller: AbortController & { connected?: boolean } = new AbortController();
     // Also ends with a stream that ends by itself, so the requests its connect starts end with it (#4560).
     const finished = new AbortController(),
       live = AbortSignal.any([controller.signal, finished.signal]);
@@ -307,7 +331,7 @@ export class CloudStream {
         for await (const record of client.stream(saved.sessionId!, {
           after: handled, signal: controller.signal,
           onConnected: async () => {
-            connected = true;
+            connected = controller.connected = true;
             await this.onStreamConnected(saved, client, controller.signal, shared, state);
             // After the status sync, so a stream that dropped during it ends first and the list with it (#4560).
             if (!shared) void this.closeArchivedChildren(saved, client, live);
@@ -365,7 +389,7 @@ export class CloudStream {
     // it is the Director's, so this never asks for that again.
     void this.rt.sandboxReach(saved.threadId, saved, false).catch(() => {});
     // Earlier sessions come from a website that lists threads (its saved records); a Core without `continued` has none.
-    const empty = !shared && saved.cursor === 0 && !this.rt.host.hasShownEvents(saved.threadId) && await this.rt.sandboxes.followsThreads().catch(() => false);
+    const empty = !shared && saved.cursor === 0 && this.needsEarlier(saved.threadId, saved.sessionId!) && await this.rt.sandboxes.followsThreads().catch(() => false);
     let snapshot: Session | null = null;
     if (state().actFrom === null || empty) {
       snapshot = await client.session(saved.sessionId!, signal);
@@ -374,7 +398,7 @@ export class CloudStream {
         if (!shared) void this.children.listChildren(saved, client, snapshot.continued?.from).catch((error: unknown) => this.rt.host.warn("Cloud child threads could not be listed", error, { threadId: saved.threadId }));
       }
       // Before this session's records, which the stream holds until this returns.
-      if (empty) await this.earlierSessions(saved.threadId, snapshot.continued?.from ?? undefined).catch((error: unknown) => this.rt.host.warn("A Cloud thread's earlier history could not be read", error, { threadId: saved.threadId }));
+      if (empty) await this.earlierSessions(saved.threadId, saved.sessionId!, snapshot.continued?.from ?? undefined).catch((error: unknown) => this.rt.host.warn("A Cloud thread's earlier history could not be read", error, { threadId: saved.threadId }));
     }
     this.checkQueue(saved, client, signal);
     this.transfers.resumeCopy(saved.threadId, client);
@@ -542,7 +566,7 @@ export class CloudStream {
     // Core reports a record of its own thread that names its wake (Core 1): that Core and website take it from here.
     const owed = (r: SessionRecord) => listing && typeof (r.data as { wake?: unknown } | null)?.wake === "string" && (r.data as { user?: unknown }).user !== true;
     if ((record.kind === "child" || record.kind === "child_thread") && record.data && typeof record.data === "object" && "id" in record.data && typeof record.data.id === "string") {
-      await this.children.followChild(saved, client, record.data.id, acts(record)).catch((error: unknown) => this.rt.host.warn("A Cloud child thread could not be shown", error, { threadId: saved.threadId }));
+      await this.children.followChild(saved, client, record.data.id, acts(record), signal).catch((error: unknown) => this.rt.host.warn("A Cloud child thread could not be shown", error, { threadId: saved.threadId }));
       if (signal.aborted) return null;
     }
     // Records past what this computer's jobs handled; ones the website's history only showed count too.
@@ -595,10 +619,15 @@ export class CloudStream {
     // for the retry.
     const behind = owned ? await this.children.reports.queued(saved.threadId) : false;
     const unsent = owned && !behind ? await this.children.noticeCloudParent(saved.threadId, owned, turn).then(() => false, () => true) : false;
-    const teleporting = Boolean(owned) && !behind && this.children.teleportingParent(saved.threadId);
+    // A Local parent never hears from, nor gets the edits of, a subagent a teammate may steer (#5871). Unconfirmed, the
+    // report is kept as an unsent one. `null`: parent was Cloud, absent, or moving, so `guestMark` wasn't asked.
+    const steered = owned && !behind && !unsent ? await this.children.steeredHome(saved.threadId).catch(() => undefined) : null;
+    const teleporting = Boolean(owned) && !behind && steered !== true && this.children.teleportingParent(saved.threadId);
     // A Local parent hears once the child's edits are in its repo, so the report waits for them.
-    const homing = owned !== null && !behind && !teleporting && this.children.edits(saved.threadId, turn, owned) !== null;
-    const held = owned && (behind || unsent || teleporting || homing) ? owned : null;
+    const homing = owned !== null && !behind && !teleporting && steered === false && this.children.edits(saved.threadId, turn, owned) !== null;
+    const localAfter = () => { const p = this.children.reportedParent(this.rt.host.getThread(saved.threadId)); return Boolean(p && !isCloudThread(p)); };
+    const uncheckedLocal = owned !== null && !behind && !unsent && !teleporting && steered === null && localAfter();
+    const held = owned && (behind || unsent || teleporting || homing || uncheckedLocal || steered === undefined) ? owned : null;
     if (held) await this.children.reports.hold(saved.threadId, held, turn, cause);
     const receipt = fresh && record.kind === "receipt" ? record.data as { request_id?: string; command?: string; state?: string; input?: { keep_paused?: boolean } } : null;
     if (receipt?.state === "accepted" && receipt.command === "stop") {
@@ -643,9 +672,10 @@ export class CloudStream {
       this.rt.refreshGitStatus(saved.threadId);
     }
     // One behind a queued one, or for a moving parent, goes now; one whose check just failed waits for the retry.
-    if (held) this.children.reports.wait(behind || teleporting || homing);
+    if (held) this.children.reports.wait(behind || teleporting || homing || uncheckedLocal);
     else if (owned) {
-      this.children.tellLocalParent(saved.threadId, owned, turn, cause);
+      if (steered === false) this.children.tellLocalParent(saved.threadId, owned, turn, cause);
+      else if (steered === null && localAfter()) void this.children.reports.hold(saved.threadId, owned, turn, cause).then(() => this.children.reports.wait(true), () => {});
       this.children.reports.retryKept();
     }
     if (record.kind === "parent_tell" && fresh && acts(record)) this.children.tellParent(saved.threadId, record.data);

@@ -4,7 +4,10 @@ export const LEASE_TIMEOUT_MS = 30_000;
 export const DAEMON_DISCONNECT_GRACE_MS = 5_000;
 // A host daemon waits up to 30 s between reconnect tries, so after a tunnel
 // flap a 30 s grace interrupted threads still running on it (#1956).
-export const DAEMON_ACTIVE_WORK_DISCONNECT_GRACE_MS = 2 * LEASE_TIMEOUT_MS;
+// A busy Windows PC can stall a live daemon for longer. One that died is replaced,
+// and its replacement interrupts the turns at once, without this wait.
+export const DAEMON_ACTIVE_WORK_DISCONNECT_GRACE_MS =
+  process.platform === "win32" ? 5 * 60_000 : 2 * LEASE_TIMEOUT_MS;
 // Workspace setup and thread starts keep main's 30 s.
 export const DAEMON_SETUP_DISCONNECT_GRACE_MS = LEASE_TIMEOUT_MS;
 export const WORKSPACE_DIFF_MAX_DIFF_BYTES = 2 * 1024 * 1024;

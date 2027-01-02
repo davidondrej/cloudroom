@@ -25,6 +25,7 @@ import {
   fetchDispatchTestArtifact,
 } from "./dispatch-helpers.js";
 import { RuntimeManager } from "../../src/runtime-manager.js";
+import { currentProcessTable } from "../../src/thread-processes.js";
 
 type EnvironmentProvisionCommand = Extract<
   HostDaemonCommand,
@@ -377,6 +378,33 @@ describe("CommandRouter", () => {
       }),
     );
   });
+
+  it.runIf(currentProcessTable)(
+    "shares process scans across bulk archives and scans afresh after release",
+    async ({ onTestFinished }) => {
+      const harness = createHarness({ workspacePath: "/tmp/env-router" });
+      const router = createRouter(harness);
+      const list = vi.spyOn(currentProcessTable!, "list").mockResolvedValue([]);
+      onTestFinished(() => list.mockRestore());
+      const reap = vi.spyOn(harness.manager, "reapIdleProviderSessions");
+      const results = await Promise.all(
+        Array.from({ length: 100 }, (_, i) =>
+          runRouterCommand({
+            router,
+            requestId: `archive-${i}`,
+            command: {
+              type: "thread.processes.stop",
+              environmentId: "env-router",
+              threadId: `thr_${i}`,
+            },
+          }),
+        ),
+      );
+      expect(results.every((result) => result.ok)).toBe(true);
+      expect(reap).toHaveBeenCalledTimes(100);
+      expect(list).toHaveBeenCalledTimes(3);
+    },
+  );
 
   it("orders turn.submit and goal commands after the thread's process cleanup in another environment", async () => {
     const harness = createHarness({ workspacePath: "/tmp/env-router" });

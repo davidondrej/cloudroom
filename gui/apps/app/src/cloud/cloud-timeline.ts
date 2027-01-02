@@ -155,19 +155,27 @@ export class CloudThreadEvents {
   speed = "";
   workspacePath: string | null = null;
   private workspaceExact = false;
+  /** `waitUntil`: a child's report waits for the thread's other agents until then (docs/scopes/queue.md). */
   readonly waiting = new Map<
     string,
-    { text: string; content: PromptInput[]; at: number }
+    { text: string; content: PromptInput[]; at: number; waitUntil: number }
   >();
   waitingVersion = 0;
+  /** A Stop holds the queue until a resume. */
+  queuePaused = false;
   /** A command waits for the user's computer to take it (`command_waiting`, core/src/mac/away.rs). */
   commandWaiting = false;
   private remember(
     requestId: string,
-    item: { text: string; content: PromptInput[]; at: number },
+    item: { text: string; content: PromptInput[]; at: number; waitUntil: number },
   ) {
     this.waiting.set(requestId, item);
     this.waitingVersion++;
+  }
+
+  private pauseQueue(paused: boolean) {
+    if (this.queuePaused !== paused) this.waitingVersion++;
+    this.queuePaused = paused;
   }
 
   private forget(requestId: string) {
@@ -243,6 +251,7 @@ export class CloudThreadEvents {
       return [];
     }
     if (record.kind === "context_cleared") {
+      this.pauseQueue(false);
       const out = this.closePiReply();
       this.state = "idle";
       this.turnId = null;
@@ -279,6 +288,8 @@ export class CloudThreadEvents {
     if (record.kind === "receipt") {
       const command = text(data.command);
       const requestId = text(data.request_id);
+      if (data.state === "accepted" && command === "stop") this.pauseQueue(true);
+      if (data.state === "accepted" && command === "resume" && object(data.input).keep_paused !== true) this.pauseQueue(false);
       // Core records Pi's provider separately. The picker and thread list use provider/model.
       const model = text(data.model);
       const provider = object(data.input).harness === "pi" && text(data.provider);
@@ -340,6 +351,7 @@ export class CloudThreadEvents {
             text: promptText(prompt),
             content: parsePromptInput(prompt),
             at: record.timestamp_ms ?? Date.now(),
+            waitUntil: Number(prompt.wait_until) || 0,
           });
         else this.forget(requestId);
       }

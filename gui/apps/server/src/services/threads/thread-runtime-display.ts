@@ -269,6 +269,12 @@ function resolveThreadEnvironmentHostId(
   return getEnvironment(deps.db, thread.environmentId)?.hostId ?? null;
 }
 
+/** While the next agent takes over a failed thread, it reads as starting, so no error card flashes in between. */
+const shownStatus = ({ id, status }: Pick<Thread, "id" | "status">) =>
+  (status === "error" || status === "idle") && isNeverStopInFlight(id)
+    ? "starting"
+    : status;
+
 export function buildThreadStatusChangeMetadata(
   deps: ThreadPromptBannerDeps,
   thread: ThreadWithOptionalLastSender,
@@ -279,7 +285,7 @@ export function buildThreadStatusChangeMetadata(
       EMPTY_THREAD_ACTIVITY,
     runtime: resolveThreadRuntimeState(deps, {
       environmentHostId: resolveThreadEnvironmentHostId(deps, thread),
-      status: thread.status,
+      status: shownStatus(thread),
     }),
     lastSenderThreadId:
       thread.lastSenderThreadId !== undefined
@@ -351,14 +357,14 @@ function toThreadResponseWithHost(
     runtime: resolveThreadRuntimeState(deps, {
       environmentHostId: args.environmentHostId,
       now: args.now,
-      status: thread.status,
+      status: shownStatus(thread),
     }),
   };
 }
 
 import { listThreadTransferProgress, localTeleports, projectCopyProgress, queuedPrompts as cloudQueuedPrompts, teleportProgress } from "../cloudroom/store.js";
 import { asleepSince } from "../cloudroom/cloud-sync.js";
-import { getActiveNeverStopBridge, NEVER_STOP_PROVIDER_ID } from "./never-stop.js";
+import { getActiveNeverStopBridge, isNeverStopInFlight, NEVER_STOP_PROVIDER_ID } from "./never-stop.js";
 
 export function toThreadResponseFromThread(
   deps: ThreadRuntimeDisplayDeps,
@@ -647,7 +653,7 @@ function toThreadListEntryResponseFromLatestSession(
       hostConnected: args.hostConnected,
       latestSession: args.latestSession,
       now: args.now,
-      status: thread.status,
+      status: shownStatus(thread),
     }),
   };
 }

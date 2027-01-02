@@ -26,8 +26,10 @@ export const CLOUDROOM_ACCESS_TOKEN_ENV = "CLOUDROOM_CODEX_ACCESS_TOKEN";
 export const CLOUDROOM_ACCOUNT_ID_ENV = "CLOUDROOM_CODEX_ACCOUNT_ID";
 export const CLOUDROOM_PLAN_TYPE_ENV = "CLOUDROOM_CODEX_PLAN_TYPE";
 
-export const CHILD_REQUEST_TIMEOUT_MS = 60_000;
 export const THREAD_CREATION_BUDGET_MS = 110_000;
+/** A busy Windows PC can take over a minute just to boot Codex. */
+export const CHILD_REQUEST_TIMEOUT_MS =
+  process.platform === "win32" ? THREAD_CREATION_BUDGET_MS : 60_000;
 export const OPTIONAL_CHECK_TIMEOUT_MS = 3_000;
 export const OPTIONAL_POST_INIT_WAIT_MS = 5_000;
 export const INTERRUPT_SETTLE_TIMEOUT_MS = 5_000;

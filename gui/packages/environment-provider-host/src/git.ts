@@ -3,7 +3,7 @@ import {
   experimental_spawnPortableOutputProcess as spawnPortableOutputProcess,
 } from "@cloudroom/plugin-sdk/host";
 import { execFile } from "node:child_process";
-import { lstat, realpath, stat } from "node:fs/promises";
+import { access, lstat, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -125,6 +125,8 @@ function hiddenProgram(key: string, value: string): string | undefined {
 }
 /** A config hook's key (Git 2.54+): `hook.<name>.command` runs on each `hook.<name>.event`. The name is the subsection. */
 const HOOK_KEY = /^hook\.(.*)\.[^.]+$/su;
+/** Any key of a remote, which defines it: the remote's name is the subsection. `remotes.<group>` lists names instead. */
+const REMOTE_KEY = /^remote\.(.*)\.[^.]+$/su;
 /** Git uses the first of these (or runs them all), so no later setting overrides the checkout's: turn off what would run them. */
 const FIRST_WINS_KEYS: [RegExp, string[]][] = [
   // Over SSH an upload or receive pack runs on the server; on this computer only for a remote that is a local path.
@@ -270,8 +272,9 @@ async function stampFiles(
  * and the checkout's `core.unsetEnvVars`, which could drop them.
  * Reads the config with `git config`, which runs nothing, and keeps the answer for the folder until a config file or
  * `.git` changes. Throws for a hook, or a checkout program, whose key no setting can name ("=" in it, or not UTF-8),
- * and for a checkout entry that hides a program key from Git where Git LFS finds it. Git before 2.26 can't tell the
- * checkout's config apart, so it then runs unguarded, or throws when `strict`.
+ * for a checkout entry that hides a program key from Git where Git LFS finds it, and for a checkout remote, or remote
+ * group member, whose name starts with "-". Git before 2.26 can't tell the checkout's config apart, so it then runs
+ * unguarded, or throws when `strict`.
  */
 export async function repoConfigSafety(
   cwd: string,
@@ -477,6 +480,20 @@ export async function repoConfigSafety(
       throw new WorkspaceError(
         "untrusted_git_config",
         `Cloudroom runs no Git in ${cwd}: its own Git config sets ${key}, which Git LFS reads as ${hidden}, a program Cloudroom can't turn off. Remove it from the repository's config.`,
+      );
+    }
+    // `git fetch --all`, and `git fetch <group>` for each name the group lists, put each remote's name on the command
+    // line of the Git they start for it, with no `--end-of-options`. A name that starts with "-" is an option there
+    // (`--upload-pack=<program>`), and no setting can rename it.
+    const remoteNames = trusted
+      ? []
+      : key.startsWith("remotes.")
+        ? value.split(/[ \t\n]/u)
+        : [REMOTE_KEY.exec(key)?.[1] ?? ""];
+    if (remoteNames.some((name) => name.startsWith("-"))) {
+      throw new WorkspaceError(
+        "untrusted_git_config",
+        `Cloudroom runs no Git in ${cwd}: its own Git config sets ${key}, which names a remote that starts with "-", and Git reads that as an option. Rename or remove the remote.`,
       );
     }
     const hook = HOOK_KEY.exec(key);
@@ -732,6 +749,8 @@ export interface GitCommandResult {
   stdout: string;
   stderr: string;
   exitCode: number;
+  /** Set when Git never started, such as "spawn git ENOTCONN" (#2972). */
+  launchError?: string;
 }
 
 export type GitRepositoryState = "not_git" | "no_commits" | "has_commits";
@@ -749,7 +768,36 @@ export interface DefaultBranchRefs {
   originDefaultBranch: string | undefined;
 }
 
-type GitRepoKind = "work-tree" | "bare" | "none";
+export type GitRepoKind = "work-tree" | "bare" | "none";
+
+export type ActiveGitOperationKind =
+  | "rebase"
+  | "merge"
+  | "cherry-pick"
+  | "revert";
+
+const ACTIVE_GIT_OPERATION_MARKERS: ReadonlyArray<
+  readonly [ActiveGitOperationKind, readonly string[]]
+> = [
+  ["rebase", ["rebase-merge", "rebase-apply"]],
+  ["merge", ["MERGE_HEAD"]],
+  ["cherry-pick", ["CHERRY_PICK_HEAD"]],
+  ["revert", ["REVERT_HEAD"]],
+];
+
+export async function detectActiveGitOperationKind(
+  gitDir: string,
+): Promise<ActiveGitOperationKind | null> {
+  for (const [kind, markers] of ACTIVE_GIT_OPERATION_MARKERS) {
+    for (const marker of markers) {
+      try {
+        await access(path.join(gitDir, marker));
+        return kind;
+      } catch {}
+    }
+  }
+  return null;
+}
 
 interface GitOutputBuffer {
   append: (chunk: Buffer) => boolean;
@@ -764,7 +812,7 @@ function describeCommand(args: string[]): string {
   return `git ${args.join(" ")}`;
 }
 
-function createGitCommandCancelledError(
+export function createGitCommandCancelledError(
   args: string[],
   cause?: unknown,
 ): WorkspaceError {
@@ -786,7 +834,7 @@ export function describeGitFailure(args: string[], stderr: string): string {
   return `${describeCommand(args)} failed${stderr ? `: ${stderr}` : ""}`;
 }
 
-function createGitCommandFailedError(
+export function createGitCommandFailedError(
   args: string[],
   stderr: string,
   cause?: unknown,
@@ -1005,72 +1053,160 @@ export async function runGit(
   });
 }
 
-export async function getGitCommonDir(
-  cwd: string,
-  options: GitProcessOptions & { signal?: AbortSignal } = {},
-): Promise<string> {
-  const result = await runGit(["rev-parse", "--git-common-dir"], {
-    cwd,
-    ...options,
-  });
-  const commonDir = result.stdout.trim();
-  if (!commonDir) {
+interface GitRepoQueryRunner {
+  (
+    args: string[],
+    options: GitTimeoutOptions & {
+      cwd: string;
+      allowFailure?: boolean;
+      signal?: AbortSignal;
+    },
+  ): Promise<GitCommandResult>;
+}
+
+export function createGitRepoQueries({
+  runGit: execGit,
+}: {
+  runGit: GitRepoQueryRunner;
+}) {
+  async function getAbsoluteGitDir(
+    cwd: string,
+    options: GitProcessOptions = {},
+  ): Promise<string> {
+    const result = await execGit(["rev-parse", "--absolute-git-dir"], {
+      cwd,
+      ...options,
+    });
+    const gitDir = result.stdout.trim();
+    if (!gitDir) {
+      throw new WorkspaceError(
+        "git_command_failed",
+        `git rev-parse --absolute-git-dir returned no path for ${cwd}`,
+      );
+    }
+    return path.resolve(gitDir);
+  }
+
+  async function getGitCommonDir(
+    cwd: string,
+    options: GitProcessOptions & { signal?: AbortSignal } = {},
+  ): Promise<string> {
+    const result = await execGit(["rev-parse", "--git-common-dir"], {
+      cwd,
+      ...options,
+    });
+    const commonDir = result.stdout.trim();
+    if (!commonDir) {
+      throw new WorkspaceError(
+        "git_command_failed",
+        `git rev-parse --git-common-dir returned no path for ${cwd}`,
+      );
+    }
+    return path.resolve(cwd, commonDir);
+  }
+
+  async function probeGitRepoKind(
+    cwd: string,
+    options: GitTimeoutOptions = {},
+  ): Promise<{ kind: GitRepoKind; stderr: string; launchError?: string }> {
+    const result = await execGit(
+      ["rev-parse", "--is-inside-work-tree", "--is-bare-repository"],
+      { cwd, ...options, allowFailure: true },
+    );
+    if (result.exitCode !== 0) {
+      return {
+        kind: "none",
+        stderr: result.stderr,
+        launchError: result.launchError,
+      };
+    }
+    const [insideWorkTree, bare] = trimOutput(result.stdout).split(/\r?\n/u);
+    if (insideWorkTree === "true") {
+      return { kind: "work-tree", stderr: "" };
+    }
+    if (bare === "true") {
+      return { kind: "bare", stderr: "" };
+    }
+    return { kind: "none", stderr: result.stderr };
+  }
+
+  async function detectGitRepoKind(
+    cwd: string,
+    options: GitTimeoutOptions = {},
+  ): Promise<GitRepoKind> {
+    return (await probeGitRepoKind(cwd, options)).kind;
+  }
+
+  async function detectGitRepo(
+    cwd: string,
+    options: GitTimeoutOptions = {},
+  ): Promise<boolean> {
+    return (await detectGitRepoKind(cwd, options)) === "work-tree";
+  }
+
+  async function detectGitSource(
+    cwd: string,
+    options: GitTimeoutOptions = {},
+  ): Promise<boolean> {
+    return (await detectGitRepoKind(cwd, options)) !== "none";
+  }
+
+  async function ensureGitRepo(
+    cwd: string,
+    options: GitTimeoutOptions = {},
+  ): Promise<void> {
+    if (await detectGitSource(cwd, options)) {
+      return;
+    }
+
     throw new WorkspaceError(
-      "git_command_failed",
-      `git rev-parse --git-common-dir returned no path for ${cwd}`,
+      "not_git_repo",
+      `Path is not a git repository: ${cwd}`,
     );
   }
-  return path.resolve(cwd, commonDir);
-}
 
-async function detectGitRepoKind(
-  cwd: string,
-  options: GitTimeoutOptions = {},
-): Promise<GitRepoKind> {
-  const result = await runGit(
-    ["rev-parse", "--is-inside-work-tree", "--is-bare-repository"],
-    { cwd, ...options, allowFailure: true },
-  );
-  if (result.exitCode !== 0) {
-    return "none";
-  }
-  const [insideWorkTree, bare] = trimOutput(result.stdout).split(/\r?\n/u);
-  if (insideWorkTree === "true") {
-    return "work-tree";
-  }
-  if (bare === "true") {
-    return "bare";
-  }
-  return "none";
-}
+  async function getCurrentBranch(
+    cwd: string,
+    options: GitTimeoutOptions = {},
+  ): Promise<string | undefined> {
+    if (!(await detectGitRepo(cwd, options))) {
+      return undefined;
+    }
 
-export async function detectGitRepo(
-  cwd: string,
-  options: GitTimeoutOptions = {},
-): Promise<boolean> {
-  return (await detectGitRepoKind(cwd, options)) === "work-tree";
-}
+    const result = await execGit(["symbolic-ref", "--quiet", "--short", "HEAD"], {
+      cwd,
+      ...options,
+      allowFailure: true,
+    });
+    if (result.exitCode !== 0) {
+      return undefined;
+    }
 
-async function detectGitSource(
-  cwd: string,
-  options: GitTimeoutOptions = {},
-): Promise<boolean> {
-  return (await detectGitRepoKind(cwd, options)) !== "none";
-}
-
-async function ensureGitRepo(
-  cwd: string,
-  options: GitTimeoutOptions = {},
-): Promise<void> {
-  if (await detectGitSource(cwd, options)) {
-    return;
+    const branchName = trimOutput(result.stdout);
+    return branchName || undefined;
   }
 
-  throw new WorkspaceError(
-    "not_git_repo",
-    `Path is not a git repository: ${cwd}`,
-  );
+  return {
+    getAbsoluteGitDir,
+    getGitCommonDir,
+    probeGitRepoKind,
+    detectGitRepoKind,
+    detectGitRepo,
+    detectGitSource,
+    ensureGitRepo,
+    getCurrentBranch,
+  };
 }
+
+const {
+  getGitCommonDir,
+  detectGitRepo,
+  detectGitSource,
+  ensureGitRepo,
+  getCurrentBranch,
+} = createGitRepoQueries({ runGit });
+
+export { getGitCommonDir, detectGitRepo, getCurrentBranch };
 
 export async function readGitRepositoryState(
   cwd: string,
@@ -1096,27 +1232,6 @@ export async function readGitRepositoryState(
     ...options,
   });
   return trimOutput(result.stdout).length > 0 ? "has_commits" : "no_commits";
-}
-
-export async function getCurrentBranch(
-  cwd: string,
-  options: GitTimeoutOptions = {},
-): Promise<string | undefined> {
-  if (!(await detectGitRepo(cwd, options))) {
-    return undefined;
-  }
-
-  const result = await runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], {
-    cwd,
-    ...options,
-    allowFailure: true,
-  });
-  if (result.exitCode !== 0) {
-    return undefined;
-  }
-
-  const branchName = trimOutput(result.stdout);
-  return branchName || undefined;
 }
 
 export const { readDefaultBranch, readDefaultBranchRefs, hasRef } =

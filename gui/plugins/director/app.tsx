@@ -167,6 +167,10 @@ function Row() {
     return () => document.removeEventListener("visibilitychange", refreshIfVisible);
   }, [phoneSlot, refresh]);
 
+  const agent = view?.config.agent;
+  // A start error is about the old agent, so a new one clears it.
+  useEffect(() => setError(null), [agent?.providerId, agent?.model, agent?.reasoningLevel]);
+
   const threadId = view?.threadId ?? null;
   const active = threadId !== null && activeThreadId === threadId;
   const visible = active || (threadId !== null && (splitLayout?.panes.some((pane) => pane.threadId === threadId) ?? false));

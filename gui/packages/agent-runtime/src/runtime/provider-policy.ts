@@ -10,6 +10,8 @@ import type { AgentRuntimeBridgeLaunch } from "../types.js";
 /** Hermes Python + plugin cold boots often beat the 30 s default RPC timeout on resume/rebuild. */
 const HERMES_SLOW_STARTUP_TIMEOUT_MS = 90_000;
 const CODEX_STEER_TIMEOUT_MS = 120_000;
+/** A busy Windows PC can take over a minute to start an agent, so 30 s failed turns that were still starting (#730). */
+const WINDOWS_SLOW_START_TIMEOUT_MS = 2 * 60_000;
 export const DEFAULT_THREAD_CREATION_REQUEST_TIMEOUT_MS = 2 * 60_000;
 export const FAILED_CONSTRUCTION_RELEASE_TIMEOUT_MS = 5_000;
 export const THREAD_GOAL_CLEAR_EVENT_TIMEOUT_MS = 5_000;
@@ -76,12 +78,19 @@ function policyFor(providerId: string): ProviderSpecialPolicy | undefined {
   return PROVIDER_POLICIES[providerId];
 }
 
-/** Scoped longer RPC timeout for slow-boot providers; leaves other ACP agents at 30 s for offline retry. */
+/** Listing models starts the agent too. Only slow-boot providers wait longer: the server gives the others 30 s. */
+export const modelListRpcTimeoutMs = (providerId: string) =>
+  policyFor(providerId)?.slowStartupDefaultMs;
+
+/** Scoped longer RPC timeout for slow-boot providers and Windows; leaves other ACP agents at 30 s for offline retry. */
 export function slowProviderRpcTimeoutMs(
   providerId: string,
   configuredTimeoutMs?: number,
 ): number | undefined {
-  const defaultMs = policyFor(providerId)?.slowStartupDefaultMs;
+  const defaultMs =
+    process.platform === "win32"
+      ? WINDOWS_SLOW_START_TIMEOUT_MS
+      : policyFor(providerId)?.slowStartupDefaultMs;
   if (defaultMs === undefined) {
     return undefined;
   }

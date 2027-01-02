@@ -45,7 +45,7 @@ describe("promptActionCommandSuggestions", () => {
       },
       {
         kind: "command",
-        name: "automation",
+        name: "loop",
         source: "command",
         origin: "user",
         description: null,
@@ -66,10 +66,10 @@ describe("promptActionCommandSuggestions", () => {
     expect(
       promptActionCommandSuggestions({
         promptActions,
-        query: "auto",
+        query: "lo",
         trigger: "/",
       }).map((suggestion) => suggestion.name),
-    ).toEqual(["automation"]);
+    ).toEqual(["loop"]);
   });
 });
 

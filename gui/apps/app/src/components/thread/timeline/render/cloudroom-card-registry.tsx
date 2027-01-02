@@ -15,7 +15,7 @@ import { isLocalModelLoadErrorRow, LatestLocalModelErrorRowIdContext, LocalModel
 import { isOfflineRow, OfflineRow } from "../OfflineRow.js";
 import { OutageRow } from "../OutageRow.js";
 import { LatestPlanLimitRowIdContext } from "../plan-limit-agents.js";
-import { NeverStopReturnRow, PlanLimitAccountSwitchedRow, PlanLimitPastRow, PlanLimitRow, PlanLimitSwitchedRow } from "../PlanLimitRow.js";
+import { FirstFailureRow, NeverStopReturnRow, PlanLimitAccountSwitchedRow, PlanLimitPastRow, PlanLimitRow, PlanLimitSwitchedRow } from "../PlanLimitRow.js";
 import { ProviderCliProblemRow, providerCliProblem } from "../ProviderCliProblemRow.js";
 import { timelineRowHorizontalPaddingClassName, type TimelineRowHorizontalPadding } from "../work/row-chrome.js";
 import type { TimelineRowsListSpacing } from "./projection.js";
@@ -77,6 +77,7 @@ export function matchPreConversationCloudroomCard(
   }
   if (row.kind === "system" && row.systemKind === "operation" && row.operationKind !== "parent-change") {
     if (row.neverStopReturn) return hit(<NeverStopReturnRow toProvider={row.neverStopReturn.toProvider} className={padClass} />);
+    if (row.firstFailure) return hit(<FirstFailureRow failure={row.firstFailure} detail={row.detail} className={padClass} />);
     if (row.creditRefund) return hit(<CreditRefundNotice refund={row.creditRefund} createdAt={row.createdAt} className={padClass} />);
   }
   if (isOfflineRow(row)) return hit(<OfflineRow row={row} className={padClass} />);

@@ -1,4 +1,4 @@
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { CALLER_TOKEN_HEADER } from "@cloudroom/config/caller-proof";
@@ -15,7 +15,11 @@ import { CloudroomError } from "../../src/services/cloudroom/client.js";
 import { CloudSync, type SyncHost } from "../../src/services/cloudroom/cloud-sync.js";
 import { CloudThreadStates } from "../../src/services/cloudroom/cloud-threads.js";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
-import { binding, saveBinding } from "../../src/services/cloudroom/store.js";
+import {
+  binding,
+  localTeleports,
+  saveBinding,
+} from "../../src/services/cloudroom/store.js";
 import type { SandboxDirectory, ThreadChange, ThreadPage } from "../../src/services/cloudroom/sandboxes.js";
 import { createMockHubSocket } from "../helpers/mock-hub-socket.js";
 import { createTestAppHarness } from "../helpers/test-app.js";
@@ -426,6 +430,247 @@ it("persists failed archives for retry, cancels on restore, drops permanent erro
     expect(savedAfter.archivesSynced).toBe(true);
     expect(savedAfter.pendingArchivesByAccount).toEqual({});
     expect(savedAfter.archived).toEqual(expect.arrayContaining([parent.id, ghost.id]));
+  } finally {
+    service.stop();
+    await harness.cleanup();
+  }
+});
+
+it("sends a move to Local the website missed on a later sync, only while it applies and never for a newer session (#5304)", async () => {
+  const { harness, service, parent, child, website } =
+    await archiveFixture(false);
+  try {
+    const local = (id: string) =>
+      createThread(harness.db, harness.hub, {
+        id,
+        projectId: parent.projectId,
+        executionTarget: "local",
+        providerId: "codex",
+        status: "idle",
+      });
+    const moved = local("thr_moved"),
+      paused = local("thr_paused"),
+      signedOut = local("thr_signed_out"),
+      starting = local("thr_starting"),
+      refused = local("thr_refused");
+    // Deleted here since: the move is its session's, so it is still sent.
+    harness.db
+      .update(threads)
+      .set({ deletedAt: Date.now() })
+      .where(eq(threads.id, moved.id))
+      .run();
+    // A Teleport back to Cloud is starting: its binding has no session yet.
+    harness.db
+      .insert(cloudroomThreads)
+      .values({
+        threadId: starting.id,
+        coreUrl: "sandbox:x",
+        startRequestId: "teleport_x",
+        model: "test-model",
+        reasoning: "medium",
+      })
+      .run();
+    const sent: string[] = [];
+    let down = true,
+      gate: Promise<void> | null = null;
+    vi.spyOn(service.sandboxes, "markLocal").mockImplementation(
+      async (thread) => {
+        sent.push(thread);
+        if (thread === moved.id) await gate;
+        if (thread === refused.id)
+          throw new CloudroomError("Invalid thread.", 400);
+        // Only a 400 is for good: a database blip, a sign-out or an outage keeps the move.
+        if (down)
+          throw thread === paused.id
+            ? new CloudroomError("Cloud is paused.", 503, "cloud_paused")
+            : thread === signedOut.id
+              ? new CloudroomError(
+                  "You were signed out.",
+                  403,
+                  "desktop_signed_out",
+                )
+              : new CloudroomError("Website unavailable", null);
+        return true;
+      },
+    );
+    // `parent` is in Cloud on a newer session; `child` still has its session: switching now, then a switch that never happened.
+    const moves: [string, string][] = [
+      [moved.id, "cr_moved"],
+      [paused.id, "cr_paused"],
+      [signedOut.id, "cr_signed_out"],
+      [parent.id, "cr_old"],
+      [child.id, `cr_${child.id}`],
+      [starting.id, "cr_starting"],
+      [refused.id, "cr_refused"],
+    ];
+    for (const [thread, session] of moves)
+      expect(await service.sync.willMoveToLocal(thread, session, "test")).toBe(
+        true,
+      );
+    // Another account's Teleport, or a write that fails, saves nothing and stops the Teleport.
+    const file = join(
+        harness.deps.config.dataDir,
+        "cloudroom-thread-sync.json",
+      ),
+      pending = async () =>
+        JSON.parse(await readFile(file, "utf8")).pendingLocalByAccount;
+    expect(
+      await service.sync.willMoveToLocal(moved.id, "cr_x", "another"),
+    ).toBe(false);
+    const saved = await readFile(file, "utf8");
+    await rm(file);
+    await mkdir(join(file, "blocked"), { recursive: true });
+    expect(await service.sync.willMoveToLocal(moved.id, "cr_x", "test")).toBe(
+      false,
+    );
+    await rm(file, { recursive: true });
+    await writeFile(file, saved);
+    await service.sync.willMoveToLocal(moved.id, "cr_moved", "test");
+    localTeleports.set(child.id, "switching");
+    expect((await service.sync.sendMovesToLocal())?.error).toBeInstanceOf(
+      CloudroomError,
+    );
+    expect(sent).toEqual([moved.id, paused.id, signedOut.id, refused.id]);
+    expect(await pending()).toEqual({
+      test: {
+        [moved.id]: "cr_moved",
+        [paused.id]: "cr_paused",
+        [signedOut.id]: "cr_signed_out",
+        [child.id]: `cr_${child.id}`,
+        [starting.id]: "cr_starting",
+      },
+    });
+    localTeleports.delete(child.id);
+    down = false;
+    sent.length = 0;
+    // A pass asked for while one runs (its first send is slow) gets that pass's answer: each move goes once.
+    const slow = createDeferredPromise<void>();
+    gate = slow.promise;
+    const passes = [
+      service.sync.sendMovesToLocal(),
+      service.sync.sendMovesToLocal(),
+    ];
+    await vi.waitFor(() => expect(sent).toEqual([moved.id]));
+    slow.resolve();
+    expect(await Promise.all(passes)).toEqual([null, null]);
+    expect(sent).toEqual([moved.id, paused.id, signedOut.id]);
+    expect(await pending()).toEqual({ test: { [starting.id]: "cr_starting" } });
+    // A Teleport's own failed send tries again 2 s and 4 s later, says so once, then waits for a sync. An account
+    // switch or stop ends it.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    down = true;
+    await service.sync.willMoveToLocal(moved.id, "cr_again", "test");
+    const warn = vi.spyOn(harness.deps.logger, "warn");
+    const warned = () =>
+      warn.mock.calls.filter(
+        (call) => call[1] === "Cloud did not save the move to the Mac",
+      ).length;
+    const tries = async (ms: number) => {
+      const before = sent.length;
+      await vi.advanceTimersByTimeAsync(ms);
+      return sent.length - before;
+    };
+    const again = { account: "test", threadId: moved.id, session: "cr_again" };
+    service.sync.kickMovesToLocal(again);
+    expect([
+      await tries(0),
+      await tries(2_000),
+      warned(),
+      await tries(4_000),
+      await tries(60_000),
+      warned(),
+    ]).toEqual([1, 1, 0, 1, 0, 1]);
+    service.sync.kickMovesToLocal(again);
+    expect(await tries(0)).toBe(1);
+    // The next account's own saved move is not this retry's to send, and the first account's entry can still go.
+    vi.mocked(service.sandboxes.account).mockResolvedValue({
+      website,
+      userId: "another",
+      token: "fixture",
+    });
+    await service.sync.willMoveToLocal(moved.id, "cr_another", "another");
+    expect([await tries(60_000), warned()]).toEqual([0, 1]);
+    await service.sync.forgetMoveToLocal(moved.id, "cr_again", "test");
+    expect((await pending()).test).toEqual({ [starting.id]: "cr_starting" });
+    vi.mocked(service.sandboxes.account).mockResolvedValue({
+      website,
+      userId: "test",
+      token: "fixture",
+    });
+    await service.sync.willMoveToLocal(moved.id, "cr_again", "test");
+    service.sync.kickMovesToLocal(again);
+    expect(await tries(0)).toBe(1);
+    service.sync.stop();
+    expect(await tries(60_000)).toBe(0);
+  } finally {
+    vi.useRealTimers();
+    service.sync.stop();
+    service.stop();
+    await harness.cleanup();
+  }
+});
+
+it("does not re-adopt a deleted Local thread's old Cloud session while its move is still pending or racing sync (#5304)", async () => {
+  const { harness, service, parent } = await archiveFixture(false);
+  try {
+    const syncPath = join(harness.deps.config.dataDir, "cloudroom-thread-sync.json");
+    const deletedId = "thr_deleted_local";
+    const racingId = "thr_racing_local";
+    const newerId = "thr_newer_cloud";
+    const makeRow = (thread: string, session: string): ThreadChange => ({
+      thread, session, project: parent.projectId, project_name: "App", repository: null,
+      title: null, state: "open", sandbox: "asleep", harness: "codex", model: "test-model", reasoning: "medium",
+      parent: null, parent_state: null, loop: false, pinned_at: null, created_at: "2026-12-16T21:00:00.000Z",
+      woke_at: null, updated_at: "2026-12-16T22:30:00.000Z",
+    });
+    let markLocalDown = true;
+    const markLocalCalls: [string, string][] = [];
+    const sync = new CloudSync(harness.deps, {
+      sandboxes: {
+        account: async () => ({ userId: "test" }),
+        followsThreads: async () => true,
+        automations: async () => ({}),
+        markLocal: async (thread: string, session: string) => {
+          markLocalCalls.push([thread, session]);
+          if (markLocalDown && thread === deletedId) throw new CloudroomError("Website unavailable", null);
+          return true;
+        },
+        threads: async (): Promise<ThreadPage> => ({
+          threads: [
+            makeRow(deletedId, "cr_old_deleted"),
+            makeRow(racingId, "cr_old_racing"),
+            makeRow(newerId, "cr_newer_session"),
+          ],
+          next: "2026-12-17T00:00:00.000Z~", more: false, recheck_ms: 3_600_000, recheck_offline_ms: 600_000,
+        }),
+      } as unknown as SandboxDirectory,
+      threadStates: new CloudThreadStates(join(harness.deps.config.dataDir, "cloudroom-thread-state.json")),
+      me: async () => "tag_1234567890ab", quietly: (_id, apply) => apply(), isHome: () => true, restoredSince: () => false, detach: () => {}, adopted: () => {}, resendLabel: () => {},
+    });
+    try {
+      expect(await sync.willMoveToLocal(deletedId, "cr_old_deleted", "test")).toBe(true);
+      expect(await sync.willMoveToLocal(racingId, "cr_old_racing", "test")).toBe(true);
+      expect(await sync.willMoveToLocal(newerId, "cr_old_before_return", "test")).toBe(true);
+      await sync.run();
+      await sync.sendMovesToLocal();
+      // Neither deleted Local thread's old session was resurrected; the newer Cloud session was adopted.
+      expect(getThread(harness.db, deletedId)).toBeNull();
+      expect(binding(harness.db, deletedId)).toBeNull();
+      expect(getThread(harness.db, racingId)).toBeNull();
+      expect(binding(harness.db, racingId)).toBeNull();
+      expect(getThread(harness.db, newerId)).not.toBeNull();
+      expect(binding(harness.db, newerId)?.sessionId).toBe("cr_newer_session");
+      // The failed markLocal is still queued; once the website recovers, the next sync sends and clears it.
+      expect(JSON.parse(await readFile(syncPath, "utf8")).pendingLocalByAccount).toEqual({
+        test: { [deletedId]: "cr_old_deleted" },
+      });
+      markLocalDown = false;
+      await sync.sendMovesToLocal();
+      expect(markLocalCalls).toContainEqual([deletedId, "cr_old_deleted"]);
+      expect(JSON.parse(await readFile(syncPath, "utf8")).pendingLocalByAccount).toEqual({});
+    } finally {
+      sync.stop();
+    }
   } finally {
     service.stop();
     await harness.cleanup();

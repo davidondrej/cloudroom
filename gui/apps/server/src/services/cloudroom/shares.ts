@@ -119,8 +119,9 @@ const SECRET_PATTERNS = [
   /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
   /\bAIza[0-9A-Za-z_-]{35}/g,
   /\bnpm_[A-Za-z0-9]{36}/g,
-  // Cloudroom's own Compute API keys (web/lib/compute-api.ts).
+  // Cloudroom's own Compute API keys (web/lib/compute-api.ts) and Uncensored / Cloudroom Inference tokens.
   /cr[km]_[A-Za-z0-9]{40}/g,
+  /\b(?:uncs?|cras?)_[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}\.[\w.-]{19,}[\w-]/g,
   // Stripe, Supabase, Vercel, Polar, Groq, DeepAPI, Hugging Face, Tavily and Firecrawl. A placeholder has no digit and stays.
   /\b(?:whsec|sbp|sb_secret|vcp|polar_oat|gsk|dapi)_(?=[\w+/-]{0,39}\d)[\w+/=-]{20,}/g,
   /\b(?:hf_[A-Za-z0-9]{30,}|tvly-(?=[\w-]{0,39}\d)[\w-]{20,}|fc-(?=[a-f0-9]{0,31}\d)[a-f0-9]{32}\b)/g,

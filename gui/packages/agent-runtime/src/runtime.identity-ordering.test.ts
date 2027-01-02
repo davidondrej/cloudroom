@@ -218,4 +218,49 @@ describe("runtime identity ordering", () => {
       rmSync(workspacePath, { recursive: true, force: true });
     }
   });
+
+  it("reports the session a bridge moved the thread to during a start or turn (#568)", async () => {
+    const workspacePath = mkdtempSync(join(tmpdir(), "bb-identity-moved-"));
+    const events: ThreadEvent[] = [];
+    const movesTo = (providerThreadId: string) => ({
+      ...fullRuntimeOptions,
+      providerOptions: {
+        scripted: {
+          turnStartResponseDelayMs: 0,
+          identityNotificationsBeforeTurn: [
+            { threadId: "t", providerThreadId },
+          ],
+        },
+      },
+    });
+    const runtime = createScriptedEchoRuntime({
+      runtime: { workspacePath, onEvent: (event) => events.push(event) },
+    });
+    const turn = (clientRequestId: string, value: string, to: string) => ({
+      clientRequestId,
+      contributedEnv: [
+        { name: "MOVED", value, source: { plugin: "test" }, reason: "test" },
+      ],
+      input: [promptTextInput({ text: "hello" })],
+      options: movesTo(to),
+      threadId: "t",
+    });
+    try {
+      const started = await runtime.startThread({
+        ...turn("creq_222222222f", "a", "prov-b"),
+        environmentId: "env",
+        projectId: "project",
+        providerId: "fake",
+      });
+      expect(started.providerThreadId).toBe("prov-b");
+      await waitForThreadTurnCompleted({ events, runtime, threadId: "t" });
+      await runtime.runTurn(turn("creq_222222222g", "b", "prov-c"));
+      expect(
+        events.filter((event) => event.type === "provider.env-resolved").at(-1),
+      ).toMatchObject({ providerThreadId: "prov-c" });
+    } finally {
+      await runtime.shutdown();
+      rmSync(workspacePath, { recursive: true, force: true });
+    }
+  });
 });

@@ -11,11 +11,13 @@ import {
   environmentDiffFilesQueryKeyPrefix,
   environmentFilePreviewQueryKeyPrefix,
   hostFilePreviewQueryKey,
+  threadQueryKey,
 } from "@/hooks/queries/query-keys";
 import { sdk } from "@/lib/net/sdk";
+import { makeThreadResponse } from "@/test/fixtures/thread-responses";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import { GitDiffTabContent } from "@/components/right-panel/shell/diff-tab-host";
-import { HostScopedFilePreviewTabContent, WorkspaceFilePreviewTabContent } from "@/components/right-panel/shell/file-preview-tabs";
+import { HostFilePreviewTabContent, HostScopedFilePreviewTabContent, WorkspaceFilePreviewTabContent } from "@/components/right-panel/shell/file-preview-tabs";
 
 vi.mock("@/lib/net/sdk", () => ({
   sdk: {
@@ -112,7 +114,6 @@ describe("WorkspaceFilePreviewTabContent panel gating", () => {
           isPanelOpen={isPanelOpen}
           lineRange={null}
           source={{ kind: "working-tree" }}
-          statusLabel={null}
           threadId="thr-1"
         />
       </Wrapper>
@@ -136,6 +137,33 @@ describe("WorkspaceFilePreviewTabContent panel gating", () => {
       expect(sdk.environments.diffFile).toHaveBeenCalledTimes(2);
     });
   });
+});
+
+it("keeps a Cloud image stable during a turn and reloads the same path after a reply", async () => {
+  const { queryClient, wrapper } = createQueryClientTestHarness();
+  const path = "/tmp/render.png";
+  const thread = makeThreadResponse({ executionTarget: "cloud", latestAttentionAt: 1 });
+  const key = threadQueryKey(thread.id);
+  queryClient.setQueryData(key, thread);
+  const tab = () => (
+    <HostFilePreviewTabContent
+      activePath={path}
+      copyPath={path}
+      isPanelOpen
+      lineRange={null}
+      threadId={thread.id}
+    />
+  );
+  const view = render(tab(), { wrapper });
+  const image = await view.findByRole("img", { name: path });
+  const first = image.getAttribute("src");
+  queryClient.setQueryData(key, { ...thread, status: "active", updatedAt: 2 });
+  view.rerender(tab());
+  expect(image.getAttribute("src")).toBe(first);
+  await act(async () => {
+    queryClient.setQueryData(key, { ...thread, status: "idle", latestAttentionAt: 3 });
+  });
+  await waitFor(() => expect(image.getAttribute("src")).not.toBe(first));
 });
 
 describe("HostScopedFilePreviewTabContent panel gating", () => {

@@ -102,7 +102,6 @@ function renderTabBody(
         isPanelOpen={deps.isOpen}
         lineRange={tab.lineRange}
         source={tab.source}
-        statusLabel={tab.statusLabel}
       />
     );
   }

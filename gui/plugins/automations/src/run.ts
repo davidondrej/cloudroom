@@ -54,6 +54,7 @@ import {
   passOver,
   canRunSoftRefusalTarget,
   refusalFallbackSetting,
+  usageHost,
   type FallbackSdk,
 } from "./fallback.js";
 import { offeredModelsRead, type ModelsRoom } from "./provider-permissions.js";
@@ -641,11 +642,12 @@ export async function executeAgentRun(
       if (sent) saveLastSha(db, args.automation, args.execution, nextSha);
       return;
     }
+    const host = usageHost(room.sdk, args.execution.environment);
     const [notes, ask] = await Promise.all([
       pastNotes(room, db, args.automation.id),
       reportAsk(room.sdk, args.automation.triggerType === "schedule"),
     ]);
-    const agent = await followed(room, db, args.automation, args.execution, await loopAgent(room.sdk, db, args.automation, args.execution));
+    const agent = await followed(room, db, args.automation, args.execution, await loopAgent(room.sdk, db, args.automation, args.execution, host));
     const input = {
       requestId: args.run.id,
       projectId: args.automation.projectId,
@@ -1659,7 +1661,7 @@ export function resumeAutomationsForUnarchivedThread(
               ? Math.max(trigger.runAt, now)
               : computeNextRecurringTime(trigger, now),
         lastError: null,
-        resetConsecutiveFailures: true,
+        consecutiveFailures: 0,
       });
       publishAutomationChange(room, automation.projectId, "automations-changed");
       resumed = true;

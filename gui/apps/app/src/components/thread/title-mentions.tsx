@@ -393,6 +393,16 @@ export function useRawThreadMentionResources(threadIds: readonly string[]): Read
   }, [active.resourceById, queryClient, resources, threadIds]);
 }
 
+/** The thread's current name. A name saved in a message goes stale when the thread is renamed. */
+export function useLiveThreadName<T extends string | null>(threadId: string | null, savedName: T): string | T {
+  // The server rejects the whole batch if one ID is malformed.
+  const threadIds = useMemo(() => (threadId !== null && isRawThreadId(threadId) ? [threadId] : []), [threadId]);
+  const live = useRawThreadMentionResources(threadIds).get(threadId ?? "")?.label;
+  // Some names hold a raw tag, like "Unblock @thread:thr_...". Show that thread's name instead.
+  const name = useThreadTitleDisplayText(live ?? savedName ?? "");
+  return threadId === null ? savedName : name;
+}
+
 export function useThreadTitleDisplayText(title: string): string {
   const resources = useContext(ResourcesContext);
   const unavailable = useActiveBatchState().unavailableIds;

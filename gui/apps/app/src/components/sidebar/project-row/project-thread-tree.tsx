@@ -101,7 +101,11 @@ function useProgressiveThreadSlice(
   return { visible, hiddenCount: hidden.length, keyboardFocusKey, revealMore };
 }
 
-function ProjectTreeEmptyNotice({ state }: { state: ProjectThreadListState }) {
+export function ProjectTreeEmptyNotice({
+  state,
+}: {
+  state: ProjectThreadListState;
+}) {
   let message = "No threads";
   if (state.status === "unavailable") {
     message = "Threads unavailable";

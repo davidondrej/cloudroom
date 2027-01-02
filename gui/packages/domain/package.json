@@ -39,6 +39,11 @@
       "types": "./src/install-progress.ts",
       "default": "./src/install-progress.ts"
     },
+    "./latest-models": {
+      "source": "./src/latest-models.ts",
+      "types": "./src/latest-models.ts",
+      "default": "./src/latest-models.ts"
+    },
     "./model-levels": {
       "source": "./src/model-levels.ts",
       "types": "./src/model-levels.ts",
@@ -88,6 +93,11 @@
       "source": "./src/shapes.ts",
       "types": "./src/shapes.ts",
       "default": "./src/shapes.ts"
+    },
+    "./share-name": {
+      "source": "./src/share-name.ts",
+      "types": "./src/share-name.ts",
+      "default": "./src/share-name.ts"
     },
     "./thread-origin-kind": {
       "source": "./src/thread-basics.ts",

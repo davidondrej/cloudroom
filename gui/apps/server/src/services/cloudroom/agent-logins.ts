@@ -1,3 +1,4 @@
+import { realpathSync } from "node:fs";
 import { getAppSettings, setAppSettings } from "@cloudroom/db";
 import type { AppSettings } from "@cloudroom/domain";
 import { execPortableFile, findCliExecutable, killPortableProcess, spawnPortableProcess } from "@cloudroom/process-utils";
@@ -7,6 +8,7 @@ import { ApiError } from "../../errors.js";
 import type { PluginService } from "../plugins/plugin-service.js";
 import { macClaudeSignedIn } from "./claude-token.js";
 import { cloudroom } from "./commands.js";
+import { macGrokSignedIn } from "./mac-agents.js";
 import { hasMacCodexLogin, macCursorLogin, removeMacCodexLogin, type SandboxLogin } from "./sandboxes.js";
 import { loginMarkers, markLogin, setCopyMacLogin } from "./sync.js";
 
@@ -81,7 +83,19 @@ const AGENTS: Record<string, { login: Exclude<SandboxLogin, "mcp" | "github">; s
   "acp-omp": { login: "omp" },
   "acp-a0lite": { login: "a0lite" },
   "acp-cursor": { login: "cursor", signOut: { command: ["cursor-agent", "--disable-auto-update", "logout"], signedIn: async () => (await macCursorLogin()) !== null } },
+  // Cursor renamed: the same account, so it shares Cursor's Cloud login and added accounts.
+  "acp-grok": { login: "cursor", signOut: { command: ["grok", "logout"], signedIn: macGrokSignedIn } },
 };
+
+const cliFile = (providerId: string) => {
+  const command = AGENTS[providerId]?.signOut?.command?.[0], found = command && findCliExecutable(command);
+  // cmux.app's `grok` is a stand-in, found only when Grok isn't installed.
+  return found && !/\.app\/Contents\//u.test(found) ? realpathSync(found) : null;
+};
+/** The other installed agent on the same account: Grok Build for Cursor, Cursor for Grok Build. Grok's installer also
+ *  links `cursor-agent` to Grok, so one file under both names is one agent. */
+const twinOf = (providerId: string) => Object.entries(AGENTS).find(([id, { login }]) =>
+  id !== providerId && login === AGENTS[providerId]?.login && cliFile(id) && cliFile(id) !== cliFile(providerId));
 
 const message = (error: unknown) => error instanceof Error ? error.message : String(error);
 let operations: Promise<unknown> = Promise.resolve();
@@ -96,8 +110,10 @@ const oneAtATime = <T>(work: () => Promise<T>): Promise<T> => {
 export function disconnectAgent(deps: AppDeps, plugins: PluginService, providerId: string, remove: boolean): Promise<void> {
   return oneAtATime(async () => {
     requireAgent(deps, providerId);
-    const agent = AGENTS[providerId];
-    if (!remove && !agent?.signOut) throw new ApiError(400, "agent_not_disconnectable", "Only Claude Code, Codex, and Cursor can be disconnected. Remove the agent instead.");
+    // Removing one of two agents on one account only hides it: the other still needs the login.
+    const twin = twinOf(providerId);
+    const agent = remove && twin && !getAppSettings(deps.db).hiddenProviderIds.includes(twin[0]) ? undefined : AGENTS[providerId];
+    if (!remove && !agent?.signOut) throw new ApiError(400, "agent_not_disconnectable", "Only Claude Code, Codex, Grok Build, and Cursor can be disconnected. Remove the agent instead.");
     const settings = remove ? withHidden(deps, providerId, true) : null;
     const clearAccounts = agent?.signOut ? accountsClearer(plugins) : null;
     if (agent) {
@@ -116,7 +132,8 @@ export function disconnectAgent(deps: AppDeps, plugins: PluginService, providerI
         await clearAccounts(providerId).catch((error: unknown) => {
           throw new ApiError(502, "agent_accounts_not_removed", `The Cloud login is removed, but the added accounts are not: ${message(error)} Try again.`);
         });
-        await signOut(agent.signOut, "The Cloud login and added accounts are removed");
+        for (const cli of [agent.signOut, twin?.[1].signOut])
+          if (cli) await signOut(cli, "The Cloud login and added accounts are removed");
         if (agent.login === "cursor") await setCopyMacLogin(deps, "cursor", true);
         await markLogin(deps, agent.login, "signed-out");
       });
@@ -140,7 +157,8 @@ export function signOutMac(deps: AppDeps, providerId: string): Promise<void> {
           throw new ApiError(503, "agent_disconnect_unavailable", `Nothing changed. Cloud's copy of this login could not be removed: ${message(error)}`);
         });
       }
-      await signOut(localSignOut, agent.login === "codex" ? "Cloud's copy of this login is removed" : "Nothing else changed");
+      for (const cli of [localSignOut, twinOf(providerId)?.[1].signOut])
+        if (cli) await signOut(cli, agent.login === "codex" ? "Cloud's copy of this login is removed" : "Nothing else changed");
     });
   });
 }

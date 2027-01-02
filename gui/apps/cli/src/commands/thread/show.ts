@@ -727,7 +727,7 @@ export function registerShowCommand(
     .action(
       action(async (id: string | undefined, opts: LogFlags) => {
         const threadId = requireThreadIdOrSelf(id, opts);
-        const sdk = createCliRoomSdk(getUrl(), CLI_READ_TIMEOUT_MS);
+        const sdk = createCliRoomSdk(getUrl(), CLI_READ_TIMEOUT_MS, "room-cli");
         const fmt = resolveLogFormat(opts);
 
         if (opts.all && opts.limit !== undefined) {
@@ -819,6 +819,7 @@ export function registerShowCommand(
           const res = await createCliRoomSdk(
             getUrl(),
             CLI_READ_TIMEOUT_MS,
+            "room-cli",
           ).threads.output({ threadId });
           if (outputJson(opts, res)) return;
           console.log(res.output || "(no output)");

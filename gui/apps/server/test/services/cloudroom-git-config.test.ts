@@ -116,6 +116,22 @@ posix("copying a Cloud thread's commits here never runs the folder's own upload 
   expect(existsSync(marker)).toBe(false);
 });
 
+posix("copying a Cloud thread's commits here never reads a remote group's name as a fetch option", async () => {
+  const far = join(root, "far");
+  newRepo(far, "a.txt");
+  const start = git(far, "rev-parse", "HEAD");
+  git(far, "commit", "-q", "--allow-empty", "-m", "edits");
+  git(far, "update-ref", "refs/cloudroom/x", "HEAD");
+  // Without the commit it builds on, so the copy falls back to `git fetch origin`.
+  git(far, "bundle", "create", "-q", join(root, "thin.bundle"), "refs/cloudroom/x", "--not", start);
+  git(repo, "remote", "add", "origin", far);
+  git(repo, "remote", "add", "up", far);
+  // `git fetch origin` fetches each name the group `origin` lists, with the name last on the command line of its Git.
+  git(repo, "config", "remotes.origin", `up --upload-pack=${planted}`);
+  await expect(fetchBundle(repo, "+refs/cloudroom/x:refs/cloudroom/y", { data: execFileSync("cat", [join(root, "thin.bundle")]), origin: "" }, "child_edits_unavailable", root)).rejects.toThrow("could not be copied");
+  expect(existsSync(marker)).toBe(false);
+});
+
 posix("a remote's own upload pack never runs here, but SSH remotes and local mirrors still work", async () => {
   // The user's own list beats the setting that turns local-path remotes off.
   vi.stubEnv("GIT_ALLOW_PROTOCOL", "file:ssh");

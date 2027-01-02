@@ -1,6 +1,7 @@
 import { useRef, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { Button } from "@cloudroom/shared-ui/button";
 import { CHROME_SUBTLE_ICON_BUTTON_FOREGROUND_CLASS } from "@cloudroom/shared-ui/chrome-style-tokens";
+import { DropdownMenuItem } from "@cloudroom/shared-ui/dropdown-menu";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Popover, PopoverAnchor, PopoverContent } from "@cloudroom/shared-ui/popover";
@@ -21,6 +22,14 @@ const MOVE_DIRECTIONS: ReadonlyArray<{ side: SplitSide; label: string; barClass:
   { side: "bottom", label: "Move bottom", barClass: "inset-x-[3px] bottom-[3px] h-1.5" },
 ];
 
+function PaneArrangementGlyph({ side, barClass }: { side: SplitSide; barClass: string }) {
+  return (
+    <span data-pane-arrangement-glyph={side} aria-hidden className="relative block h-5 w-8 rounded-[5px] border-2 border-current">
+      <span className={cn("absolute rounded-[2px] bg-current", barClass)} />
+    </span>
+  );
+}
+
 export function resolvePaneArrangementLabel({ isDesktopApp, isFullScreen }: { isDesktopApp: boolean; isFullScreen: boolean }): string {
   if (isDesktopApp) return isFullScreen ? "Exit Full Screen" : "Full Screen";
   return isFullScreen ? "Restore split" : "Maximize pane";
@@ -37,6 +46,43 @@ export function PaneMaximizeButton() {
       onToggleFullScreen={onToggleMaximize}
       shortcut={shortcut ?? undefined}
     />
+  );
+}
+
+/** The button's choices as menu items, for an open file's menu. */
+export function PaneArrangementMenuItems({
+  label = resolvePaneArrangementLabel({ isDesktopApp: getRoomDesktopInfo() !== null, isFullScreen: false }),
+  onMoveToSide,
+  onToggleFullScreen,
+}: {
+  label?: string;
+  onMoveToSide?: (side: SplitSide) => void;
+  onToggleFullScreen: () => void;
+}) {
+  return (
+    <>
+      <DropdownMenuItem onSelect={onToggleFullScreen}>
+        <Icon name="Maximize2" />
+        {label}
+      </DropdownMenuItem>
+      {onMoveToSide && (
+        <>
+          <div className="px-2 pb-0.5 pt-1.5 text-2xs font-medium text-subtle-foreground">Move</div>
+          <div className="grid grid-cols-4 gap-1" aria-label="Move pane" role="group">
+            {MOVE_DIRECTIONS.map(({ side, label: moveLabel, barClass }) => (
+              <Tooltip key={side}>
+                <TooltipTrigger asChild>
+                  <DropdownMenuItem aria-label={moveLabel} className="h-10 justify-center text-subtle-foreground" onSelect={() => onMoveToSide(side)}>
+                    <PaneArrangementGlyph side={side} barClass={barClass} />
+                  </DropdownMenuItem>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">{moveLabel}</TooltipContent>
+              </Tooltip>
+            ))}
+          </div>
+        </>
+      )}
+    </>
   );
 }
 
@@ -144,9 +190,7 @@ export function PaneArrangementButton({
                         onMoveToSide(side);
                       }}
                     >
-                      <span data-pane-arrangement-glyph={side} aria-hidden className="relative block h-5 w-8 rounded-[5px] border-2 border-current">
-                        <span className={cn("absolute rounded-[2px] bg-current", barClass)} />
-                      </span>
+                      <PaneArrangementGlyph side={side} barClass={barClass} />
                     </button>
                   </TooltipTrigger>
                   <TooltipContent side="bottom">{moveLabel}</TooltipContent>

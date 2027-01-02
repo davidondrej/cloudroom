@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Host } from "@cloudroom/domain";
+import type { HostProviderCliInstallEvent } from "@cloudroom/server-contract";
 import {
   collectLogPayloads,
   runCommand,
@@ -347,6 +348,25 @@ describe("room-cli machine command output", () => {
     },
   );
 
+  it("reports a Cloud start still retrying after a failed wake, then confirms a successful retry (#574)", async () => {
+    const retry = async (status: object) => {
+      vi.mocked(globalThis.fetch).mockImplementation(async (url) =>
+        Response.json(String(url).endsWith("/retry-start") ? { ok: true } : status),
+      );
+      await runCommand(["cloud", "retry-start", "thr_child"], (program) =>
+        registerCloudCommands(program, () => "http://server"),
+      );
+      return collectLogPayloads(vi.mocked(console.log)).at(-1);
+    };
+    const pending = { starting: true, sessionId: null };
+    const notice = "Cloud start is still pending. Cloudroom will retry automatically.";
+    expect(await retry({ ...pending, error: "Sandbox wake failed" })).toBe(notice);
+    expect(await retry({ ...pending, reconnecting: true })).toBe(notice);
+    const confirmed = "Cloud start retried with the original request ID.";
+    expect(await retry(pending)).toBe(confirmed);
+    expect(await retry({ starting: true, sessionId: "cr_started", reconnecting: true })).toBe(confirmed);
+  });
+
   it("shows Free's thread cap on status, retry and list only while blocked (#5262)", async () => {
     const register: CommandRegistrar = (program) => {
       registerCloudCommands(program, () => "http://server");
@@ -663,7 +683,9 @@ describe("room-cli machine command output", () => {
   });
 
   it("room-cli machine provider-cli install runs the action status offers", async () => {
-    const install = vi.fn(async () => new Response(""));
+    const install = vi.fn(async () =>
+      Response.json({ type: "completed", provider: "pi", success: true, exitCode: 0, signal: null }),
+    );
     stubServerApi({
       "v1.hosts.$get": vi.fn(async () => hosts),
       "v1.hosts.:id.provider-clis.status.$get": vi.fn(async () => ({
@@ -682,6 +704,38 @@ describe("room-cli machine command output", () => {
         json: { provider: "pi", actionKind: "update" },
       }),
     );
+  });
+
+  it("fails a timed-out provider install unless the fallback succeeds", async () => {
+    const provider = "acp-cursor";
+    const events: HostProviderCliInstallEvent[] = [
+      { type: "started", provider, command: "install" },
+      { type: "error", provider, message: "Provider installation timed out." },
+    ];
+    const args = ["machine", "provider-cli", "install", "laptop", provider, "--action", "install"];
+    stubServerApi({
+      "v1.hosts.$get": vi.fn(async () => hosts),
+      "v1.hosts.:id.provider-clis.install.$post": vi.fn(async () =>
+        new Response(events.map((event) => JSON.stringify(event)).join("\n")),
+      ),
+    });
+
+    try {
+      process.exitCode = 0;
+      await runCommand([...args, "--json"], register);
+      expect(JSON.parse(collectLogPayloads(vi.mocked(console.log))[0]!)).toEqual(events);
+      expect(process.exitCode).toBe(1);
+
+      events.push(
+        { type: "started", provider, command: "fallback" },
+        { type: "completed", provider, success: true, exitCode: 0, signal: null },
+      );
+      process.exitCode = 0;
+      await runCommand(args, register);
+      expect(process.exitCode).toBe(0);
+    } finally {
+      process.exitCode = undefined;
+    }
   });
 
   it.each([

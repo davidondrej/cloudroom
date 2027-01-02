@@ -1,13 +1,14 @@
 import Database from "better-sqlite3";
-import { existsSync, statSync } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
+import { existsSync, realpathSync, statSync } from "node:fs";
+import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isHostPathWithin } from "@cloudroom/domain";
 import { missingDir, scanFiles, type FileScan } from "./session-files.js";
 import { compact, headLines, parseLine, readLines, shorten, type Found, type Line, type Turn } from "./session-import.js";
 
-export type AgentHarness = "acp-antigravity" | "acp-opencode" | "acp-cursor";
+export type AgentHarness = "acp-antigravity" | "acp-opencode" | "acp-cursor" | "acp-grok";
 type ChatRow = { role: "user" | "assistant"; text: string | null; at: number; model?: string };
 
 const READ_OPTS = { readonly: true, fileMustExist: true, timeout: 0 } as const;
@@ -21,9 +22,9 @@ const CURSOR_LEGACY_KEYS = [
 ] as const;
 
 export const isAgentHarness = (harness: string): harness is AgentHarness =>
-  harness === "acp-antigravity" || harness === "acp-opencode" || harness === "acp-cursor";
+  harness === "acp-antigravity" || harness === "acp-opencode" || harness === "acp-cursor" || harness === "acp-grok";
 
-function withDb<T>(path: string, read: (db: Database.Database) => T): T {
+function withDb<T>(path: string | Buffer, read: (db: Database.Database) => T): T {
   const db = new Database(path, READ_OPTS);
   try { return read(db); } finally { db.close(); }
 }
@@ -76,6 +77,79 @@ const antigravityDir = () => process.env.ANTIGRAVITY_CLI_DIR?.trim() || join(hom
 // The CLI's folder first, then the Antigravity app's (~/.gemini/antigravity).
 const antigravityRoots = () => [...new Set([resolve(antigravityDir()), join(homedir(), ".gemini", "antigravity")])];
 const cleanAntigravityUser = (raw: unknown) => textOf(raw)?.replace(/^<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>$/i, "$1").trim() || null;
+const PB_ONLY = "saved only as Antigravity IDE .pb files, which Cloudroom can't read", BAD_DB = "with a chat database Cloudroom can't read";
+const UTF8 = new TextDecoder("utf-8", { fatal: true });
+// conversations/<id>.db results by path, stamped like scanFiles plus the -wal's size and time, so a live chat is never stale.
+let dbFirsts = new Map<string, { stamp: string; first: string | null }>();
+
+// `app_data_dir` is a folder name under ~/.gemini (`antigravity-cli`) or a path.
+function antigravityAppDir(value: unknown): string | null {
+  const name = typeof value === "string" ? value.trim() : "";
+  return name ? resolve(fileUriToPath(name) ?? join(homedir(), ".gemini", name)) : null;
+}
+
+const realOrNull = (path: string) => { try { return realpathSync(path); } catch { return null; } };
+// `path` if it exists. With `roots`, only if it ends inside one of them once links are resolved, and then its real path.
+function antigravityFile(path: string, roots?: string[]): string | null {
+  if (!roots) return existsSync(path) ? path : null;
+  const real = realOrNull(path);
+  return real && roots.some((root) => { const top = realOrNull(root); return !!top && isHostPathWithin({ rootPath: top, candidatePath: real }); }) ? real : null;
+}
+
+// Opens conversations/<id>.db without leaving files beside it. A non-empty -wal means a live or not cleanly closed chat: open it read only
+// to see its newest steps. So is a file over 64 MB, a rare very long chat, though that leaves an empty -wal and -shm beside it.
+// Otherwise read a copy into memory and mark it a rollback-journal file (header bytes 18-19), so SQLite adds no -wal or -shm.
+async function antigravityDb(path: string) {
+  const [info, wal] = await Promise.all([stat(path), stat(`${path}-wal`).catch(() => null)]);
+  return {
+    // An empty -wal, such as the one a read-only open leaves, holds nothing.
+    stamp: [info.dev, info.ino, info.size, info.mtimeMs, info.ctimeMs, wal?.size ? `${wal.size}/${wal.mtimeMs}` : ""].join(":"),
+    open: async <T>(read: (db: Database.Database) => T): Promise<T> => {
+      if (wal?.size || info.size > 64 * 1024 * 1024) return withDb(path, read);
+      const copy = await readFile(path);
+      copy[18] = copy[19] = 1;
+      return withDb(copy, read);
+    },
+  };
+}
+
+// conversations/<id>.db, as seen in Antigravity CLI 1.5.30: each `steps.step_payload` is one protobuf message when step_format = 0,
+// its f1 the step type, f5 its metadata (f1 a Timestamp, f3 the source: 4 = the user). User steps (14) keep the text in f19.f2,
+// replies (15) the visible text in f20.f1 (f20.f3 is thinking, f20.f7 tool calls). Other steps are skipped. Any other layout
+// throws, so the chat is left out instead of imported as garbled text.
+function* antigravityDbRows(db: Database.Database): Generator<ChatRow> {
+  const steps = db.prepare("SELECT step_type AS type, step_format AS format, step_payload AS payload FROM steps WHERE step_type IN (14, 15) ORDER BY idx");
+  for (const step of steps.iterate() as IterableIterator<{ type: number; format: unknown; payload: unknown }>) {
+    const fields = step.format === 0 && Buffer.isBuffer(step.payload) ? protoFields(step.payload) : [];
+    const user = step.type === 14, source = protoAt(fields, [5, 3]), text = protoAt(fields, user ? [19, 2] : [20, 1]);
+    if (protoAt(fields, [1]) !== step.type || (user && typeof source !== "number") || typeof text === "number") throw new Error("This Antigravity chat database has a layout Cloudroom can't read.");
+    if (user && source !== 4) continue;
+    const raw = text ? UTF8.decode(text) : null;
+    yield { role: user ? "user" : "assistant", text: user ? cleanAntigravityUser(raw) : textOf(raw), at: toMs(protoAt(fields, [5, 1, 1])) ?? Date.now() };
+  }
+}
+
+// The first user text, BAD_DB if the user wrote steps it can't read, or null for none. Remembered until the file or its -wal changes,
+// but never a failure that isn't about what the file holds, such as a busy database or a failed read.
+async function antigravityDbFirst(path: string, next: typeof dbFirsts): Promise<string | null> {
+  try {
+    const db = await antigravityDb(path), hit = dbFirsts.get(path);
+    const first = hit?.stamp === db.stamp ? hit.first : await db.open((conn) => {
+      let users = 0;
+      for (const row of antigravityDbRows(conn)) {
+        if (row.role !== "user") continue;
+        if (row.text) return row.text;
+        users++;
+      }
+      return users ? BAD_DB : null;
+    }).catch((error: { code?: unknown }) => {
+      if (!/^(?:SQLITE_(?:NOTADB|CORRUPT|ERROR)\w*)?$/.test(String(error?.code ?? ""))) throw error;
+      return BAD_DB;
+    });
+    if (next.size < 10_000) next.set(path, { stamp: db.stamp, first });
+    return first;
+  } catch { return BAD_DB; }
+}
 
 function antigravityWorkspace(uris: unknown, { exists }: FileScan): string {
   const list = typeof uris === "string" ? parseLine(uris) : uris;
@@ -88,8 +162,8 @@ function antigravitySummaries(dbPath: string) {
     if (!tableNames(db).has("conversation_summaries")) return [];
     const cols = columnNames(db, "conversation_summaries"), opt = (n: string) => (cols.has(n) ? n : "NULL");
     return db.prepare(`SELECT conversation_id AS id, ${opt("title")} AS title, ${opt("preview")} AS preview, ${opt("step_count")} AS steps,
-      ${opt("last_modified_time")} AS updatedAt, ${opt("workspace_uris")} AS workspaces, ${opt("parent_conversation_id")} AS parentId, ${opt("nesting_depth")} AS depth
-      FROM conversation_summaries`).all() as { id: string; title: string | null; preview: string | null; steps: number | null; updatedAt: unknown; workspaces: unknown; parentId: string | null; depth: number | null }[];
+      ${opt("last_modified_time")} AS updatedAt, ${opt("workspace_uris")} AS workspaces, ${opt("parent_conversation_id")} AS parentId, ${opt("nesting_depth")} AS depth,
+      ${opt("app_data_dir")} AS appDir FROM conversation_summaries`).all() as { id: string; title: string | null; preview: string | null; steps: number | null; updatedAt: unknown; workspaces: unknown; parentId: string | null; depth: number | null; appDir: unknown }[];
   });
 }
 
@@ -107,20 +181,25 @@ export async function antigravitySessions(options: FileScan): Promise<Found[]> {
     }
   });
 
-  // Prefer each summary's own transcripts, CLI first. A file can contain only system messages,
-  // so wait until after scanning to pick a copy and count each missing chat once.
-  const byPath = new Map<string, (typeof rows)[number]>(), pending = new Map<string, string>();
-  for (const own of [true, false]) for (const row of rows) {
+  // Prefer each summary's own transcripts, CLI first, then the other known folder, then its app_data_dir. A file can contain
+  // only system messages, so wait until after scanning to pick a copy and count each missing chat once.
+  type Row = (typeof rows)[number];
+  const byPath = new Map<string, Row>(), pending = new Map<string, string>(), dirs = new Map<string, [Row, string, boolean, boolean][]>();
+  const gemini = join(homedir(), ".gemini");
+  for (const pass of [0, 1, 2]) for (const row of rows) {
     if (typeof row.id !== "string" || !SAFE_ID.test(row.id) || (options.ids && !options.ids.has(row.id))) continue;
     const subagent = row.parentId?.trim() || (row.depth ?? 0) > 0;
     if (!pending.has(row.id)) pending.set(row.id, subagent ? SUBAGENT : EMPTY);
-    if (subagent || (row.steps !== null && row.steps <= 0)) continue;
-    for (const root of roots) {
-      if ((root === row.root) !== own) continue;
-      const logs = join(root, "brain", row.id, ".system_generated", "logs");
-      for (const name of ["transcript_full.jsonl", "transcript.jsonl"]) {
-        const path = join(logs, name);
-        if (!byPath.has(path) && existsSync(path)) byPath.set(path, row);
+    if (subagent) continue;
+    // A chat with no steps is never imported; its files only name the reason.
+    const none = row.steps !== null && row.steps <= 0;
+    const appDir = pass === 2 ? antigravityAppDir(row.appDir) : null, known = dirs.get(row.id) ?? dirs.set(row.id, []).get(row.id)!;
+    for (const dir of pass === 0 ? [row.root] : pass === 1 ? roots.filter((root) => root !== row.root) : appDir && !roots.includes(appDir) ? [appDir] : []) {
+      if (known.some(([, seen, , empty]) => seen === dir && empty === none)) continue;
+      known.push([row, dir, pass === 2, none]);
+      for (const name of none ? [] : ["transcript_full.jsonl", "transcript.jsonl"]) {
+        const path = antigravityFile(join(dir, "brain", row.id, ".system_generated", "logs", name), pass === 2 ? [gemini] : undefined);
+        if (path && !byPath.has(path)) byPath.set(path, row);
       }
     }
   }
@@ -148,11 +227,37 @@ export async function antigravitySessions(options: FileScan): Promise<Found[]> {
     chat.cwd = antigravityWorkspace(row.workspaces, options);
     found.push(chat);
   }
+  // No transcript with a user message: newer versions keep the messages in conversations/<id>.db, which must end inside its folder
+  // or ~/.gemini once links are resolved. Antigravity IDE .pb files are not read, only named as the reason.
+  const next: typeof dbFirsts = new Map();
+  for (const [id, reason] of pending) {
+    if (reason !== EMPTY || options.signal?.aborted) continue;
+    let left = EMPTY;
+    for (const [row, dir, viaAppDir, none] of dirs.get(id) ?? []) {
+      const file = (ext: string) => antigravityFile(join(dir, "conversations", `${id}.${ext}`), viaAppDir ? [gemini] : [dir, gemini]);
+      const path = file("db"), first = path && await antigravityDbFirst(path, next);
+      if (none || !first || first === BAD_DB) {
+        if (first === BAD_DB) left = BAD_DB;
+        else if (!first && left === EMPTY && file("pb")) left = PB_ONLY;
+        continue;
+      }
+      pending.delete(id);
+      if (OWN_PROMPT.test(first)) { options.exclude(SCRIPT); break; }
+      found.push({
+        harness: "acp-antigravity", id, title: shorten(row.title?.trim() || row.preview?.trim() || first), cwd: antigravityWorkspace(row.workspaces, options),
+        updatedAt: toMs(row.updatedAt) ?? statSync(path, { throwIfNoEntry: false })?.mtimeMs ?? Date.now(), path,
+      });
+      break;
+    }
+    if (pending.has(id)) pending.set(id, left);
+  }
+  if (!options.ids && !options.signal?.aborted) dbFirsts = next;
   for (const reason of pending.values()) options.exclude(reason);
   return found;
 }
 
 async function antigravityTurns(path: string): Promise<Turn[]> {
+  if (path.endsWith(".db")) return (await antigravityDb(path)).open((db) => buildTurns([...antigravityDbRows(db)]));
   const rows: ChatRow[] = [];
   for await (const line of readLines(path)) {
     const at = toMs(line.created_at) ?? Date.now();
@@ -296,7 +401,7 @@ async function opencodeTurns(path: string, id: string): Promise<Turn[]> {
   });
 }
 
-// --- 3. Cursor / Grok Build (`acp-cursor` — IDE + CLI) ---
+// --- 3. Cursor (`acp-cursor` — IDE + CLI) ---
 
 function cursorUserDir(): string {
   if (process.env.CURSOR_USER_DIR?.trim()) return process.env.CURSOR_USER_DIR.trim();
@@ -309,7 +414,7 @@ const cursorConfigDir = () => process.env.CURSOR_CONFIG_DIR?.trim() || join(home
 
 function cleanCursorText(raw: string | null): string | null {
   if (!raw) return null;
-  const stripped = raw.replace(/<user_info>[\s\S]*?<\/user_info>/gi, "").replace(/<timestamp>[\s\S]*?<\/timestamp>/gi, "").trim();
+  const stripped = raw.replace(/<(user_info|timestamp|system-reminder)>[\s\S]*?<\/\1>/gi, "").trim();
   const query = /<user_query>\s*([\s\S]*?)\s*<\/user_query>/i.exec(stripped);
   return (query ? query[1]!.trim() : stripped) || null;
 }
@@ -346,14 +451,22 @@ function protoFields(buf: Buffer): { num: number; wire: number; val: Buffer | nu
   return out;
 }
 
-function readCursorCliStore(dbPath: string, previewOnly = false) {
+// The value at a field path such as [19, 2], or undefined when a field is missing.
+function protoAt(fields: ReturnType<typeof protoFields>, [num, ...rest]: number[]): Buffer | number | undefined {
+  const val = fields.find((field) => field.num === num)?.val;
+  return rest.length ? (Buffer.isBuffer(val) ? protoAt(protoFields(val), rest) : undefined) : val;
+}
+
+/** `grok`: the chat's meta.json. Grok Build 2.x keeps Cursor's records under other names. */
+function readCursorCliStore(dbPath: string, previewOnly = false, grok?: Line) {
   return withDb(dbPath, (db) => {
     const empty = (meta: Line) => ({ meta, cwd: null as string | null, rows: [] as ChatRow[], own: false, updatedAt: null as number | null });
-    const metaRow = db.prepare("SELECT value FROM meta WHERE key = '0'").get() as { value: string | Buffer } | undefined;
+    const metaRow = grok ? undefined : db.prepare("SELECT value FROM meta WHERE key = '0'").get() as { value: string | Buffer } | undefined;
     const rawMeta = metaRow ? (Buffer.isBuffer(metaRow.value) ? metaRow.value.toString("utf8") : metaRow.value) : "";
-    const meta = parseLine(rawMeta.trimStart().startsWith("{") ? rawMeta : Buffer.from(rawMeta, "hex").toString("utf8")) ?? {};
+    const meta = grok ?? parseLine(rawMeta.trimStart().startsWith("{") ? rawMeta : Buffer.from(rawMeta, "hex").toString("utf8")) ?? {};
+    const blob = db.prepare(grok ? "SELECT value AS data FROM cursorDiskKV WHERE key = 'agentKv:blob:' || ?" : "SELECT data FROM blobs WHERE id = ?");
     const getBlob = (id: string | Buffer): Buffer | null => {
-      const row = db.prepare("SELECT data FROM blobs WHERE id = ?").get(Buffer.isBuffer(id) ? id.toString("hex") : id) as { data: string | Buffer } | undefined;
+      const row = blob.get(Buffer.isBuffer(id) ? id.toString("hex") : id) as { data: string | Buffer } | undefined;
       return row ? (Buffer.isBuffer(row.data) ? row.data : Buffer.from(row.data)) : null;
     };
     const root = typeof meta.latestRootBlobId === "string" ? getBlob(meta.latestRootBlobId) : null;
@@ -368,7 +481,8 @@ function readCursorCliStore(dbPath: string, previewOnly = false) {
       if (raw) { cwd ??= cursorWorkspaceHint(raw); if (role === "user" && OWN_PROMPT.test(raw)) own = true; }
       const text = role === "user" ? cleanCursorText(raw) : raw?.trim() || null;
       rows.push({ role, text, at });
-      return previewOnly && (own || (role === "user" && Boolean(text) && Boolean(cwd)));
+      // Grok's meta.json names the folder, so its first message is enough.
+      return previewOnly && (own || (role === "user" && Boolean(text) && Boolean(cwd ?? grok)));
     };
 
     for (const f of rootFields) {
@@ -585,7 +699,48 @@ async function cursorTurns(session: Found): Promise<Turn[]> {
   return readCursorGlobalTurns(session.path, session.id);
 }
 
+// --- 4. Grok Build (`acp-grok`) ---
+
+/** Reads a chat from its meta.json (2.x, in Cursor's store) or its summary.json (1.x, in JSON lines). */
+async function readGrokChat(path: string, previewOnly = false) {
+  const meta = parseLine(await readFile(path, "utf8")) ?? {}, folder = dirname(path);
+  if (basename(path) === "meta.json")
+    return { ...readCursorCliStore(join(folder, "session.sqlite"), previewOnly, { ...meta, latestRootBlobId: meta.latestRootBlobIdHex, createdAt: meta.createdAtMs }), meta };
+  const at = toMs(meta.created_at) ?? Date.now(), rows: ChatRow[] = [];
+  let own = false;
+  for await (const line of readLines(join(folder, "chat_history.jsonl"))) {
+    const text = textOf(line.content);
+    // Only the user's own messages have an index; the others are context Grok added.
+    if (line.type === "user" && line.prompt_index !== undefined) {
+      own ||= OWN_PROMPT.test(text ?? "");
+      rows.push({ role: "user", text: cleanCursorText(text), at });
+    } else if (line.type === "assistant") rows.push({ role: "assistant", text, at }); // 2.x no longer has 1.x's models.
+  }
+  return { meta, rows, own };
+}
+
+export async function grokSessions(options: FileScan): Promise<Found[]> {
+  const home = process.env.GROK_HOME?.trim() || join(homedir(), ".grok"), current = join(home, "agent-host", "sessions"), old = join(home, "sessions");
+  const files = [
+    ...(await readdir(current).catch(missingDir)).filter((id) => SAFE_ID.test(id)).map((id) => join(current, id, "meta.json")),
+    ...(await readdir(old, { recursive: true }).catch(missingDir)).filter((file) => basename(file) === "summary.json").map((file) => join(old, file)),
+  ];
+  const chats = await scanFiles(files, options, async (path, info) => {
+    const chat = await readGrokChat(path, true).catch(() => null);
+    if (!chat) return null; // Unreadable, as for Cursor.
+    const { meta, rows, own } = chat;
+    const title = meta.title ?? meta.generated_title ?? meta.session_summary;
+    if (!rows.some((row) => row.role === "user" && row.text)) return EMPTY;
+    // 2.x titles every chat but a subagent's.
+    if (!title || meta.session_kind === "subagent") return SUBAGENT;
+    if (own) return SCRIPT;
+    return { id: basename(dirname(path)), title: shorten(title), cwd: meta.workspacePaths?.[0] ?? meta.info?.cwd ?? homedir(), updatedAt: toMs(meta.updatedAtMs ?? meta.updated_at) ?? info.mtimeMs, path };
+  }, 4);
+  return chats.map((chat) => ({ ...chat, cwd: existingOrHome(chat.cwd, options) }));
+}
+
 export async function agentTurns(session: Found): Promise<Turn[]> {
+  if (session.harness === "acp-grok") return buildTurns((await readGrokChat(session.path)).rows);
   if (session.harness === "acp-antigravity") return antigravityTurns(session.path);
   if (session.harness === "acp-opencode") return opencodeTurns(session.path, session.id);
   return cursorTurns(session);

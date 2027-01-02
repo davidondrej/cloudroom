@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import type { ReactNode } from "react";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   HostFilePreviewTabContent,
@@ -9,6 +10,11 @@ import {
   ThreadStorageFilePreviewTabContent,
   WorkspaceFilePreviewTabContent,
 } from "@/components/right-panel/shell/file-preview-tabs";
+import {
+  FileBarProvider,
+  FileBarSlot,
+} from "@/components/right-panel/shell/file-bar";
+import { TooltipProvider } from "@cloudroom/shared-ui/tooltip";
 import { RoomHttpError } from "@/lib/net/sdk";
 import type { FilePreview } from "@cloudroom/client-core";
 
@@ -104,7 +110,6 @@ describe("secondary-panel Markdown image routing", () => {
         isPanelOpen
         lineRange={null}
         source={{ kind: "working-tree" }}
-        statusLabel={null}
         threadId="thr_preview"
       />,
     );
@@ -128,7 +133,6 @@ describe("secondary-panel Markdown image routing", () => {
           isPanelOpen
           lineRange={null}
           source={{ kind: source }}
-          statusLabel={null}
           threadId="thr_preview"
         />,
       );
@@ -236,6 +240,15 @@ describe("Local file preview downloads (#4074)", () => {
       fireEvent.click(
         screen.getByRole("button", { name: "Save to Downloads" }),
       );
+    // The button sits in the panel's top bar.
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <TooltipProvider>
+        <FileBarProvider>
+          <FileBarSlot />
+          {children}
+        </FileBarProvider>
+      </TooltipProvider>
+    );
     // A kept tab from another worktree than the thread's current one saves its own file.
     const workspace = (source: "working-tree" | "head") =>
       render(
@@ -245,9 +258,9 @@ describe("Local file preview downloads (#4074)", () => {
           isPanelOpen
           lineRange={null}
           source={{ kind: source }}
-          statusLabel={null}
           threadId="thr_preview"
         />,
+        { wrapper },
       );
     const host = (onDownload?: (path: string) => void) =>
       render(
@@ -260,6 +273,7 @@ describe("Local file preview downloads (#4074)", () => {
           onDownload={onDownload}
           threadId="thr_preview"
         />,
+        { wrapper },
       );
 
     workspace("working-tree");
@@ -275,6 +289,7 @@ describe("Local file preview downloads (#4074)", () => {
         lineRange={null}
         threadId="thr_preview"
       />,
+      { wrapper },
     );
     save();
     expect(saved).toEqual([

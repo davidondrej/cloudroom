@@ -129,6 +129,19 @@ const NORMAL = {
 describe.skipIf(process.platform === "win32")(
   "Cloud project copies read each file once, with no link on the way",
   () => {
+    it("copies a monorepo's .env files but leaves pnpm's other checkouts behind", async () => {
+      const { base, root, write } = setup();
+      write(".pnpm-store/v11/projects/other/.env.local", "other");
+      write("apps/web/.pnpm-store/v11/projects/other/.env", "other");
+      write("apps/web/.env", "web");
+      const archive = join(base, "env.tgz");
+      await pack(root, await localFiles(root, "env"), archive);
+      expect(unpacked(readFileSync(archive), base)).toEqual({
+        ".env": "KEY=1",
+        "apps/web/.env": "web",
+      });
+    });
+
     it("a Teleport sends no hidden file through a staged file under a linked folder, or a hard link, with no race", async () => {
       const { base, root, data, write, git } = setup();
       // The agent stages a decoy, swaps its folder for a link to the data folder, and hides the link from Git.

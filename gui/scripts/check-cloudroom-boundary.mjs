@@ -71,7 +71,7 @@ const SKIPS_SUBMODULES = /--ignore-submodules|--cached|--no-index/;
 const REVIEWED_CARDS = {
   "packages/domain/src/old-events.ts": [1, "a stored event from an old version, not a card"],
   "packages/thread-view/src/messages.ts": [1, "a chat row, not a card"],
-  "packages/provider-bridge-acp/src/interactions.ts": [3, "the command, the folder or the tool's title, and the name of the agent's own session option. Two points open"],
+  "packages/provider-bridge-acp/src/interactions.ts": [4, "the command, the folder or the tool's title, Grok Build's whole plan with Allow once only, and the name of the agent's own session option. Two points open"],
   "plugins/provider-claude-code/src/interactions.ts": [1, "the command, the file or the tool's input, and a label for the session grant"],
   "plugins/provider-codex/src/interactive-requests.ts": [3, "the command. Two points open"],
 };
@@ -80,7 +80,7 @@ const CARD = /\bkind:\s*["']approval["'](?:\s+as\s+const)?\s*[,}]/g;
 /** What app code makes in the data folder, or a plugin in its own, that agents may read, by reason. `*` is a part only a run
  *  can tell, and "/" at the end means with all in it. A token, login, key or chat never belongs here: hide it. */
 const READABLE = {
-  "settings, marks, counts and caches: no secret and no chat": `client.json bb-imports.json session-imports.json telemetry-unsent.json cloudroom-*.json
+  "settings, marks, counts and caches: no secret and no chat": `client.json bb-imports.json session-imports.json telemetry-agents.json telemetry-unsent.json cloudroom-*.json
     cloudroom-activation.json cloudroom-agent-forks.json cloudroom-agent-hours-telemetry.json cloudroom-capability-cache.json
     cloudroom-child-reports.json cloudroom-cloud-skills.json cloudroom-copy-logins.json cloudroom-disconnected-logins.json
     cloudroom-install-tag.json cloudroom-mac-access.json cloudroom-mac-review.json cloudroom-plan-limits.json cloudroom-popups.json
@@ -93,7 +93,7 @@ const READABLE = {
   "running state and logs, which never hold a secret or a chat": `room-runtime.json running.json last-crash.json daemon.lock
     host-daemon-port host-daemon-update-attempt.json update-attempt.json machine-proxy-url machine-suspended rust-helper unavailable
     cloudroom-mac-helper-down.txt cloudroom-signed-out-by-website logs/ plugins/*/logs`,
-  "programs, plugins and skills": `bin browser-harness cua-driver/ home host-artifact.sha256 install-cache marketplaces/ npm/ plugin-host-artifacts/
+  "programs, plugins and skills": `bin bin/room-cli browser-harness cua-driver/ home host-artifact.sha256 install-cache marketplaces/ npm/ plugin-host-artifacts/
     plugins/cache/ plugins/npm/ plugins/skill-cleanup/ room-runtime-update-*.tgz skill-plugins skills skills-generated theme`,
   "agents work in it, or their thread needs it": `AGENTS.md attachments/ automation-scripts/ checkouts/ environment-hooks/ personal-workspaces
     provider-maintenance-workspace scripts shared-threads thread-storage/ workspaces/ worktrees`,
@@ -154,7 +154,7 @@ const REVIEWED_REMOTE = {
   "GET /threads/by-request-id": ["projectId", "threadBelongsToHost()"],
   "GET /threads/count": ["hostId parentThreadId projectId providerId", "counts only its own"],
   "GET /threads/search": ["projectId", "machineVisibilityFilter() finds only its own"],
-  "POST /threads": ["cloudEnvironmentId cloudSecrets environment.environmentId environment.environmentProviderId environment.hostId environment.machine.hostId environment.machine.machineProviderId environment.workspace.path executionInputSources.providerId input launcherThreadId originPluginId parentThreadId pluginSubmission.pluginId projectId providerId sourceThreadId startedOnBehalfOf.senderThreadId", "assertMachineThreadCreateAllowed(). The sender must be the parent or source. Its plugin IDs open nothing else: they label this new thread and let that plugin hold its first message. The launcher and the Cloud environment and secrets need a Cloud thread, which it can't start"],
+  "POST /threads": ["cloudEnvironmentId cloudSecrets continuesThreadId environment.environmentId environment.environmentProviderId environment.hostId environment.machine.hostId environment.machine.machineProviderId environment.workspace.path executionInputSources.providerId input launcherThreadId originPluginId parentThreadId pluginSubmission.pluginId projectId providerId sourceThreadId startedOnBehalfOf.senderThreadId", "assertMachineThreadCreateAllowed(). The sender must be the parent or source. Its plugin IDs open nothing else: they label this new thread and let that plugin hold its first message. The launcher and the Cloud environment and secrets need a Cloud thread, which it can't start"],
   "POST /threads/fork": ["agentContextSeed environment.environmentId environment.environmentProviderId environment.hostId environment.machine.hostId environment.machine.machineProviderId environment.workspace.path input originPluginId providerId sourceThreadId", "assertMachineThreadForkAllowed(). The plugin ID opens nothing else: it labels this new thread"],
   "POST /threads/resolve-mentions": ["threadIds", "threadBelongsToHost()"],
   "PATCH /threads/:id": ["parentThreadId providerId", "assertMachineThreadAllowed() on the parent. The provider is its own thread's"],

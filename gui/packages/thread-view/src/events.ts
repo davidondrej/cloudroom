@@ -2,8 +2,6 @@ import {
   getThreadEventScopeTurnId,
   requireThreadEventScopeTurnId,
   type ClientTurnRequestId,
-  type PromptInput,
-  type PromptTextMention,
   type ThreadEvent,
 } from "@cloudroom/domain";
 import { assertNever } from "./utils.js";
@@ -373,83 +371,6 @@ export function getEventParentToolCallId(
     default:
       return assertNever(event);
   }
-}
-
-export interface ParsedPromptInput {
-  text: string;
-  webImages: number;
-  localImages: number;
-  localFiles: number;
-  imageUrls: string[];
-  localImagePaths: string[];
-  localFilePaths: string[];
-  mentions: PromptTextMention[];
-}
-
-export function parsePromptInput(
-  input: ReadonlyArray<PromptInput> | undefined,
-): ParsedPromptInput | null {
-  if (!Array.isArray(input) || input.length === 0) return null;
-
-  const textParts: string[] = [];
-  const imageUrls: string[] = [];
-  const localImagePaths: string[] = [];
-  const localFilePaths: string[] = [];
-  const mentions: PromptTextMention[] = [];
-  let webImages = 0;
-  let localImages = 0;
-  let localFiles = 0;
-  let offset = 0;
-
-  for (const part of input) {
-    if (part.visibility === "agent-only") continue;
-    switch (part.type) {
-      case "text":
-        if (part.text.length > 0) {
-          if (part.mentions) {
-            for (const m of part.mentions) {
-              if (m.start >= 0 && m.end > m.start && m.end <= part.text.length) {
-                mentions.push({
-                  ...m,
-                  start: offset + m.start,
-                  end: offset + m.end,
-                });
-              }
-            }
-          }
-          textParts.push(part.text);
-          offset += part.text.length;
-        }
-        break;
-      case "image":
-        webImages += 1;
-        if (part.url.length > 0) imageUrls.push(part.url);
-        break;
-      case "localImage":
-        localImages += 1;
-        if (part.path.length > 0) localImagePaths.push(part.path);
-        break;
-      case "localFile":
-        localFiles += 1;
-        if (part.path.length > 0) localFilePaths.push(part.path);
-        break;
-    }
-  }
-
-  const text = textParts.join("");
-  if (!text && webImages === 0 && localImages === 0 && localFiles === 0) {
-    return null;
-  }
-  return {
-    text,
-    webImages,
-    localImages,
-    localFiles,
-    imageUrls,
-    localImagePaths,
-    localFilePaths,
-    mentions,
-  };
 }
 
 export interface BufferedTextIdentity {

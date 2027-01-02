@@ -30,7 +30,6 @@ function readyHealth(providerId: string): ProviderHealth {
 const INSTALLED_ONLY_PROVIDER_IDS = new Set([
   "acp-opencode",
   "acp-omp",
-  "acp-grok",
   "acp-fx",
   "acp-openclaw",
   "acp-devin",
@@ -73,6 +72,7 @@ describe("getProviderStates", () => {
         "acp-antigravity",
         "pi",
         "acp-hermes-agent",
+        "acp-grok",
         "acp-cursor",
         "acp-dsh",
       ]);
@@ -191,6 +191,7 @@ describe("getProviderStates", () => {
         "acp-antigravity",
         "pi",
         "acp-hermes-agent",
+        "acp-grok",
         "acp-cursor",
         "acp-opencode",
         "acp-dsh",
@@ -347,7 +348,7 @@ describe("getProviderStates", () => {
         INSTALLED_ONLY_PROVIDER_IDS.size,
       );
       expect(healthCwds.filter((cwd) => cwd !== undefined)).toEqual(
-        Array(7).fill(environment.path),
+        Array(8).fill(environment.path),
       );
     });
   });

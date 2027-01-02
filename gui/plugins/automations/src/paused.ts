@@ -1,6 +1,6 @@
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
-import { failurePause, QUIET_AFTER_MS } from "../lib/paused.js";
+import { failurePause, heldByLimit, QUIET_AFTER_MS } from "../lib/paused.js";
 import { REVIEW_RETENTION_MS, type Db } from "./data.js";
 
 // Loops their own failures paused, for the sidebar's paused label (ADR 20261101-191413). Pauses older than a week stay quiet.
@@ -14,13 +14,15 @@ export const pausedLoopSchema = z
     name: z.string(),
     reason: z.string(),
     failures: z.number(),
+    billing: z.enum(["Upgrade", "Buy credits"]).optional(),
     at: z.number(),
   })
   .strict();
 export type PausedLoop = z.infer<typeof pausedLoopSchema>;
 
-// The website is read at most every 15 minutes: a loop pauses after 3 failed runs, so a later label loses little.
-const CLOUD_EVERY_MS = 15 * 60_000;
+// The server's own copy of the website's list is up to 15 minutes old (sandboxes.ts). This one only spares asking it for
+// every thread that opens.
+const CLOUD_EVERY_MS = 60_000;
 
 /** Loops paused by their own failures or waiting for a local agent sign-in (#609), read from structured columns. */
 export function pausedLocal(db: Db, now: number): PausedLoop[] {
@@ -85,13 +87,14 @@ let generation = 0;
 async function readCloud(
   cloudroom: Pick<RoomPluginApi["sdk"]["cloudroom"], "automations">,
   now: number,
+  fresh: boolean,
 ): Promise<CloudRead> {
   if (reading) return reading;
   if (cloud && now - cloud.at < CLOUD_EVERY_MS) return cloud;
   const last: CloudRead = { loops: cloud?.loops ?? [], newest: cloud?.newest ?? null, woken: cloud?.woken ?? [] };
   const read = generation;
   cloud = { at: now, ...last };
-  const current = fetchCloud(cloudroom, now)
+  const current = fetchCloud(cloudroom, now, fresh)
     .then((fresh) => {
       if (fresh && read === generation) cloud = { at: now, ...fresh };
       return fresh ?? last;
@@ -106,9 +109,10 @@ async function readCloud(
 async function fetchCloud(
   cloudroom: Pick<RoomPluginApi["sdk"]["cloudroom"], "automations">,
   now: number,
+  fresh: boolean,
 ): Promise<CloudRead | null> {
   const result = await cloudroom
-    .automations({ action: "list", cached: true })
+    .automations({ action: "list", ...(fresh ? {} : { cached: true }) })
     .catch(() => null);
   if (!result) return null;
   const all = result.automations ?? [];
@@ -204,17 +208,35 @@ export function loopThreads(
 }
 
 type Cloudroom = Parameters<typeof readCloud>[0];
-/** Cloud loops the website paused ("Paused after 3 failed runs. ..."), and the threads same-thread ones wake. */
-export async function pausedCloud(cloudroom: Cloudroom, now: number): Promise<Pick<CloudRead, "loops" | "woken">> {
-  const { loops, woken } = await readCloud(cloudroom, now);
-  return { loops, woken };
+type Account = Pick<RoomPluginApi["sdk"]["cloudroom"], "status">;
+/** Whether the account can start Cloud threads now: credits left and, on Free, new threads left. Not known counts as no. */
+async function hasCloudLeft(cloudroom: Account): Promise<boolean> {
+  const usage = (await cloudroom.status().catch(() => null))?.planUsage;
+  if (!usage) return false;
+  return Boolean(usage.extraCredits) || (usage.credits !== null && usage.credits < usage.creditsLimit && usage.threadsLeft !== 0);
+}
+
+/** A held loop keeps the limit's words until its next run, days away for some. They go once the account has credits
+ *  again, so nobody who just paid still reads "paused". */
+export async function dropLiftedLimits(cloudroom: Account, result: unknown): Promise<unknown> {
+  const { automations = [] } = (result ?? {}) as { automations?: { last_error?: string | null }[] };
+  if (!automations.some((loop) => heldByLimit(loop.last_error)) || !(await hasCloudLeft(cloudroom))) return result;
+  return { ...(result as object), automations: automations.map((loop) => heldByLimit(loop.last_error) ? { ...loop, last_error: null } : loop) };
+}
+
+/** Cloud loops the website paused ("Paused after 3 failed runs. ...") or a plan limit holds, and the threads same-thread
+ *  ones wake. `fresh` asks the website, not the server's copy. */
+export async function pausedCloud(cloudroom: Cloudroom & Account, now: number, fresh = false): Promise<Pick<CloudRead, "loops" | "woken">> {
+  const { loops, woken } = await readCloud(cloudroom, now, fresh);
+  const lifted = loops.some((loop) => loop.billing) && (await hasCloudLeft(cloudroom));
+  return { loops: lifted ? loops.filter((loop) => !loop.billing) : loops, woken };
 }
 
 /** When the newest loop was created, Local on this computer or Cloud on the account. 0: there are none.
  *  Null: the Cloud loops could not be read, so it is not known. */
 export async function newestLoopAt(db: Db, cloudroom: Cloudroom, now: number): Promise<number | null> {
   const local = (db.prepare(`SELECT MAX(created_at) AS at FROM automations`).get() as { at: number | null }).at ?? 0;
-  const { newest } = await readCloud(cloudroom, now);
+  const { newest } = await readCloud(cloudroom, now, false);
   return newest === null ? null : Math.max(local, newest);
 }
 

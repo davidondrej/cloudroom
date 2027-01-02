@@ -179,6 +179,29 @@ async function waitForFile(filePath: string): Promise<void> {
 }
 
 describe("host.inspect_git_source dispatch", () => {
+  it.skipIf(process.platform === "win32")("shares slow git status scans but reads later edits afresh (#5581)", async () => {
+    const repoPath = await initBranchRepo();
+    const bin = await makeTempDir("slow-git-");
+    await fs.writeFile(path.join(bin, "git"), `#!/bin/sh
+case " $* " in
+  *" status "*) echo scan >> .git/scans; sleep 0.3 ;;
+esac
+PATH=\${PATH#*:} exec git "$@"
+`, { mode: 0o755 });
+    const harness = createHarness();
+    await harness.manager.replaceBaseShellEnv({ PATH: `${bin}:${process.env.PATH}` });
+    const inspect = () => dispatchOnlineRpcCommand(
+      { type: "host.inspect_git_source", path: repoPath, remoteRefresh: "background" },
+      harness.dispatchOptions(),
+    );
+
+    const results = await Promise.all([inspect(), inspect(), inspect()]);
+    expect(results.map((result) => result.hasUncommittedChanges)).toEqual([false, false, false]);
+    expect(await fs.readFile(path.join(repoPath, ".git", "scans"), "utf8")).toBe("scan\n");
+    await fs.appendFile(path.join(repoPath, "README.md"), "edited\n");
+    await expect(inspect()).resolves.toMatchObject({ hasUncommittedChanges: true });
+  });
+
   it("reports checkout and default-ref metadata without branch pages", async () => {
     const repoPath = await initBranchRepo();
     const harness = createHarness();

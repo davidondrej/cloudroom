@@ -139,6 +139,33 @@ it("stop{release} ends the child after a local-file-only turn", async () => {
   await expectEveryChildGone(1);
 }, 90_000);
 
+it("asks the host to reopen an idle Pi session only after release (#5660)", async () => {
+  const threadId = "thr_lc_wake";
+  const providerThreadId = await startThread(threadId);
+  const turn = (clientRequestId: string) =>
+    harness.request((nextId += 1), "turn/start", {
+      threadId,
+      providerThreadId,
+      clientRequestId,
+      input: [{ type: "text", text: "loop wake", mentions: [] }],
+      options: FULL_PERMISSION_OPTIONS,
+    });
+
+  expect((await turn("creq_ab23456789")).result).toEqual({ threadId });
+  await harness.waitForTurnBoundary(threadId);
+  const stop = await harness.request((nextId += 1), "thread/stop", {
+    threadId,
+    providerThreadId,
+    intent: "release",
+    activeTurnId: null,
+  });
+  expect(stop.result).toMatchObject({ ok: true });
+  expect((await turn("creq_cd23456789")).error).toMatchObject({
+    message: "No active pi session",
+    data: { reason: "no_active_session" },
+  });
+}, 90_000);
+
 it("stop{interrupt} of a live run ends the child, and the turn settled before the result", async () => {
   await startThread("thr_lc_interrupt");
   await harness.request((nextId += 1), "turn/start", {

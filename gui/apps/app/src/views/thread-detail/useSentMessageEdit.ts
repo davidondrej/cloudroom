@@ -40,6 +40,41 @@ interface PendingEditOverlay {
   threadId: string;
 }
 
+/** Shared queue & background eligibility check for opening and submitting sent-message edits (#821, #1774). */
+export function getSentEditEligibility({
+  isCloud,
+  providerId,
+  queuedMessages,
+  activeBackgroundAgentCount,
+  activeWorkflowCount,
+  activeBackgroundCommandCount,
+}: {
+  isCloud: boolean;
+  providerId: string | undefined;
+  queuedMessages: readonly ThreadQueuedMessage[];
+  activeBackgroundAgentCount: number;
+  activeWorkflowCount: number;
+  activeBackgroundCommandCount: number;
+}): { queueReady: boolean; waitsForBackground: boolean } {
+  const queueReady = isCloud
+    ? queuedMessages.length === 0
+    : queuedMessages.every(isHeldReport);
+  // Local Codex stops its background commands first on edit (#1774).
+  const stopsCommands = providerId === "codex" && !isCloud;
+  const waitsForBackground =
+    activeWorkflowCount > 0 ||
+    activeBackgroundAgentCount > 0 ||
+    (activeBackgroundCommandCount > 0 && !stopsCommands);
+  return { queueReady, waitsForBackground };
+}
+
+export function canEditWithQueueAndBackground(
+  args: Parameters<typeof getSentEditEligibility>[0],
+): boolean {
+  const { queueReady, waitsForBackground } = getSentEditEligibility(args);
+  return queueReady && !waitsForBackground;
+}
+
 function timelineHasRow(rows: readonly TimelineRow[], id: string): boolean {
   for (const row of rows) {
     if (row.id === id) return true;
@@ -140,6 +175,14 @@ export function useSentMessageEdit({
     return () => window.clearTimeout(timer);
   }, [landed, settledOpId]);
 
+  const { queueReady, waitsForBackground } = getSentEditEligibility({
+    isCloud: thread?.executionTarget === "cloud",
+    providerId: thread?.providerId,
+    queuedMessages,
+    activeBackgroundAgentCount: thread?.activeBackgroundAgentCount ?? 0,
+    activeWorkflowCount: activeWorkflows.length,
+    activeBackgroundCommandCount: activeBackgroundCommands.length,
+  });
   const canOffer =
     thread !== undefined &&
     (thread.executionTarget !== "cloud" ||
@@ -153,18 +196,7 @@ export function useSentMessageEdit({
     !isQueueCreatePending &&
     !editMutation.isPending &&
     !(timelineLoading && timelineRows.length === 0) &&
-    // Same rule as server: reports held by Stop wait out an edit (#821).
-    (thread.executionTarget === "cloud"
-      ? queuedMessages.length === 0
-      : queuedMessages.every(isHeldReport));
-
-  // Local Codex stops its background commands first on edit (#1774).
-  const stopsCommands =
-    thread?.providerId === "codex" && thread.executionTarget !== "cloud";
-  const waitsForBackground =
-    activeWorkflows.length > 0 ||
-    (thread?.activeBackgroundAgentCount ?? 0) > 0 ||
-    (activeBackgroundCommands.length > 0 && !stopsCommands);
+    queueReady;
   const canEdit = canOffer && !waitsForBackground;
 
   const entryRef = useCommittedRef({ canEdit, thread });

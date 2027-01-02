@@ -404,6 +404,15 @@ export class RuntimeProviderProcessManager {
     }).then(async () => {
       if (hasChildProcessExited(providerProcess.child)) {
         await providerProcess.exitFinalized;
+      } else if (process.platform === "win32") {
+        // A busy PC can take a minute to end it. Let go now, so the next
+        // message starts a new bridge instead of dying with this one.
+        this.handleProviderProcessExit({
+          code: null,
+          providerId: args.providerId,
+          providerProcess,
+          signal: "SIGKILL",
+        });
       }
     });
     this.providerRetiring.set(args.processKey, retirement);

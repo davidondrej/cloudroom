@@ -85,7 +85,7 @@ describe("acp model catalog", () => {
         ].join("\n"),
       ),
     ).toEqual([
-      { id: "grok-4.5", displayName: "grok-4.5", isDefault: true },
+      { id: "grok-4.5", displayName: "grok-4.5" },
       {
         id: "grok-composer-2.5-fast",
         displayName: "grok-composer-2.5-fast",

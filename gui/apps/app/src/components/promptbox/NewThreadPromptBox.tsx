@@ -369,7 +369,7 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
     [promptBoxRef],
   );
   const queryClient = useQueryClient();
-  const { environmentId, hostId, projectId } = execution.providerRouting ?? {};
+  const { environmentId, hostId, projectId, cloud: cloudList } = execution.providerRouting ?? {};
   // Shortcuts read the same cached list the model picker shows for that harness.
   const loadModels = useCallback(
     async (providerId: string) =>
@@ -378,14 +378,14 @@ const DefaultNewThreadComposer = memo(function DefaultNewThreadComposer({
           systemExecutionOptionsQueryOptions({
             ...providerModelsRoute(
               queryClient,
-              { environmentId, hostId, projectId },
+              { environmentId, hostId, projectId, cloud: cloudList },
               providerId,
             ),
             providerId,
           }),
         )
       ).models.map(({ model }) => model),
-    [environmentId, hostId, projectId, queryClient],
+    [cloudList, environmentId, hostId, projectId, queryClient],
   );
   const placeholder = placeholderOverride ?? NEW_THREAD_PROMPT_PLACEHOLDER;
   // The phone home's composer rests as one slim row (+, a short prompt, mic or send) and opens on focus; it closes

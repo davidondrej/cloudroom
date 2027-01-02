@@ -1,6 +1,6 @@
 import { isExperiment, limitedNote, PERSONAL_PROJECT_ID, type Thread } from "@cloudroom/domain";
 import { localProjectNote } from "./project-copy.js";
-import { resolveClaudeAutoCompactWindowForCloud } from "./host-bridge.js";
+import { resolveClaudeAutoCompactWindowForCloud, SLASH_COMMAND } from "./host-bridge.js";
 import { cloudPromptLimit, feature, type Capabilities } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { sandboxThread } from "./sandboxes.js";
@@ -77,12 +77,11 @@ export function burnCoachNote(rt: CloudRuntime, threadId: string, sandbox?: stri
 }
 
 /** The agent-only text after a prompt: its workspace hint if it fits, then the Cloud Credits and Burn Guard notes if
- *  they fit too. A level counts as told only once its note goes out. A built-in command typed alone (`/clear`) gets
- *  no note: the four that skip custom instructions. Cloud refuses them as picked commands, so only their text can tell. */
+ *  they fit too. Credit notes wait for a non-command prompt so they don't become command arguments. */
 export function promptContext(rt: CloudRuntime, threadId: string, coreUrl: string, capabilities: Capabilities, typed: string, text: string, hint: string | null): string | null {
   const fits = (context: string) => Buffer.byteLength(`${text}\n\n${context}`, "utf8") <= cloudPromptLimit(capabilities);
   let context = hint && fits(hint) ? hint : null;
-  if (/^\/(?:compact|clear|teleport|context)$/.test(typed.trim())) return context;
+  if (SLASH_COMMAND.test(typed)) return context;
   const credits = creditsNote(rt, threadId, coreUrl, capabilities);
   const withCredits = credits && [context, credits.note].filter(Boolean).join("\n\n");
   if (credits && withCredits && fits(withCredits)) {

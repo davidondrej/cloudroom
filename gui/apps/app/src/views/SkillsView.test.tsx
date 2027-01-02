@@ -1682,7 +1682,7 @@ describe("SkillDetailDialogView", () => {
       accessibleLabel:
         "plugin-notes is included with Skill catalog fixture (Cloudroom plugin)",
       tooltipName: "Skill catalog fixture plugin.",
-      providerIcon: "bb",
+      providerIcon: "room",
     },
   ])("presents $skill.name as plugin-provided", async (example) => {
     renderSkillDetailDialog(example.skill);

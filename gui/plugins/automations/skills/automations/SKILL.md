@@ -89,7 +89,7 @@ room-cli loop list --project <id> [--active]   # --active: leave out paused and 
 room-cli loop show <loopId> --project <id>
 room-cli loop update <loopId> --project <id> [--name <name>] [--priority 1-4] [schedule flags] [agent or script execution flags] (omitted settings are kept)
 room-cli loop pause <loopId> --project <id>
-room-cli loop resume <loopId> --project <id>
+room-cli loop resume <loopId> --project <id>   # paused after failures: runs now, and errors with why if it fails again
 room-cli loop run <loopId> --project <id> [--idempotency-key <key>]
 room-cli loop runs <loopId> --project <id> [--limit <count>] [--output <runId>]
 room-cli loop delete <loopId> --project <id> --yes

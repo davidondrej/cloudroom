@@ -7,6 +7,7 @@ use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 use tokio::process::Command;
 
@@ -237,6 +238,15 @@ pub(super) fn profile_env(
     // Claude's commands run in a non-login bash; Core's hook gives its first one what Codex's `bash -lc` sees (#4247).
     if !shell {
         command.env("CLOUDROOM_LOGIN_ENV", "1");
+        for name in ["DISABLE_TELEMETRY", "DISABLE_ERROR_REPORTING"] {
+            if !command
+                .as_std()
+                .get_envs()
+                .any(|(k, v)| k == name && v.is_some())
+            {
+                command.env(name, "1");
+            }
+        }
     }
     // Claude prefers an API key over a subscription token, so pass only one. A key the user saved in Cloud
     // environment settings for their app must not replace the login saved here either (#1340).
@@ -792,6 +802,7 @@ struct SteerInterrupt {
 
 pub(super) struct Protocol {
     profile: HarnessConfig,
+    pub(super) live_model: Arc<Mutex<String>>,
     native: String,
     input_namespace: String,
     identity: files::Identity,
@@ -843,6 +854,7 @@ impl Protocol {
     ) -> io::Result<Self> {
         Ok(Self {
             profile: profile.clone(),
+            live_model: Arc::new(Mutex::new(profile.model.clone())),
             native: id,
             input_namespace: uuid()?,
             identity,
@@ -1309,6 +1321,8 @@ impl Adapter for Protocol {
             let span = if value["scope"] == "local" {
                 "this reply"
             } else {
+                model.clone_into(&mut self.profile.model);
+                model.clone_into(&mut self.live_model.lock().unwrap());
                 "the rest of this run"
             };
             events.push(Event::Record {
@@ -1936,15 +1950,8 @@ fn strip_model_suffixes(model: &str) -> &str {
 }
 
 fn large_context_hint(model: &str) -> Option<u64> {
-    if model.ends_with("[1m]") {
-        return Some(LARGE_CONTEXT_WINDOW);
-    }
-    match strip_model_suffixes(model) {
-        "best" | "fable" | "claude-fable-5" | "claude-fable-5-1" | "claude-fable-5-2"
-        | "claude-mythos-5" | "claude-mythos-5-1" | "claude-opus-5-5" | "claude-opus-5-6"
-        | "claude-sonnet-5-5" | "claude-sonnet-5-6" => Some(LARGE_CONTEXT_WINDOW),
-        _ => None,
-    }
+    (matches!(model, "best" | "fable") || super::million_context(model))
+        .then_some(LARGE_CONTEXT_WINDOW)
 }
 
 fn model_matches_selection(reported: &str, selected: &str) -> bool {

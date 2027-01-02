@@ -339,6 +339,20 @@ class MixedHarnessTests(unittest.TestCase):
             self.assertEqual(session['reasoning'], 'high')
             self.assertEqual(session['state'], 'idle')
 
+    def test_pi_child_reports_output_limit_and_can_continue(self):
+        body = {'request_id': 'kid', 'parent_session': 'cr_codex', 'harness': 'pi', 'prompt': 'output-limit'}
+        child = self.service.request('POST', '/v1/sessions', body, 202)['session_id']
+        notice = f'notice_{child}_task_kid'
+        until(lambda: notice in self.service.session('cr_codex')['receipts'], 'parent notice', 10)
+        failed = self.service.session(child)['receipts']['task_kid']
+        self.assertEqual(failed['state'], 'failed')
+        self.assertIn('output token limit', failed.get('error') or '')
+        self.assertIn(failed['error'], self.service.session('cr_codex')['receipts'][notice]['input']['text'])
+
+        self.service.request('POST', f'/v1/sessions/{child}/prompts', {'request_id': 'again', 'text': 'continue'}, 202)
+        until(lambda: self.service.session(child)['receipts']['again']['state'] == 'completed', 'continued', 10)
+        self.assertIsNone(self.service.session(child)['receipts']['again'].get('error'))
+
     def test_pi_child_is_core_owned_and_replayed_without_a_gui(self):
         self.send('pi', 'parent', 'child')
         self.settled('pi', 'parent')

@@ -70,8 +70,12 @@ describe("claudeInstallerCommand", () => {
   it("keeps the macOS and Linux installer, and uses PowerShell on Windows", () => {
     expect(claudeInstallerCommand("darwin")).toEqual({
       command: "/bin/bash",
-      args: ["-c", "curl -fsSL https://claude.ai/install.sh | bash"],
-      display: "curl -fsSL https://claude.ai/install.sh | bash",
+      args: [
+        "-c",
+        "curl -fsSL --proto '=https' --proto-redir '=https' https://claude.ai/install.sh | bash",
+      ],
+      display:
+        "curl -fsSL --proto '=https' --proto-redir '=https' https://claude.ai/install.sh | bash",
       timeoutMs: 600_000,
     });
     const windows = claudeInstallerCommand("win32");
@@ -83,6 +87,13 @@ describe("claudeInstallerCommand", () => {
     expect(windows.args.at(-1)).toContain("ReleaseMutex()");
     expect(windows.args.at(-1)).toContain("AbandonedMutexException");
     expect(windows.args.at(-1)).toContain("Test-Path -PathType Leaf");
+    // TLS 1.2, and curl.exe stays on https (#6175).
+    expect(windows.args.at(-1)).toContain(
+      "-bor [Net.SecurityProtocolType]::Tls12 } catch { }",
+    );
+    expect(windows.args.at(-1)).toContain(
+      "& $curl -fsSL --proto '=https' --proto-redir '=https' -C -",
+    );
     // A double quote would end the -Command argument early.
     expect(windows.args.at(-1)).not.toContain('"');
   });

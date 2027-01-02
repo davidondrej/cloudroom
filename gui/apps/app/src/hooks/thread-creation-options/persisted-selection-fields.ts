@@ -23,6 +23,7 @@ import {
 } from "@/lib/settings/storage";
 
 const MODEL_STORAGE_KEY = "room.promptbox.model";
+const NEWEST_AT_PICK_STORAGE_KEY = "room.promptbox.newest-at-pick";
 const SERVICE_TIER_STORAGE_KEY = "room.promptbox.service-tier";
 const REASONING_STORAGE_KEY = "room.promptbox.reasoning";
 const PERMISSION_MODE_STORAGE_KEY = "room.promptbox.permission-mode";
@@ -131,6 +132,9 @@ function createProviderSelectionAtomFamily<T extends string>(
 }
 
 const modelSelection = createProviderSelectionAtomFamily<string>(MODEL_STORAGE_KEY);
+const newestAtPickSelection = createProviderSelectionAtomFamily<string>(
+  NEWEST_AT_PICK_STORAGE_KEY,
+);
 const serviceTierSelection = createProviderSelectionAtomFamily<StoredServiceTier>(
   SERVICE_TIER_STORAGE_KEY,
   parseStoredServiceTier,
@@ -243,6 +247,13 @@ export function usePromptBoxModelPreference(
   return useProviderSelectionField(modelSelection, providerId);
 }
 
+/** The newest version of a model when the user last picked one by hand, or "?" until that harness's list is read. */
+export function usePromptBoxNewestAtPick(
+  providerId: string,
+): PersistedSelectionField<string> {
+  return useProviderSelectionField(newestAtPickSelection, providerId);
+}
+
 export function usePromptBoxServiceTierPreference(
   providerId: string,
 ): PersistedSelectionField<StoredServiceTier> {
@@ -263,6 +274,7 @@ export function useSetPromptBoxProviderModelReasoningPreference(): (
     ({ providerId, model, reasoningLevel, serviceTier }) => {
       if (providerId.length === 0) return;
       store.set(modelSelection.family(providerId), model);
+      store.set(newestAtPickSelection.family(providerId), "?");
       if (reasoningLevel !== undefined) {
         store.set(reasoningLevelSelection.family(providerId), reasoningLevel);
       }

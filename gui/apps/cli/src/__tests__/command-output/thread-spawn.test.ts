@@ -426,6 +426,12 @@ describe("room-cli thread spawn command output", () => {
     });
   });
 
+  it("spawn help distinguishes the required Cloud model from the Local default (#787)", async () => {
+    const help = (await getHelpOutput(["thread", "spawn"], register)).replace(/\s+/gu, " ");
+    expect(help).toContain("--model <model> Model ID for the thread. Required with --machine cloud");
+    expect(help).toContain("omit to use the project's remembered default");
+  });
+
   it("room-cli thread spawn help lists product permission modes", async () => {
     const helpOutput = await getHelpOutput(["thread", "spawn"], register);
     expect(helpOutput).toContain("--permission-mode <mode>");

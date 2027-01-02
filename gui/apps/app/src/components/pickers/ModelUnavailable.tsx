@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ComponentType, type ReactNode } from "react";
-import { useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useIsMutating, useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import type {
   PiSetupEvent,
   SystemExecutionOptionsModelLoadError,
@@ -164,6 +164,17 @@ export async function restartProviderModels(
   return result;
 }
 
+/** Hermes starts a background service before it lists its models. */
+export function HermesStarting() {
+  return (
+    <div role="status" className="flex min-h-40 flex-col items-center justify-center gap-3 text-sm font-medium">
+      <Icon name="Spinner" className="size-5 animate-spin text-primary" />
+      Starting Hermes…
+      <span className="-mt-2 text-xs font-normal text-muted-foreground">The first time can take a minute.</span>
+    </div>
+  );
+}
+
 function availableModelCount(result: SystemExecutionOptionsResponse, hideLocalOnly = false) {
   const { models, selectedOnlyModels } = result;
   if (!hideLocalOnly) return models.length + selectedOnlyModels.length;
@@ -262,7 +273,11 @@ export function ModelUnavailable({
       ? installUrl
       : undefined;
   const handleHelpLinkClick = useUrlAnchorClickHandler(helpUrl);
+  const retryKey = ["retry-models", signInKey];
+  // Still true after the picker closes and reopens mid-reload.
+  const reloading = useIsMutating({ mutationKey: retryKey }) > 0;
   const retry = useMutation({
+    mutationKey: retryKey,
     // The sign-in steps show the error inline; a toast would repeat it.
     meta: { showErrorToast: !needsSignIn },
     mutationFn: async (restart: boolean) => {
@@ -321,6 +336,8 @@ export function ModelUnavailable({
     setSignInOpened(true);
     onSignIn?.();
   };
+
+  if (providerId === "acp-hermes-agent" && reloading) return <HermesStarting />;
 
   if (providerId === "pi" && error?.updateHint) {
     return (

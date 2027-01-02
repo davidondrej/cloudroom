@@ -45,12 +45,14 @@ export const LatestAuthFailureRowIdContext = createContext<string | null>(null);
 
 const LOGIN_COMMANDS: Record<string, string> = {
   "acp-cursor": "cursor-agent login",
+  "acp-grok": "grok login",
 };
 
 const SHORT_NAMES: Record<string, string> = {
   "claude-code": "Claude",
   codex: "Codex",
   "acp-cursor": "Cursor",
+  "acp-grok": "Grok",
 };
 
 export function isAuthFailureRow(row: ThreadTimelineViewRow): boolean {
@@ -619,6 +621,10 @@ export function AuthFailureRow({
               {remoteAccount ? (
                 <p className="text-xs text-muted-foreground">
                   If Continue fails, sign in again in Settings → Agents → Accounts.
+                </p>
+              ) : isCloud && providerId === "acp-grok" ? (
+                <p className="text-xs text-muted-foreground">
+                  Connect Cursor again in Settings → Agents, then continue. Grok Build uses the same Cloud login.
                 </p>
               ) : command ? (
                 <p className="text-xs text-muted-foreground">

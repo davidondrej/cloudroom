@@ -4,6 +4,7 @@ import { isPhoneRelay } from "@/cloud/phone-relay";
 import { OptionalLazy } from "./AppErrorBoundary";
 import { ActivationChecklist } from "./ActivationChecklist";
 import { CallTicket } from "./CallTicket";
+import { CheckoutCard } from "./CheckoutCard";
 import { CreditsExplainer } from "./CloudQueue";
 import { CloudroomAccountPanels } from "./CloudroomAccountPanels";
 import { CornerHost } from "./CornerHost";
@@ -86,6 +87,7 @@ export function AppOverlays() {
       <StrikeWarning />
       <MalwareWarning />
       <GiftCard />
+      <CheckoutCard />
       <Wrapped />
       <LoopCard />
       <PartnerCard />

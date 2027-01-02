@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join, win32 } from "node:path";
 import { eq, max } from "drizzle-orm";
 import { cloudroomCommands, getThreadSpeed, type DbQueryConnection } from "@cloudroom/db";
-import { isCloudroomNote, serviceTierSchema, threadQueuedMessageSchema, type PromptInput, type ServiceTier, type Thread, type ThreadQueuedMessage } from "@cloudroom/domain";
+import { childReportMentions, isCloudroomNote, serviceTierSchema, threadQueuedMessageSchema, type PromptInput, type ServiceTier, type Thread, type ThreadQueuedMessage } from "@cloudroom/domain";
 import type { SendMessageResponse } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import type { CloudroomClient } from "./client.js";
@@ -12,7 +12,7 @@ import { automaticReasoning, cloudOffersTier, cloudPromptLimit, commandReasoning
 import { startsWork } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
 import { sandboxThread } from "./sandboxes.js";
-import { binding, command, commands, effectivePrompt, queuedPrompts, saveCommandState, teleportBlocked, unstartedTurn, type Binding, type Command } from "./store.js";
+import { binding, command, commands, effectivePrompt, queuedPrompts, saveCommandState, sessionThreads, teleportBlocked, unstartedTurn, type Binding, type Command } from "./store.js";
 
 export interface QueueHooks {
   deliver: (threadId: string) => Promise<void>;
@@ -173,12 +173,13 @@ export class CloudQueue {
   private queuedMessage(saved: Binding, c: Command, provider: string) {
     const stored = effectivePrompt(this.rt.host.db, saved.threadId, c.id, true) as { text?: string; content?: PromptInput[]; revision?: number; service_tier?: string; hard_queue?: boolean; wait_until?: number };
     const revision = stored.revision ?? 1;
-    // A child's report may wait for the thread's other agents (docs/scopes/queue.md).
-    const system = isCloudroomNote(c.id, stored.text), sendAt = system && stored.wait_until && stored.wait_until > Date.now() ? stored.wait_until : null;
+    // A child's report may wait for the thread's other agents (docs/scopes/queue.md), unless a Stop holds the queue.
+    const text = stored.text ?? "";
+    const system = isCloudroomNote(c.id, text), sendAt = system && !saved.queuePaused && stored.wait_until && stored.wait_until > Date.now() ? stored.wait_until : null;
     const capabilities = sandboxThread(saved.coreUrl) ? this.rt.sandboxCapabilities : this.rt.lastCapabilities;
     return threadQueuedMessageSchema.parse({
       id: c.id, threadId: saved.threadId, initiator: system ? "system" : "user", senderThreadId: null,
-      content: Array.isArray(stored.content) ? stored.content : [{ type: "text", text: stored.text ?? "", mentions: [] }],
+      content: Array.isArray(stored.content) ? stored.content : [{ type: "text", text, mentions: system ? childReportMentions(text, (id) => sessionThreads(this.rt.host.db, [id]).get(id)) : [] }],
       model: saved.model, reasoningLevel: automaticReasoning(provider, saved.model, commandReasoning(c.input) ?? saved.reasoning, capabilities), permissionMode: "full",
       serviceTier: serviceTierSchema.catch("default").parse(stored.service_tier ?? getThreadSpeed(this.rt.host.db, saved.threadId)),
       ...(stored.hard_queue ? { hardQueue: true } : {}),

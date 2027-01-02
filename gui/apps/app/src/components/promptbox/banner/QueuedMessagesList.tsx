@@ -99,6 +99,7 @@ import {
   PromptMentionPill,
   shiftMentionsToTextRange,
 } from "@/components/thread/timeline/ConversationMessageMentions";
+import { useLiveThreadName } from "@/components/thread/ThreadTitleMentions";
 import {
   PromptMentionView,
   remarkPromptMentions,
@@ -866,7 +867,6 @@ function QueuedMessageWaitLine({
   const now = useSecondTick();
   const label = describeQueuedMessageWait({
     failureReason: queuedMessage.failureReason,
-    fromSystem: queuedMessage.initiator === "system",
     now,
     payload: queuedMessage.payload,
     pluginDisplayName,
@@ -975,7 +975,7 @@ function QueuedMessageImageThumbnail({
 }
 
 const QueuedMessageRow = memo(function QueuedMessageRow({
-  senderLabel,
+  senderLabel: savedSenderLabel,
   queuedMessage,
   resolveMentionLink,
   attachmentProjectId,
@@ -995,6 +995,10 @@ const QueuedMessageRow = memo(function QueuedMessageRow({
   onDelete,
   compact,
 }: QueuedMessageRowProps) {
+  const senderLabel = useLiveThreadName(
+    queuedMessage.initiator === "agent" ? queuedMessage.senderThreadId : null,
+    savedSenderLabel,
+  );
   const actionsRef = useRef<HTMLDivElement>(null);
   const focusActionsOnExpandRef = useRef(false);
   useLayoutEffect(() => {

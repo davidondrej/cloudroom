@@ -4,7 +4,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import { gunzip } from "node:zlib";
-import { ensureDataTempDir, execPortableFile } from "@cloudroom/process-utils";
+import { resolvePluginNpmCli } from "@cloudroom/plugin-build";
+import { ensureDataTempDir, execPortableFile, nodeModeExecPath } from "@cloudroom/process-utils";
 import { ApiError } from "../../errors.js";
 import {
   hasSupportedFrontmatterDelimiter,
@@ -310,8 +311,8 @@ async function downloadGithubSkillDirect(args: {
 
 interface InstallCommandResult {
   ok: boolean;
-  /** npx itself is not on PATH: Node.js with npm is missing. */
-  missingNpx?: boolean;
+  /** When unknown, check whether the npx shim had Node on PATH. */
+  requiresNpm?: boolean;
   /** It ran and exited with a non-zero code: not a timeout, kill, or spawn error. */
   exitedNonZero?: boolean;
   stderr: string;
@@ -374,6 +375,43 @@ function registrySkillsCliInvocation(args: {
   };
 }
 
+// A bundled npx would still run a shim that needs node.exe on PATH. Stage the pinned CLI in
+// the install's private folder and run both steps with our own Node instead (#5970).
+async function runBundledSkillsCli(
+  invocation: ReturnType<typeof registrySkillsCliInvocation>,
+): Promise<InstallCommandResult> {
+  const node = nodeModeExecPath();
+  const { cwd, env } = invocation.options;
+  const options = {
+    cwd,
+    env: { ...env, ELECTRON_RUN_AS_NODE: "1" },
+    signal: AbortSignal.timeout(SKILLS_INSTALL_TIMEOUT_MS),
+  };
+  const [, pkg, ...cliArgs] = invocation.args;
+  const dir = path.join(cwd, "node_modules", "skills");
+  let installed = false;
+  try {
+    await execPortableFile(node, [
+      resolvePluginNpmCli(), "install", "--prefix", cwd,
+      "--ignore-scripts", "--no-audit", "--no-fund", pkg,
+    ], options);
+    const { bin } = JSON.parse(await fs.readFile(path.join(dir, "package.json"), "utf8"));
+    const entry = path.join(dir, typeof bin === "string" ? bin : bin.skills);
+    installed = true;
+    const output = await execPortableFile(node, [entry, ...cliArgs], options);
+    return { ok: true, ...output };
+  } catch (error) {
+    const { code } = error as { code?: string | number };
+    return {
+      ok: false,
+      requiresNpm: !installed && code === "ENOENT",
+      exitedNonZero: installed && !options.signal.aborted && typeof code === "number",
+      stdout: "",
+      stderr: "Unable to install the skill with Cloudroom's bundled Node.js",
+    };
+  }
+}
+
 async function runRegistrySkillsCli(args: {
   cwd: string;
   packageRef: string;
@@ -396,13 +434,16 @@ async function runRegistrySkillsCli(args: {
           stderr?: string;
           stdout?: string;
         },
-      ) => ({
-        ok: false,
-        missingNpx: error.code === "ENOENT",
-        exitedNonZero: typeof error.code === "number",
-        stdout: error.stdout ?? "",
-        stderr: error.stderr || (error.message ?? String(error)),
-      }),
+      ) => {
+        if (error.code === "EINVAL" || error.code === "ENOENT")
+          return runBundledSkillsCli(invocation);
+        return {
+          ok: false,
+          exitedNonZero: typeof error.code === "number",
+          stdout: error.stdout ?? "",
+          stderr: error.stderr || (error.message ?? String(error)),
+        };
+      },
     );
   }
   return new Promise((resolve) => {
@@ -434,7 +475,7 @@ async function runRegistrySkillsCli(args: {
       clearTimeout(timer);
       finish({
         ok: false,
-        missingNpx: (error as NodeJS.ErrnoException).code === "ENOENT",
+        requiresNpm: (error as NodeJS.ErrnoException).code === "ENOENT" || undefined,
         stdout,
         stderr: stderr || error.message,
       });
@@ -716,7 +757,7 @@ export async function installServerRegistrySkill(args: {
       });
       if (!result.ok) {
         const detail = result.stderr.trim() || result.stdout.trim();
-        if (result.missingNpx || !(await nodeOnPath(extractionRoot))) {
+        if (result.requiresNpm ?? !(await nodeOnPath(extractionRoot))) {
           throw new ApiError(
             424,
             "registry_install_requires_npm",

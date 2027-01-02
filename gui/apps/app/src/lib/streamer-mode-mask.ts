@@ -108,6 +108,8 @@ function startMask(mine: RegExp | null): () => void {
       `::selection{background-color:var(--text-selection,Highlight)}[${HOVER}]{cursor:pointer!important}` +
       // The picture itself moves out of its own box, which keeps its size and shows the cover.
       `${COVERED}{color:transparent!important;object-fit:fill!important;object-position:-9999px 0!important;-webkit-user-drag:none;background:${cover("Picture")} 0 0/100% 100% no-repeat!important}` +
+      // A playing GIF is drawn on top of its picture.
+      `${COVERED}~[data-over-picture]{display:none!important}` +
       `video:not([${SHOWN}]){background-image:${cover("Video")}!important}` +
       // A frame would keep its clicks, so they go through to the element around it. One that hasn't told its height yet gets some.
       `iframe:not([${SHOWN}]){background-image:${cover("Preview")}!important;content-visibility:hidden!important;pointer-events:none!important;min-height:80px!important}` +

@@ -54,7 +54,7 @@ async function lastFetch(
     const [fetchHead, url] = await Promise.all(
       [
         ["rev-parse", "--git-path", "FETCH_HEAD"],
-        ["remote", "get-url", remote],
+        ["remote", "get-url", "--end-of-options", remote],
       ].map(async (args) =>
         (await runGit(args, { cwd: sourcePath, signal })).stdout.trim(),
       ),

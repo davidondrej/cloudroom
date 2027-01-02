@@ -191,19 +191,21 @@ const WINDOWS_INSTALLER_URL = "https://claude.ai/install.ps1";
 const WINDOWS_ERROR_PREFIX = "Cloudroom install error: ";
 
 /**
- * Runs Anthropic's install.ps1 as is, with five fixes around it:
+ * Runs Anthropic's install.ps1 as is, with six fixes around it:
  * - The real error is printed on one line (`windowsInstallError`). PowerShell's own report ends in `+ FullyQualifiedErrorId : …`.
  * - Its one big download (over 300 MB) goes through Windows' own curl, which resumes after a drop and on the next try.
  *   curl skips the Windows proxy settings, so PowerShell downloads when curl can't connect at all.
  * - An install still running from before an app restart finishes first, so two never write the same file.
  * - Its own modules load first. Started from PowerShell 7, it found 7's instead and lost Get-FileHash after the download.
  * - A web page (Claude isn't offered in every country) is never run as a script.
+ * - TLS 1.2 is on, and curl downloads over https only, redirects too (#6175).
  * No double quotes in here: this is one `-Command` argument. Company PCs can limit PowerShell to Constrained Language,
- * which blocks .NET calls: only the UTF-8 output and the lock use them, and both are skipped there.
+ * which blocks .NET calls: only the UTF-8 output, TLS 1.2 and the lock use them, and all three are skipped there.
  */
 const WINDOWS_INSTALL = `
 $env:PSModulePath = (Join-Path $PSHOME 'Modules') + ';' + $env:PSModulePath
 try { [Console]::OutputEncoding = [Text.Encoding]::UTF8 } catch { }
+try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { }
 $lock = $null
 $locked = $false
 try {
@@ -227,9 +229,9 @@ function Invoke-WebRequest($Uri, $OutFile, $ErrorAction) {
   while (Test-Path $curl) {
     $left = [int]($end - (Get-Date)).TotalSeconds
     if ($left -lt 1) { throw 'the download took longer than ${WINDOWS_DOWNLOAD_MINUTES} minutes' }
-    & $curl -sIL --connect-timeout 20 --max-time 30 $Uri | Where-Object { $_ -match '^content-length' } | Out-Host
+    & $curl -sIL --proto '=https' --proto-redir '=https' --connect-timeout 20 --max-time 30 $Uri | Where-Object { $_ -match '^content-length' } | Out-Host
     $before = Get-DownloadedBytes $OutFile
-    & $curl -fsSL -C - --connect-timeout 20 --speed-limit 1024 --speed-time 45 --max-time $left -o $OutFile $Uri
+    & $curl -fsSL --proto '=https' --proto-redir '=https' -C - --connect-timeout 20 --speed-limit 1024 --speed-time 45 --max-time $left -o $OutFile $Uri
     $code = $LASTEXITCODE
     if ($code -eq 0) { return }
     if ($code -eq 23) {
@@ -281,6 +283,6 @@ export function claudeInstallerCommand(platform: NodeJS.Platform = process.platf
       timeoutMs: (WINDOWS_DOWNLOAD_MINUTES + 5) * 60_000,
     };
   }
-  const display = "curl -fsSL https://claude.ai/install.sh | bash";
+  const display = "curl -fsSL --proto '=https' --proto-redir '=https' https://claude.ai/install.sh | bash";
   return { command: "/bin/bash", args: ["-c", display], display, timeoutMs: 10 * 60_000 };
 }

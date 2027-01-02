@@ -381,9 +381,66 @@ const noUnsignaledPoll = {
   },
 };
 
+// Flags OS-temp-folder calls (`tmpdir()`, `os.tmpdir()`) in code that runs on the user's computer
+// outside any agent sandbox. A staging directory, socket, working directory, or read-back file there
+// can be read, overwritten, or swapped by a same-uid sandboxed agent (Codex workspace-write, Claude)
+// or another OS account, which has escaped sandboxes this way before (docs/scopes/security.md,
+// #3631/#4936/#5225/#5667/#6089). Stage under `<dataDir>/.cloudroom-tmp` with ensureDataTempDir() or
+// createPluginProcessTempDir() instead. The per-file allowlist holds the known remaining uses so the
+// list can only shrink; the still-open ones are tracked in their security issue.
+const osModules = new Set(["node:os", "os"]);
+
+const noOsTempStaging = {
+  meta: { type: "problem", schema: allowlistSchema },
+  create(context) {
+    const aliases = new Set(["tmpdir"]);
+    const calls = [];
+    return {
+      ImportDeclaration(node) {
+        if (!osModules.has(node.source.value)) return;
+        for (const specifier of node.specifiers) {
+          if (
+            specifier.type === "ImportSpecifier" &&
+            specifier.imported.type === "Identifier" &&
+            specifier.imported.name === "tmpdir"
+          ) {
+            aliases.add(specifier.local.name);
+          }
+        }
+      },
+      CallExpression(node) {
+        const callee = node.callee;
+        if (
+          (callee.type === "Identifier" && aliases.has(callee.name)) ||
+          (callee.type === "MemberExpression" &&
+            ((!callee.computed &&
+              callee.property.type === "Identifier" &&
+              callee.property.name === "tmpdir") ||
+              (callee.computed &&
+                callee.property.type === "Literal" &&
+                callee.property.value === "tmpdir")))
+        ) {
+          calls.push(node.callee);
+        }
+      },
+      "Program:exit"(program) {
+        reportAllowed(
+          context,
+          program,
+          calls,
+          "Do not stage files, a socket, or a working directory in the OS temp folder (`tmpdir()`): a same-uid sandboxed agent or another OS account can read, overwrite, or swap them outside any sandbox. Use ensureDataTempDir(dataDir) or createPluginProcessTempDir() under <dataDir>/.cloudroom-tmp instead (docs/scopes/security.md).",
+          (path, count) =>
+            `This file now has ${count} OS-temp-folder uses; lower its bb/no-os-temp-staging allowlist entry for ${path} in .oxlintrc.tests.json to ${count}, or remove the entry at 0.`,
+        );
+      },
+    };
+  },
+};
+
 export const rules = {
   "no-blocking-child-process-call": noBlockingChildProcessCall,
   "no-fixed-sleep": noFixedSleep,
+  "no-os-temp-staging": noOsTempStaging,
   "no-native-title-on-button": noNativeTitleOnButton,
   "no-native-title-with-aria-label": noNativeTitleWithAriaLabel,
   "no-unsignaled-poll": noUnsignaledPoll,

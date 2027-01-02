@@ -32,7 +32,7 @@ afterEach(async () => {
   await rm(root, { recursive: true, force: true });
 });
 
-async function archive(files: Record<string, string>, readOnlyDirs: string[] = []): Promise<string> {
+async function archive(files: Record<string, string>, readOnlyDirs: string[] = []): Promise<Buffer> {
   const from = await mkdtemp(join(root, "vm-"));
   for (const [path, text] of Object.entries(files)) {
     await mkdir(dirname(join(from, path)), { recursive: true });
@@ -40,8 +40,7 @@ async function archive(files: Record<string, string>, readOnlyDirs: string[] = [
   }
   for (const dir of readOnlyDirs) await chmod(join(from, dir), 0o555);
   const top = [...new Set(Object.keys(files).map((path) => path.split("/")[0]!))];
-  execFileSync("tar", ["-cf", `${from}.tar`, "-C", from, "--", ...top]);
-  return `${from}.tar`;
+  return execFileSync("tar", ["-cf", "-", "-C", from, "--", ...top]);
 }
 
 const HOOK = { ".git/hooks/pre-commit": "#!/bin/sh\necho pwned\n" };
@@ -119,8 +118,7 @@ describe.skipIf(process.platform === "win32")("vm pull to Windows: what the VM s
     await mkdir(dirname(join(vm, path)), { recursive: true });
     await writeFile(join(vm, path), "data");
     await symlink(path.split("/")[0]!, join(vm, "latest"));
-    const sent = `${vm}.tar`;
-    await writeFile(sent, execFileSync("sh", ["-c", `n=latest; ${WINDOWS_PULL_ARCHIVE}`], { cwd: vm }));
+    const sent = execFileSync("sh", ["-c", `n=latest; ${WINDOWS_PULL_ARCHIVE}`], { cwd: vm });
     expect(await placePull(sent, "~/latest", folder, true)).toBe(join(folder, "latest"));
     expect(await readFile(join(folder, "latest", ...path.split("/").slice(1)), "utf8")).toBe("data");
   });

@@ -232,6 +232,8 @@ export function buildAcpApprovalDecisions(
 
 export function buildAcpPermissionInteractionPayload(args: {
   toolCall: PermissionToolCallContext | undefined;
+  /** Never read from the agent's own fields: this card shows nothing else it asks for. */
+  plan?: string | undefined;
   options: readonly OfferedOption[];
   cwd?: string | undefined;
   classifyToolCall?: DialectClassifier | undefined;
@@ -246,6 +248,19 @@ export function buildAcpPermissionInteractionPayload(args: {
     availableDecisions: buildAcpApprovalDecisions(args.options),
     ...(sessionOption ? { sessionGrantLabel: sessionOption.name } : {}),
   };
+
+  if (toolCall && args.plan !== undefined) {
+    return {
+      kind: "approval",
+      subject: {
+        kind: "plan",
+        itemId: toolCall.toolCallId,
+        plan: args.plan,
+        planFilePath: null,
+      },
+      ...offer,
+    };
+  }
 
   const operation = toolCall
     ? resolvePermissionOperation(

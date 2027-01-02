@@ -119,6 +119,14 @@ export function acpProviderDeclaration(
                       : {
                           powershellArgs: [...agent.installer.powershellArgs],
                         }),
+                    ...(agent.installer.env === undefined
+                      ? {}
+                      : { env: { ...agent.installer.env } }),
+                    ...(agent.installer.powershellEnv === undefined
+                      ? {}
+                      : {
+                          powershellEnv: { ...agent.installer.powershellEnv },
+                        }),
                     ...(agent.installer.windowsNpmPackage === undefined
                       ? {}
                       : {

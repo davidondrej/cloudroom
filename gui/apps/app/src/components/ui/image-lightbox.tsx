@@ -13,6 +13,7 @@ import { usePortalScopeProps } from "@cloudroom/shared-ui/lib/portal-scope";
 import { useBrowserDimmingOverlay } from "@/hooks/useBrowserDimmingModal";
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
 import { Icon } from "@cloudroom/shared-ui/icon";
+import { GifTimeline } from "./gif-timeline";
 import { useImageLightboxZoom } from "./image-lightbox-zoom";
 
 type ImageLightboxKeyAction =
@@ -226,16 +227,22 @@ export function ImageLightbox({
         {title}
       </h2>
       {imageSrc ? (
-        <img
-          data-streamer-mode-hide="Picture"
-          ref={zoom.imageRef}
+        <GifTimeline
+          className="max-w-full"
+          pictureStyle={zoom.imageStyle}
           src={imageSrc}
-          alt={imageAlt}
-          draggable={zoom.isZoomed ? false : undefined}
-          style={{ ...IMAGE_TRANSPARENCY_CHECKER_STYLE, ...zoom.imageStyle }}
-          className="max-h-[82dvh] max-w-full object-contain"
-          {...zoom.imageHandlers}
-        />
+        >
+          <img
+            data-streamer-mode-hide="Picture"
+            ref={zoom.imageRef}
+            src={imageSrc}
+            alt={imageAlt}
+            draggable={zoom.isZoomed ? false : undefined}
+            style={{ ...IMAGE_TRANSPARENCY_CHECKER_STYLE, ...zoom.imageStyle }}
+            className="max-h-[82dvh] max-w-full object-contain"
+            {...zoom.imageHandlers}
+          />
+        </GifTimeline>
       ) : (
         <div
           role="status"

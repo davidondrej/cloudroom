@@ -507,7 +507,7 @@ export type CodexAccountsInput =
   | { action: "list" | "start" }
   | { action: "poll"; sessionId: string }
   | { action: "use"; id: string | null }
-  | { action: "remove"; id: string }
+  | { action: "remove" | "check"; id: string }
   | { action: "rename"; id: string; name: string }
   | { action: "move"; id: string; direction: "up" | "down" };
 export interface CodexAccountView { id: string; name: string | null; email: string | null; plan: string | null; inUse: boolean; error: string | null; credits?: { detail: string | null } | null; windows: { label: string; usedPercent: number; resetsAt: number | null }[] }
@@ -607,6 +607,8 @@ export interface CloudroomArea {
   refusalCheck(input: { userMessage: string; agentReply: string }, signal?: AbortSignal): Promise<{ refused: boolean }>;
   promptSuggestion(input: { threadId: string }, signal?: AbortSignal): Promise<{ suggestion: string | null }>;
   promptSuggestionModel(signal?: AbortSignal): Promise<{ model: string | null }>;
+  /** Names for a shared port's link, from what runs there (docs/scopes/mobile.md#link-names). `named`: the names this host has, with the port each opens now. Without `pick`, only which app it is. */
+  linkName(input: { hostId: string; port: number; named: { name: string; port: number | null; app: LinkedApp }[]; pick: boolean }): Promise<LinkName>;
   promptSuggestionEvent(input: { threadId: string; action: "shown" | "accepted" }): Promise<{ ok: boolean }>;
   /** A skill to save, when this thread just finished a job the user keeps repeating (docs/scopes/skill-suggestions.md). */
   skillSuggestion(input: { threadId: string }, signal?: AbortSignal): Promise<{ suggestion: { name: string; what: string; count: number; prompt: string } | null }>;
@@ -926,6 +928,11 @@ export interface HostedSite {
   updatedAt: string;
 }
 
+/** What tells a shared port's app from others: the folder its server runs in, null when unknown, and its page's title. */
+export interface LinkedApp { folder: string | null; title: string }
+/** What a shared port's link may be called, best first, or the name its app already has. `app` is null while no server runs there. */
+export interface LinkName { app: LinkedApp | null; keep: string | null; names: string[] }
+
 /** A thread's site, for the built-in browser's Publish button. */
 export interface ThreadPublish {
   /** Set while the page is being published. */
@@ -982,7 +989,7 @@ export interface RoomImportResult {
 }
 
 export interface NativeSession {
-  harness: "claude-code" | "codex" | "pi" | "acp-hermes-agent" | "acp-antigravity" | "acp-opencode" | "acp-cursor" | "t3code" | "conductor";
+  harness: "claude-code" | "codex" | "pi" | "acp-hermes-agent" | "acp-antigravity" | "acp-opencode" | "acp-cursor" | "acp-grok" | "t3code" | "conductor";
   id: string;
   title: string;
   cwd: string;
@@ -1055,6 +1062,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     refusalCheck: (input, signal) => transport.readJson(request("/refusal-check", input, signal)) as Promise<{ refused: boolean }>,
     promptSuggestion: (input, signal) => transport.readJson(request("/prompt-suggestion", input, signal)) as Promise<{ suggestion: string | null }>,
     promptSuggestionModel: (signal) => transport.readJson(request("/prompt-suggestion/model", undefined, signal)) as Promise<{ model: string | null }>,
+    linkName: (input) => transport.readJson(request("/link-name", input)) as Promise<LinkName>,
     promptSuggestionEvent: (input) => transport.readJson(request("/prompt-suggestion/event", input)) as Promise<{ ok: boolean }>,
     skillSuggestion: (input, signal) => transport.readJson(request("/skill-suggestion", input, signal)) as Promise<{ suggestion: { name: string; what: string; count: number; prompt: string } | null }>,
     skillSuggestionEvent: (input) => transport.readJson(request("/skill-suggestion/event", input)) as Promise<{ ok: boolean }>,

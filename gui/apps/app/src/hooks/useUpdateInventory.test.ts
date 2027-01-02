@@ -32,6 +32,22 @@ function providerStatus(
 }
 
 describe("buildUpdateInventoryProviderIssues", () => {
+  it("omits a removed provider even when its cached status still offers an update", () => {
+    const update: Partial<ProviderCliStatus> = {
+      latestVersion: "1.1.0",
+      needsUpdate: true,
+      installAction: { kind: "update", label: "Update", command: "update" },
+    };
+    const status = {
+      "acp-hermes-agent": providerStatus("Hermes Agent", update),
+      codex: providerStatus("Codex", update),
+    };
+
+    expect(
+      buildUpdateInventoryProviderIssues(status, ["acp-hermes-agent"]),
+    ).toMatchObject([{ provider: "codex" }]);
+  });
+
   it("includes Cursor updates in the machine inventory", () => {
     const status: ProviderCliStatusResponse = {
       codex: providerStatus("Codex"),

@@ -332,12 +332,17 @@ export const threadQueuedMessageSchema = z.object({
 });
 export type ThreadQueuedMessage = z.infer<typeof threadQueuedMessageSchema>;
 
+/** A finished agent's report that isn't sent yet: it waits for the other agents. Its own chat shows it, not the queue. */
+export const waitsForOtherAgents = (
+  row: Pick<ThreadQueuedMessage, "initiator" | "waitingOn">,
+): boolean => row.waitingOn?.kind === "time" && row.initiator === "system";
+
 /** It waits out a message edit: a Stop holds it (#821), or it waits for the other agents. */
 export const isHeldReport = (
   row: Pick<ThreadQueuedMessage, "initiator" | "pausedByStop" | "waitingOn">,
 ): boolean =>
   (row.pausedByStop === true && row.initiator !== "user") ||
-  (row.waitingOn?.kind === "time" && row.initiator === "system");
+  waitsForOtherAgents(row);
 
 export const teleportLocalSteps = [
   "stopping",

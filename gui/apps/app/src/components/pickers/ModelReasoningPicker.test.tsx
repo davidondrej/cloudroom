@@ -54,6 +54,17 @@ vi.mock("@/lib/net/sdk", () => ({
   sdk: {
     system: { executionOptions: vi.fn(async () => ({ providers: [], models: [], selectedOnlyModels: [] })), providerStates: vi.fn() },
     providers: { restartModelDiscovery: vi.fn() },
+    cloudroom: {
+      localModels: async () => ({
+        totalRamGb: 16, downloads: [],
+        starterModels: [{
+          id: "gemma", displayName: "Gemma", ollamaTag: "gemma",
+          hfRepo: "org/gemma-GGUF", ggufFile: "gemma.gguf", minRamGb: 8, sizeGb: 4,
+        }],
+        models: [{ id: "gemma.gguf", engine: "llamacpp" }],
+      }),
+      useLocalModel: async () => ({ ready: true, modelId: "gemma.gguf", engine: "llamacpp" }),
+    },
     terminals: { create: vi.fn(), close: vi.fn(async () => undefined) },
   },
 }));
@@ -471,6 +482,29 @@ describe("ModelReasoningPicker", () => {
         "Codex is unavailable because its provider plugin failed to load.",
       ),
     ).not.toBeNull();
+  });
+
+  it("keeps the picker open when Pi lists only cloud models and selects the local model on retry", async () => {
+    const cloud = availableModel({ value: "openai/gpt-5.5", label: "GPT-5.5" });
+    const hosted = availableModel({ value: "openrouter/google/gemma", label: "Gemma" });
+    const local = { ...availableModel({ value: "llama.cpp/gemma", label: "Gemma" }), localOnly: true };
+    vi.mocked(sdk.providers.restartModelDiscovery)
+      .mockResolvedValueOnce(executionOptions({ models: [cloud] }))
+      .mockResolvedValueOnce(executionOptions({ models: [cloud, hosted], selectedOnlyModels: [local] }));
+    const { onModelChange } = renderPicker({
+      pickerProviderOptions: [{ value: "pi", label: "Pi" }],
+      selectedProviderId: "pi",
+      modelOptions: [{ value: cloud.model, label: cloud.displayName }],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Provider and model" }));
+    fireEvent.click(screen.getByText("Download local model…"));
+    fireEvent.click(await screen.findByRole("button", { name: "Use" }));
+    await waitFor(() => {
+      expect(onModelChange).not.toHaveBeenCalled();
+      expect(screen.getByRole("alert").textContent).toContain("Pi");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Use" }));
+    await waitFor(() => expect(onModelChange).toHaveBeenCalledExactlyOnceWith(local.model));
   });
 
   describe("sign-in for a provider with no models", () => {

@@ -11,7 +11,7 @@ import {
   DropdownMenuTrigger,
 } from "@cloudroom/shared-ui/dropdown-menu";
 import { Icon } from "@cloudroom/shared-ui/icon";
-import { loopsChanged, useCloudLoginFixed, usePlanLoopsChanged } from "./paused-notice";
+import { LABEL_CHANGED, loopsChanged, useCloudLoginFixed, usePlanLoopsChanged } from "./paused-notice";
 import type { automationRpcContract } from "./src/rpc.js";
 import type { AutomationAgentSummary } from "./src/rpc-types.js";
 
@@ -87,7 +87,10 @@ export type CloudAutomationActions = {
   onRun: (a: CloudAutomation) => void;
   onNewUrl: (a: CloudAutomation) => void;
   onDelete: (a: CloudAutomation) => void;
-  onEnabledChange: (a: CloudAutomation, enabled: boolean) => void;
+  /** Settles once the change is done: a paused loop's Resume waits for its first run, 20 seconds at most. */
+  onEnabledChange: (a: CloudAutomation, enabled: boolean) => void | Promise<void>;
+  /** Opens billing, for a loop a plan limit holds. */
+  onUpgrade: () => void;
   onSave: (a: CloudAutomation, changes: CloudAutomationChanges) => Promise<boolean>;
   /** Rejects when the priority couldn't be saved. */
   onPriorityChange: (a: CloudAutomation, priority: number) => Promise<void>;
@@ -196,6 +199,7 @@ export function useCloudAutomations(): CloudAutomationList & {
           lastLoaded.rows =
             (value as { automations?: CloudAutomation[] }).automations ?? [];
           setList({ rows: lastLoaded.rows, status: "loaded" });
+          loopsChanged();
         },
         () => {
           lastLoaded.rows = null;
@@ -210,6 +214,7 @@ export function useCloudAutomations(): CloudAutomationList & {
   useCloudLoginFixed(() => void load());
   useEffect(() => stopRunThread, []);
   usePlanLoopsChanged(() => void load());
+  usePlanLoopsChanged(() => void load(), LABEL_CHANGED);
   const onUpgrade = useCallback(
     () => navigate.openUrl("https://www.cloudroom.dev/billing?from=loops"),
     [navigate],
@@ -218,7 +223,6 @@ export function useCloudAutomations(): CloudAutomationList & {
     async (request: Request, done: string, then?: (value: unknown) => void) => {
       try {
         const value = await call(request);
-        if (request.action !== "run") loopsChanged();
         toast.success(done);
         then?.(value);
       } catch (error: unknown) {
@@ -267,10 +271,11 @@ export function useCloudAutomations(): CloudAutomationList & {
           void act({ action: "delete", id: a.id }, "Deleted");
       },
       onEnabledChange: (a, enabled) =>
-        void act(
+        act(
           { action: "update", id: a.id, enabled },
           enabled ? "Resumed" : "Turned off",
         ),
+      onUpgrade,
       onPriorityChange: async (a, priority) => {
         try {
           await call({ action: "update", id: a.id, priority });

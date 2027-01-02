@@ -115,7 +115,7 @@ describe("TabPill", () => {
     expect(
       screen
         .getByRole("button", { name: "rabbits.md" })
-        .classList.contains("max-md:pointer-coarse:pl-3.5"),
+        .classList.contains("max-md:pointer-coarse:pl-10"),
     ).toBe(true);
   });
 });

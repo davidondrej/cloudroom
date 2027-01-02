@@ -627,6 +627,7 @@ describe("desktop window factory", () => {
         return "transparent-linux-window";
       },
       displayWorkAreas: [{ height: 900, width: 1440, x: 0, y: 0 }],
+      backgroundColor: () => "#101010",
       icon: undefined,
       isLinuxTransparent: true,
       isMac: false,
@@ -644,6 +645,39 @@ describe("desktop window factory", () => {
     expect(createdWindows[0]?.options.transparent).toBe(true);
     expect(createdWindows[0]?.options.backgroundColor).toBe("#00000000");
     expect(createdWindows[0]?.options).not.toHaveProperty("frame");
+  });
+
+  it("uses the configured theme backgroundColor when the window is not transparent", async () => {
+    const tempDir = await createTempDir();
+    const createdWindows: FakeDesktopWindow[] = [];
+    let dark = true;
+    const factory = createDesktopWindowFactory({
+      backgroundColor: () => (dark ? "#101010" : "#f4f4f4"),
+      browserWindowCreator: {
+        create(options) {
+          const browserWindow = new FakeDesktopWindow({ options });
+          createdWindows.push(browserWindow);
+          return browserWindow;
+        },
+      },
+      createWindowStateKey: () => `themed-${createdWindows.length}`,
+      displayWorkAreas: [{ height: 900, width: 1440, x: 0, y: 0 }],
+      icon: undefined,
+      isLinuxTransparent: false,
+      isMac: true,
+      isLinuxFrameless: false,
+      isQuitting: () => false,
+      openExternalUrl() {},
+      preloadPath: "/tmp/preload.cjs",
+      userDataPath: tempDir.path,
+    });
+
+    await factory.createWindow({ initialUrl: null, stateKey: null });
+    dark = false;
+    await factory.createWindow({ initialUrl: null, stateKey: null });
+
+    expect(createdWindows[0]?.options.backgroundColor).toBe("#101010");
+    expect(createdWindows[1]?.options.backgroundColor).toBe("#f4f4f4");
   });
 
   it("removes the native window frame when requested on Linux", async () => {

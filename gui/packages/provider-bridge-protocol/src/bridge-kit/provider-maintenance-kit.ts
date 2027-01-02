@@ -330,6 +330,16 @@ export function formatCommand(
   return [command, ...args].map(quoteShellArg).join(" ");
 }
 
+/** curl flags for an installer download: https only, redirects too, so nothing on the path can swap the script (#6175). */
+export const CURL_HTTPS_ONLY = "--proto '=https' --proto-redir '=https'";
+
+/**
+ * Turns TLS 1.2 on for this PowerShell session: older Windows PowerShell leaves it off (#6175). Constrained Language
+ * (company PCs) blocks it, and the install goes on as before.
+ */
+export const POWERSHELL_TLS12 =
+  "try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { };";
+
 export function npmGlobalInstallCommand(
   npmPackage: string,
 ): ProviderInstallationCommand {
@@ -452,7 +462,7 @@ export function downloadedInstallerCommand(
 ): ProviderInstallationCommand {
   const osPlatform = options.platform ?? process.platform;
   if (osPlatform === "win32" && options.powershellUrl !== undefined) {
-    const commandText = `irm ${options.powershellUrl} | iex`;
+    const commandText = `${POWERSHELL_TLS12} irm ${options.powershellUrl} | iex`;
     return {
       command: "powershell.exe",
       args: [
@@ -469,7 +479,7 @@ export function downloadedInstallerCommand(
   const shellCommand = [
     'tmp=$(mktemp "${TMPDIR:-/tmp}/provider-installation.XXXXXX")',
     "trap 'rm -f \"$tmp\"' EXIT",
-    `curl -fsSL ${url} -o "$tmp"`,
+    `curl -fsSL ${CURL_HTTPS_ONLY} ${url} -o "$tmp"`,
     'bash "$tmp"',
   ].join(" && ");
   return {

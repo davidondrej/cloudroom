@@ -28,6 +28,7 @@ import type {
   SecondaryPanelTabReorderHandler,
 } from "@/components/right-panel/store/tab-ops";
 import { TabPill } from "@/components/ui/tab-pill";
+import { TruncateMiddle } from "@/components/ui/truncate-middle";
 import type { AppShortcutPresentation } from "@/lib/settings/shortcuts";
 import {
   CHROME_ROW_CLASS,
@@ -37,6 +38,7 @@ import {
 } from "@/lib/room-desktop";
 import type { SplitSide } from "@/lib/split/layout";
 import { PaneArrangementButton } from "@/views/thread-detail/PaneMaximizeButton";
+import { FileBarSlot, FileStatusDot } from "./file-bar";
 import {
   PANEL_COLLAPSE_TRANSITION_CLASS,
   PANEL_RESIZE_HANDLE_LAYER_CLASS,
@@ -47,6 +49,8 @@ import {
 import { SecondaryPanelTabStrip } from "./tab-strip";
 
 const CHROME_BTN = `${COARSE_POINTER_COMPACT_ICON_BUTTON_CLASS} shrink-0 ${CHROME_SUBTLE_ICON_BUTTON_FOREGROUND_CLASS}`;
+// An open file has Full Screen in its menu. While full screen, the way out stays in sight.
+const IN_FILE_MENU_CLASS = "peer-[:not(:empty)]:hidden";
 const HIDE_BTN = `${COARSE_POINTER_HEADER_ICON_BUTTON_CLASS} shrink-0 ${CHROME_SUBTLE_ICON_BUTTON_FOREGROUND_CLASS}`;
 
 export interface SecondaryPanelFixedTab {
@@ -64,7 +68,7 @@ export function getSecondaryPanelChromeStackClassName(
   hasDiffToolbar: boolean,
 ): string {
   return cn(
-    "shrink-0 select-none",
+    "@container/chrome shrink-0 select-none",
     hasDiffToolbar && "flex flex-col",
     SECONDARY_PANEL_TOP_CHROME_BACKGROUND_CLASS,
   );
@@ -205,6 +209,10 @@ export function PanelTopChrome({
   diffToolbar: ReactNode;
 }) {
   const noDrag = usesDesktopChrome ? MACOS_WINDOW_NO_DRAG_CLASS : undefined;
+  // A phone has no room for the name and the buttons next to the tabs, so the file gets a second row there.
+  const phoneFile = renderAsDrawer
+    ? visibleTabs.find((t) => t.tab.id === activeTabId)
+    : undefined;
   const newTabLabel = onRemoveSplit
     ? "Open new tab in this pane"
     : "Open new tab";
@@ -310,15 +318,25 @@ export function PanelTopChrome({
           ) : null}
         </div>
 
-        {showOuterControls || onRemoveSplit || useArrangementBtn ? (
+        {showOuterControls ||
+        onRemoveSplit ||
+        useArrangementBtn ||
+        hasActiveDynamicTab ? (
           <div
             className="flex min-w-0 shrink-0 items-center gap-1"
             onPointerDown={(e) => e.stopPropagation()}
           >
+            {renderAsDrawer ? null : (
+              <FileBarSlot className={cn("peer", noDrag)} />
+            )}
             {useArrangementBtn ? (
               onToggleFullScreen ? (
                 <PaneArrangementButton
-                  className={cn("shrink-0", noDrag)}
+                  className={cn(
+                    "shrink-0",
+                    !isFullScreen && IN_FILE_MENU_CLASS,
+                    noDrag,
+                  )}
                   isFullScreen={isFullScreen ?? false}
                   onMoveToSide={onMoveActiveTabToSide}
                   onToggleFullScreen={onToggleFullScreen}
@@ -335,6 +353,7 @@ export function PanelTopChrome({
                       HEADER_PANE_ACTION_ICON_BUTTON_CLASS,
                       CHROME_SUBTLE_ICON_BUTTON_FOREGROUND_CLASS,
                       "shrink-0",
+                      !collapseControl.isFullScreen && IN_FILE_MENU_CLASS,
                       noDrag,
                     )}
                     onClick={collapseControl.onClick}
@@ -391,6 +410,15 @@ export function PanelTopChrome({
           </div>
         ) : null}
       </div>
+      {phoneFile ? (
+        <div className="flex h-10 items-center gap-2 px-4 has-[[data-file-bar]:empty]:hidden">
+          <TruncateMiddle className="flex-1 text-sm text-foreground">
+            {phoneFile.label}
+          </TruncateMiddle>
+          <FileStatusDot />
+          <FileBarSlot className="-mr-2" />
+        </div>
+      ) : null}
       {diffToolbar}
     </div>
   );

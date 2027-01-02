@@ -5,6 +5,7 @@ import {
   threadEventSchema,
   type ThreadEventScope,
 } from "./events.js";
+import type { PromptTextMention } from "./prompts.js";
 
 // Turns Cloud thread records from Core into the chat's thread events. The desktop server and the phone (with the Mac
 // off) both use these, so a record shows the same everywhere. Callers own turns, storage, and validation.
@@ -20,6 +21,21 @@ const text = (value: unknown) => (typeof value === "string" ? value : "");
  *  start, or a message that didn't arrive. The tag alone isn't enough: a fork's or /swarm's prompt has it too. */
 export const isCloudroomNote = (requestId: string, prompt: unknown): prompt is string =>
   /^(?:notice|resize|start|slow|relay)_/.test(requestId) && text(prompt).startsWith("[Cloudroom] ");
+
+/** A child's report. Core joins those of several children into one note. */
+export const CHILD_NOTICE = /^\[Cloudroom\] Child thread (?:"(.*)" \((\S+)\)|(\S+)) (completed:|was interrupted\.|failed or)/;
+
+/** The children a note reports on, as thread mentions, like Local reports have. Core names a child by its thread, or by
+ *  its session when it shares its parent's sandbox: `threadOf` finds that one's thread. */
+export const childReportMentions = (note: string, threadOf?: (session: string) => string | undefined): PromptTextMention[] =>
+  [...note.matchAll(new RegExp(CHILD_NOTICE, "gm"))].flatMap((match) => {
+    const [, title, titledId, untitledId] = match, child = (titledId ?? untitledId)!;
+    const threadId = child.startsWith("thr_") ? child : threadOf?.(child);
+    if (!threadId) return [];
+    const start = match.index + "[Cloudroom] Child thread ".length;
+    const end = start + (title === undefined ? child : `"${title}" (${child})`).length;
+    return [{ start, end, resource: { kind: "thread" as const, threadId, label: title ?? child } }];
+  });
 
 /** A streamed piece of a reply (`text_delta`) or of reasoning (`thinking_delta`). */
 export function cloudDeltaEvent(kind: string, data: Data, base: CloudEventBase, itemId: string): Data | null {

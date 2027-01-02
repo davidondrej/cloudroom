@@ -18,6 +18,7 @@ const USAGE_RESPONSE: ProviderUsageResponse = {
   },
   "claude-code": { status: "unauthenticated" },
   "acp-cursor": { status: "unauthenticated" },
+  "acp-grok": { status: "unauthenticated" },
 };
 
 function providerUsage(providerId: string): ProviderUsage | null {
@@ -174,7 +175,7 @@ describe("GET /api/v1/system/usage-limits", () => {
               : [],
           )
           .sort(),
-      ).toEqual(["acp-antigravity", "acp-cursor", "claude-code", "codex"]);
+      ).toEqual(["acp-antigravity", "acp-cursor", "acp-grok", "claude-code", "codex"]);
     });
   });
 
@@ -355,7 +356,7 @@ describe("GET /api/v1/system/usage-limits", () => {
             ? [request.command.providerId]
             : [],
         ),
-      ).toEqual(["claude-code", "codex", "acp-antigravity", "acp-cursor"]);
+      ).toEqual(["claude-code", "codex", "acp-antigravity", "acp-grok", "acp-cursor"]);
     });
   });
 });

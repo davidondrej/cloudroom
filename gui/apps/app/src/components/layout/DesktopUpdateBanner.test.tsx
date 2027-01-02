@@ -2,10 +2,12 @@
 
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { CompactHeaderVersionMark } from "./CloudroomVersionMark";
 import { GitForWindowsBanner, publishBannerHeight } from "./DesktopUpdateBanner";
 
 const status = vi.hoisted(() => ({ value: null as { gitMissing?: boolean } | null }));
 vi.mock("@/lib/settings/async-atom", () => ({ useAsyncAtomValue: () => status.value }));
+vi.mock("@/hooks/queries/system-queries", () => ({ useSystemVersion: () => ({ data: { desktopVersion: "v123" } }) }));
 
 const HEIGHT = "--room-update-banner-height";
 const banner = (height: number) => {
@@ -20,6 +22,13 @@ afterEach(() => {
 });
 
 describe("app-wide banners", () => {
+  it("keeps the compact version below banners or at the safe area when none are shown", () => {
+    render(<CompactHeaderVersionMark />);
+    const mark = screen.getByText("v123");
+    expect(mark.classList).toContain("top-[env(safe-area-inset-top)]");
+    expect(mark.classList).toContain(`mt-[var(${HEIGHT},0px)]`);
+  });
+
   it("offsets pinned controls by every banner shown", () => {
     const stopUpdate = publishBannerHeight(banner(48));
     const stopGit = publishBannerHeight(banner(40));

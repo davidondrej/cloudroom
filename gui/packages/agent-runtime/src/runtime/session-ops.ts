@@ -196,7 +196,12 @@ export class RuntimeSessionOps {
       }
 
       this.deps.store.markIdleIfHosted(args.threadId);
-      return { providerThreadId };
+      // The first turn may have moved the thread to a new session (#568).
+      return {
+        providerThreadId:
+          this.deps.store.identity.getProviderThreadId(args.threadId) ??
+          providerThreadId,
+      };
     });
   }
 

@@ -156,8 +156,11 @@ describe.sequential("fake provider smoke lifecycle integration", () => {
         expect(childRuntimeCommand.dynamicToolNames).toEqual([
           "update_environment_directory",
         ]);
-        expect(parentRuntimeCommand.instructions).toContain("This is a Local thread.");
-        expect(childRuntimeCommand.instructions).toContain("This is a Local thread.");
+        // The first line only Local threads get. Read from the prompt, because its words change often.
+        const prompt = await fs.readFile(new URL("../../../../packages/templates/src/templates/standard-agent-append-instructions.md", import.meta.url), "utf8");
+        const localLine = /\{\{#if local\}\}\n(.+)/.exec(prompt)?.[1] ?? "";
+        expect(parentRuntimeCommand.instructions).toContain(localLine);
+        expect(childRuntimeCommand.instructions).toContain(localLine);
         expect(parentRuntimeCommand.instructions).not.toContain("manager");
         expect(childRuntimeCommand.instructions).not.toContain("manager");
       });

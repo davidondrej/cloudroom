@@ -66,7 +66,7 @@ export function wakeNotice(error: unknown): string | undefined {
   return "";
 }
 
-const reachSchema = z.object({ keys: z.array(z.string()).nullable(), environment: z.string().nullable(), allow_mac: z.boolean(), mac_jobs: z.boolean().optional(), unlockable: z.boolean().optional() });
+const reachSchema = z.object({ keys: z.array(z.string()).nullable(), environment: z.string().nullable(), allow_mac: z.boolean(), mac_jobs: z.boolean().optional(), unlockable: z.boolean().optional(), guest: z.boolean().optional() });
 class TransferCreditRefusal extends CloudroomError {
   constructor(accountMessage: string, status: number, readonly transferMessage: string) {
     super(accountMessage, status, USAGE_LIMIT);
@@ -223,11 +223,12 @@ const creditRefundNoticeSchema = z.object({
 export type CreditRefundNotice = z.infer<typeof creditRefundNoticeSchema>;
 const creditRefundsSchema = z.array(creditRefundNoticeSchema).catch([]);
 /** The website's `secrets` answer for a thread's sandbox (web/app/api/desktop/sandboxes/route.ts). */
-const secretsAnswerSchema = z.object({ secrets: z.array(z.string()).nullable(), keys: z.array(z.string()).nullable().optional(), allow_mac: z.boolean().optional(), mac_jobs: z.boolean().optional(), found: z.boolean().optional(), environment: z.string().nullable().optional(), unlockable: z.boolean().optional() });
+const secretsAnswerSchema = z.object({ secrets: z.array(z.string()).nullable(), keys: z.array(z.string()).nullable().optional(), allow_mac: z.boolean().optional(), mac_jobs: z.boolean().optional(), found: z.boolean().optional(), environment: z.string().nullable().optional(), unlockable: z.boolean().optional(), guest: z.boolean().optional() });
 type SecretsAnswer = z.infer<typeof secretsAnswerSchema>;
 /** What the sandbox a thread runs in may reach (`sandboxReach`). `macJobs`: its own Mac access or the user's thread-only
- *  grant (#4236); it and `unlockable` come from websites that say. */
-export type SandboxReach = { keys: string[] | null; environment: string | null; allowMac: boolean; macJobs?: boolean; unlockable?: boolean };
+ *  grant (#4236); it and `unlockable` come from websites that say. `guest`: a teammate may steer it (web/lib/org-guests.ts),
+ *  from websites since #5871, only when set. */
+export type SandboxReach = { keys: string[] | null; environment: string | null; allowMac: boolean; macJobs?: boolean; unlockable?: boolean; guest?: boolean };
 /** How long a confirmed answer's Mac access stands after it was asked: a teammate typing in a thread takes it away
  *  mid-wake, and the website waits as long before it delivers their message (`MAC_KEEP_MS` in
  *  web/lib/thread-metadata.ts). As the Mac helpers' `SCOPE_KEEP`; change them together. */
@@ -1565,11 +1566,13 @@ export class SandboxDirectory {
   /** Confirmed website `secrets` answers kept per live sandbox `(origin, token)`. A sandbox's keys and Cloud environment
    *  never change without a fresh wake and token. Its Mac access can: `recheckReach`, and it holds `REACH_KEEP_MS` from
    *  `asked`, as in the Mac helpers (core/src/helper/jobs.rs `limited`). Unconfirmed answers and failures are never kept. */
+  private reachEpoch = 0;
   private readonly confirmedReach = new Map<string, { key: string; value: SecretsAnswer; asked: Asked; recheck?: true }>();
   private readonly secretsInFlight = new Map<
     string,
     {
       key: string | null;
+      epoch: number;
       controller: AbortController;
       promise: Promise<{ value: SecretsAnswer; asked: Asked }>;
     }
@@ -1752,7 +1755,7 @@ export class SandboxDirectory {
   setLeaderboardVisibility(isPublic: boolean): Promise<unknown> {
     return this.call({ action: "visibility", public: isPublic }, "leaderboard");
   }
-  popups(body: Record<string, string>, headers?: Record<string, string>): Promise<unknown> {
+  popups(body: Record<string, unknown>, headers?: Record<string, string>): Promise<unknown> {
     return this.call(body, "popups", undefined, undefined, undefined, headers);
   }
 
@@ -1762,7 +1765,7 @@ export class SandboxDirectory {
   }
 
   /** Monthly Wrapped: uploads the 2:1 X-card PNG and returns its public share URL (docs/scopes/wrapped.md). */
-  async wrappedShare(input: { month: string; image: string; ref?: string | null }): Promise<string> {
+  async wrappedShare(input: { month: string; image: string; slide?: number | undefined; ref?: string | null }): Promise<string> {
     return z.object({ url: z.string().url() }).parse(await this.call({ action: "share", ...input }, "wrapped")).url;
   }
 
@@ -1882,7 +1885,7 @@ export class SandboxDirectory {
   }
 
   /** `known`: the view is the website's answer, so it says whether the thread runs on the VPS. */
-  private remember(view: View, known = true): View {
+  private remember(view: View, known = true, reachEpoch = this.reachEpoch): View {
     this.views.set(view.thread, { ...view, at: Date.now() });
     if (view.state !== "awake" || !view.origin || !view.token) {
       this.confirmedReach.delete(view.thread);
@@ -1891,7 +1894,7 @@ export class SandboxDirectory {
       const key = `${view.origin}\0${view.token}`;
       const lookup = this.secretsInFlight.get(view.thread);
       if (lookup && lookup.key !== key) this.cancelSecretsLookup(view.thread);
-      if (known && view.reach) {
+      if (known && view.reach && reachEpoch === this.reachEpoch) {
         // An older website's wake view lacks `mac_jobs` and `unlockable`: parent checks then fail closed (#5045).
         const { keys, environment, ...rest } = view.reach;
         this.saveConfirmedReach(view.thread, key, { secrets: environment ? [] : keys, keys, ...rest, found: true, environment }, SEEN);
@@ -2113,7 +2116,7 @@ export class SandboxDirectory {
       const wakeSignal = shared
         ? AbortSignal.any([this.session.signal, this.timers.signal, shared.controller.signal])
         : session;
-      let fresh = false;
+      let fresh = false, epoch = this.reachEpoch;
       const startedAt = Date.now();
       this.wakeStarts.set(thread, startedAt);
       // The Mac's harness versions: the sandbox upgrades to them before its agent starts (ADR 0133).
@@ -2122,10 +2125,11 @@ export class SandboxDirectory {
         this.wakeHarnesses.set(thread, harnesses);
         const hints = this.firstWake.get(thread);
         fresh = hints !== undefined;
+        epoch = this.reachEpoch;
         return this.call({ action: "wake", ...place, ...hints, ...from, ...(parent ? { parent } : {}), harnesses, ...(trigger === "restore_retry" ? { trigger } : this.backoff.has(thread) && !exit ? { trigger: "retry" } : trigger ? { trigger } : {}) }, "sandboxes", undefined, undefined, exit ? wakeSignal : undefined);
       }).then(value => {
         cancelled(wakeSignal);
-        return this.remember(viewSchema.parse(value));
+        return this.remember(viewSchema.parse(value), true, epoch);
       }).then(view => {
         this.firstWake.delete(thread);
         // A new thread used one of Free's threads this month: count it now, not at the next usage check (#2645).
@@ -2266,6 +2270,13 @@ export class SandboxDirectory {
     return value.sandboxes;
   }
 
+  /** Whether Cloudroom Agent may answer a failed first message: our off switch, asked right then. Business accounts and
+   *  empty credits get no, and so does an app that is signed out or can't reach the website in time. */
+  async firstMessageFallback(): Promise<boolean> {
+    const mode = await this.call({ action: "mode" }, undefined, undefined, Date.now() + 5_000).catch(() => null);
+    return z.object({ first_message_fallback: z.literal(true) }).safeParse(mode).success;
+  }
+
   private queue: CloudQueue | null = null;
   /** The account's place in the cloud queue, or a blocked region: new Cloud threads wait (docs/scopes/public-launch.md).
    *  Null when it may start them. Refreshed with forNewThreads(). */
@@ -2301,10 +2312,12 @@ export class SandboxDirectory {
 
   private preloadOne(thread: string, project: SandboxProject): Promise<void> {
     this.wakeStarts.set(thread, Date.now());
+    let epoch = this.reachEpoch;
     const run = macHarnessVersions().then(harnesses => {
       this.wakeHarnesses.set(thread, harnesses);
+      epoch = this.reachEpoch;
       return this.call({ action: "wake", ...placeOf(thread, project), harnesses, trigger: "sidebar_preload" });
-    }).then(value => this.markLocalWake(this.remember(viewSchema.parse(value)).thread)).catch(() => {}).finally(() => this.preloads.delete(thread));
+    }).then(value => this.markLocalWake(this.remember(viewSchema.parse(value), true, epoch).thread)).catch(() => {}).finally(() => this.preloads.delete(thread));
     this.preloads.set(thread, run);
     return run;
   }
@@ -2317,6 +2330,13 @@ export class SandboxDirectory {
     if (this.refused) await this.forNewThreads();
     const refused = this.refused, day = (at: number) => new Date(at).toISOString().slice(0, 10);
     const message = refused && Date.now() - refused.at < 360_000 && day(refused.at) === day(Date.now()) ? refused.message : null;
+    if (message && refused?.code === THREAD_LIMIT) {
+      // threadCap sends the reset only as "Dec 31, 21:27 UTC". The cache already expires at UTC midnight.
+      const reset = /\b([A-Z][a-z]{2} \d{1,2}), (\d{2}):(\d{2}) UTC\b/u.exec(message);
+      const date = new Date(refused.at);
+      if (reset && reset[1] === date.toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" }) &&
+          Date.now() >= date.setUTCHours(Number(reset[2]), Number(reset[3]), 0, 0)) return null;
+    }
     // These limits guard Cloud's own servers only: a thread the account's own idle VPS takes never meets them (ADR 0319, #4424).
     if (!message || target === "cloud") return message;
     const vps = await this.vps({ action: "status" }).catch(() => null) as { connected?: boolean; useForCloud?: boolean; health?: unknown; busy?: unknown } | null;
@@ -2337,9 +2357,9 @@ export class SandboxDirectory {
    *  the user's thread-only grant (#4236), which only the parent check reads (`reachHolds`). `mac`: false when the caller
    *  reads only the keys and the environment, which hold for the wake, so it never asks again for Mac access. */
   async sandboxReach(thread: string, fresh = false, mac = true): Promise<SandboxReach | undefined> {
-    const { secrets, keys, allow_mac, mac_jobs, found, environment, unlockable } = await this.secretsAnswer(thread, fresh, mac);
+    const { secrets, keys, allow_mac, mac_jobs, found, environment, unlockable, guest } = await this.secretsAnswer(thread, fresh, mac);
     const resolvedKeys = keys === undefined ? secrets : keys;
-    return found === true && environment !== undefined ? { keys: resolvedKeys, environment, allowMac: environment ? false : (allow_mac ?? resolvedKeys === null), ...(mac_jobs !== undefined ? { macJobs: !environment && mac_jobs } : {}), ...(unlockable !== undefined ? { unlockable } : {}) } : undefined;
+    return found === true && environment !== undefined ? { keys: resolvedKeys, environment, allowMac: environment ? false : (allow_mac ?? resolvedKeys === null), ...(mac_jobs !== undefined ? { macJobs: !environment && mac_jobs } : {}), ...(unlockable !== undefined ? { unlockable } : {}), ...(guest ? { guest } : {}) } : undefined;
   }
   /** Thread status polls locally. Wait for the wake or stream to confirm the environment before showing MCP prompts. */
   knownEnvironment(thread: string): string | null | undefined {
@@ -2349,10 +2369,12 @@ export class SandboxDirectory {
   /** The account's Cloud threads changed: a teammate typing in one takes its Mac access away mid-wake (web/lib/org-guests.ts).
    *  The next question about each sandbox asks the website again. */
   recheckReach(): void {
+    this.reachEpoch++;
     for (const saved of this.confirmedReach.values()) saved.recheck = true;
   }
   /** Drops cached reach for a sandbox after its permissions changed (locally or from another device). */
   invalidateReach(thread: string): void {
+    this.reachEpoch++;
     this.confirmedReach.delete(thread);
     this.cancelSecretsLookup(thread);
   }
@@ -2409,8 +2431,9 @@ export class SandboxDirectory {
       if (cached && cached.key === liveKey && !cached.recheck && (!timed || standing(cached.asked))) return cached.value;
     }
     let running = this.secretsInFlight.get(thread);
-    if (running?.key !== liveKey) {
-      this.cancelSecretsLookup(thread);
+    if (!running || running.key !== liveKey || running.epoch !== this.reachEpoch) {
+      if (running?.key !== liveKey) this.cancelSecretsLookup(thread);
+      const startEpoch = this.reachEpoch;
       const controller = new AbortController();
       const cancel = AbortSignal.any([this.session.signal, controller.signal]);
       const deadline = Date.now() + SECRETS_TIMEOUT_MS;
@@ -2426,6 +2449,7 @@ export class SandboxDirectory {
         let v2 = true;
         for (let attempt = 0; ; attempt++) {
           try {
+            const epoch = this.reachEpoch;
             const asked = askedNow();
             const raw = await ask(v2).catch((error: unknown) => {
               if (v2 && error instanceof CloudroomError && error.status === 400) {
@@ -2436,7 +2460,7 @@ export class SandboxDirectory {
             });
             cancelled(cancel);
             const value = secretsAnswerSchema.parse(raw);
-            if (liveKey && this.liveCoreKey(thread) === liveKey) {
+            if (liveKey && this.liveCoreKey(thread) === liveKey && epoch === this.reachEpoch) {
               this.saveConfirmedReach(thread, liveKey, value, asked);
             }
             return { value, asked };
@@ -2455,7 +2479,7 @@ export class SandboxDirectory {
         if (this.secretsInFlight.get(thread)?.controller === controller)
           this.secretsInFlight.delete(thread);
       });
-      running = { key: liveKey, controller, promise };
+      running = { key: liveKey, epoch: startEpoch, controller, promise };
       this.secretsInFlight.set(thread, running);
     }
     const { value, asked } = await running.promise;
@@ -2624,6 +2648,7 @@ export class SandboxDirectory {
     this.deepapi = null;
     this.deepapiKey = null;
     this.views.clear();
+    this.reachEpoch++;
     this.confirmedReach.clear();
     this.burning.clear();
     this.coachBurning.clear();
@@ -2662,6 +2687,7 @@ export class SandboxDirectory {
     this.pulledAt = 0;
     cloudClaude = null;
     this.configAt = 0;
+    this.configRetry = null;
     this.configDigest = this.configStamp = "";
     this.configIssue = null;
     this.configLeftOut = [];
@@ -2709,7 +2735,8 @@ export class SandboxDirectory {
     if (known !== undefined || !thread || !this.vpsConnected || this.lookedUp.has(thread)) return known === true;
     // Found only through the awake list (say, after the app restarted), which doesn't say: a lookup, once.
     this.lookedUp.add(thread);
-    void this.call({ action: "lookup", thread }).then(value => this.remember(viewSchema.parse(value)), () => {});
+    const epoch = this.reachEpoch;
+    void this.call({ action: "lookup", thread }).then(value => this.remember(viewSchema.parse(value), true, epoch), () => {});
     return false;
   }
   /** Whether the website's last answer put this thread in Cloud, not on the VPS. Never asks: unknown is false. */
@@ -2731,9 +2758,10 @@ export class SandboxDirectory {
    *  before setup, then wakes it as usual. `cleared` false: its Core answered and nothing ran. `freed` null: the clear
    *  went, but its reply was lost. */
   async clearDisk(thread: string): Promise<{ cleared: boolean; freed: number | null }> {
-    const value = await this.call({ action: "clear_disk", thread, harnesses: await macHarnessVersions() });
+    const harnesses = await macHarnessVersions(), epoch = this.reachEpoch;
+    const value = await this.call({ action: "clear_disk", thread, harnesses });
     const { cleared, freed_bytes: freed } = z.object({ cleared: z.boolean(), freed_bytes: z.number().nullable() }).parse(value);
-    this.remember(viewSchema.parse(value));
+    this.remember(viewSchema.parse(value), true, epoch);
     this.backoff.delete(thread);
     this.restoreProgress.delete(thread);
     this.clearRestoreRetry(thread);
@@ -2743,7 +2771,8 @@ export class SandboxDirectory {
   /** Moves a VPS thread to Cloud: the website copies it off the VPS, and its next wake starts it in Cloud. Looks it up
    *  every 5 s (a lookup never wakes) until it lands in Cloud or the copy fails, for up to 35 minutes. */
   async move(thread: string): Promise<void> {
-    const view = this.remember(viewSchema.parse(await this.call({ action: "move", thread })));
+    const moveEpoch = this.reachEpoch;
+    const view = this.remember(viewSchema.parse(await this.call({ action: "move", thread })), true, moveEpoch);
     this.awake.delete(thread);
     this.backoff.delete(thread);
     this.restoreProgress.delete(thread);
@@ -2751,14 +2780,17 @@ export class SandboxDirectory {
     if (!view.vps) { this.moves.delete(thread); return; }
     this.moves.set(thread, "moving");
     const until = Date.now() + 35 * 60_000;
-    const check = () => void this.call({ action: "lookup", thread }).then(value => viewSchema.parse(value), () => null).then(found => {
-      if (found) this.remember(found);
-      // Copying keeps the row awake on the VPS. Anything else there means the copy failed and it went to sleep.
-      if (found && !found.vps) this.moves.delete(thread);
-      else if (found && found.state !== "awake") this.moves.set(thread, "failed");
-      else if (Date.now() < until) setTimeout(check, 5_000).unref();
-      else this.moves.delete(thread);
-    });
+    const check = () => {
+      const epoch = this.reachEpoch;
+      void this.call({ action: "lookup", thread }).then(value => viewSchema.parse(value), () => null).then(found => {
+        if (found) this.remember(found, true, epoch);
+        // Copying keeps the row awake on the VPS. Anything else there means the copy failed and it went to sleep.
+        if (found && !found.vps) this.moves.delete(thread);
+        else if (found && found.state !== "awake") this.moves.set(thread, "failed");
+        else if (Date.now() < until) setTimeout(check, 5_000).unref();
+        else this.moves.delete(thread);
+      });
+    };
     setTimeout(check, 5_000).unref();
   }
   startTimers(): void {
@@ -2839,6 +2871,20 @@ export class SandboxDirectory {
   async label(thread: string, label: { title?: string | null; project_name?: string | null; project?: string; session?: string; harness?: string; model?: string | null; reasoning?: string; parent?: string | null; moved?: true; pinned_at?: string | null; hidden?: boolean; v?: 2 }): Promise<boolean> {
     return z.object({ saved: z.boolean() }).catch({ saved: false }).parse(await this.call({ action: "label", thread, ...label })).saved;
   }
+  /** Starts the thread that takes over from `thread` (ADR 20270101-193103). Asking again with the same ID continues the same
+   *  start, so this waits up to 5 minutes for a big repo, a slow boot, or an old thread that is still being restored. */
+  async fresh(thread: string, input: Record<string, unknown>): Promise<{ id: string; started: boolean }> {
+    for (const until = Date.now() + 300_000; ; await waitWithAbort(2_000, this.session.signal)) {
+      try {
+        const fresh = z.object({ id: z.string(), started: z.boolean() }).parse(await this.call({ action: "fresh", thread, ...input }));
+        if (fresh.started || Date.now() > until) return fresh;
+      } catch (error) {
+        const busy = error instanceof CloudroomConnectionError && !(error instanceof SandboxTransportError);
+        const waits = busy || (error instanceof CloudroomError && (error.code === "sandbox_restoring" || TRANSIENT_WAITS.has(error.code ?? "")));
+        if (!waits || Date.now() > until) throw error;
+      }
+    }
+  }
   /** The account's Cloud threads changed since `since` (#237), `null` for all of them, 500 a page. */
   async threads(since: string | null, options?: { pinnedOnly?: boolean; openOnly?: boolean }): Promise<ThreadPage> {
     this.recheckReach(); // Its signal may have been missed.
@@ -2879,9 +2925,14 @@ export class SandboxDirectory {
   async records(thread: string, session: string, after: number): Promise<{ records: SessionRecord[]; more: boolean }> {
     return z.object({ records: z.array(z.unknown()), more: z.boolean() }).parse(await this.call({ action: "records", thread, session, after, limit: 1000 })) as { records: SessionRecord[]; more: boolean };
   }
-  /** Teleport to Local closed `session`: the website stops sending this thread's Cloud subagents' reports there. */
-  async markLocal(thread: string, session: string): Promise<boolean> {
-    return z.object({ saved: z.boolean() }).catch({ saved: false }).parse(await this.call({ action: "local", thread, session })).saved;
+  /** Teleport to Local closed `session`: the website stops sending this thread's Cloud subagents' reports there. Their next
+   *  report or tell here asks about a teammate's mark again (`CloudChildren.steeredHome`), even if this move's signal is lost.
+   *  Sent only under `account`'s sign-in: another account's answer would drop the move unsent. */
+  async markLocal(thread: string, session: string, account: string): Promise<boolean> {
+    this.recheckReach();
+    const only = await this.bind();
+    if (only.account.userId !== account) throw new CloudroomError(ACCOUNT_CHANGED);
+    return z.object({ saved: z.boolean() }).catch({ saved: false }).parse(await this.call({ action: "local", thread, session }, "sandboxes", only)).saved;
   }
   async archive(thread: string): Promise<void> { this.drop(thread); await this.call({ action: "archive", thread }); }
   async refreshCodex(thread: string): Promise<void> { await this.call({ action: "codex", thread }); }
@@ -3055,9 +3106,10 @@ export class SandboxDirectory {
       if ((isSettingsRead || isSettingsWrite) && this.automationsGen === gen) this.automationsSettings = { at: Date.now(), value };
       // The website starts the run at once, so its thread shows within seconds, not at the next check.
       if (body.action === "run") { this.soonUntil = Date.now() + SOON_FOR_MS; this.awakeNext = 0; }
-      if (mutates) this.invalidateAutomations();
       return value;
     } finally {
+      // Also after an error: a Resume that failed again changed the loop before it answered.
+      if (mutates) this.invalidateAutomations();
       if (this.automationsListInFlight === run) this.automationsListInFlight = null;
       if (this.automationsSettingsInFlight === run) this.automationsSettingsInFlight = null;
     }
@@ -3631,6 +3683,7 @@ export class SandboxDirectory {
   }
 
   private configAt = 0;
+  private configRetry: { stamp: string; delay: number; until: number } | null = null;
   private configDigest = "";
   /** The files behind the last copy that worked, by size and time. */
   private configStamp = "";
@@ -3657,10 +3710,16 @@ export class SandboxDirectory {
    *  Cloud skills ownership to this computer (docs/scopes/skills.md). */
   copyMacConfig(inCloud: (name: string) => boolean, force = false, claim = false): Promise<void> {
     // One upload at a time, so an older skill choice never lands after a newer one.
-    const run = this.configRun.then(() => this.uploadConfig(inCloud, force, claim)).catch((error: unknown) => {
-      this.configIssue = error instanceof Error ? error.message : String(error);
-      this.configStamp = "";
-      throw error;
+    const run = this.configRun.then(async () => {
+      const session = this.session.signal;
+      try {
+        await this.uploadConfig(inCloud, force, claim);
+      } catch (error) {
+        if (session.aborted) throw error;
+        this.configIssue = error instanceof Error ? error.message : String(error);
+        this.configStamp = "";
+        throw error;
+      }
     });
     this.configRun = run.catch(() => {});
     return run;
@@ -3734,6 +3793,11 @@ export class SandboxDirectory {
     let picked = await collect();
     // Packing and compressing every skill each minute, only to find the same digest, blocked the server for 0.3 s.
     let stamp = createHash("sha256").update(JSON.stringify(picked)).digest("hex");
+    // Keep checking for edits every minute. Only back off the same timed-out bundle.
+    cancelled(session);
+    const retry = !force && !claim && this.configRetry?.stamp === stamp ? this.configRetry : null;
+    if (retry && Date.now() < retry.until) return;
+    this.configRetry = null;
     if (stamp === this.configStamp && !force && !claim) return;
     let files = filesOf(picked);
     if (!files.length) {
@@ -3803,7 +3867,13 @@ export class SandboxDirectory {
       this.configIssue = null;
       return;
     }
-    const response = await fetch(reply.url, { method: "PUT", redirect: "error", headers: { "Content-Type": "application/gzip", "x-upsert": "true" }, body, signal: AbortSignal.timeout(120_000) });
+    const response = await fetch(reply.url, { method: "PUT", redirect: "error", headers: { "Content-Type": "application/gzip", "x-upsert": "true" }, body, signal: AbortSignal.timeout(120_000) }).catch((error: unknown) => {
+      if (!session.aborted && stamp && error instanceof DOMException && error.code === DOMException.TIMEOUT_ERR) {
+        const delay = Math.min(60 * 60_000, (retry?.delay ?? RECHECK_MS) * 2);
+        this.configRetry = { stamp, delay, until: Date.now() + delay };
+      }
+      throw error;
+    });
     if (!response.ok) throw new CloudroomError(`Your skills could not be copied to cloud sandboxes (HTTP ${response.status}).`);
     if (session.aborted) return; // Another account signed in meanwhile, and it needs its own copy.
     if (reply.owner) this.configOwner = reply.owner;

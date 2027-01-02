@@ -5,6 +5,7 @@ import {
   mkdtempSync,
   promises as fsPromises,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   symlinkSync,
@@ -779,6 +780,49 @@ describe("acp bridge", () => {
     });
   });
 
+  it.each([
+    ["FAKE_ACP_MODEL_CONFIG", "neon", "gemini-4-neon"],
+    ["FAKE_ACP_MODELS_FIELD", "neon", "gemini-4-neon"],
+    ["FAKE_ACP_MODEL_CONFIG", "gemini-3-neon", "gemini-3-neon"],
+  ] as const)("starts Antigravity with %s resolving %s from the session (#6104)", async (field, model, expected) => {
+    const modelsFile = join(workspaceDir, "agy-models");
+    writeFileSync(modelsFile, "gemini-4-carbon,gemini-3-neon,gemini-4-neon");
+    const { providerThreadId } = await startThread({
+      dialectId: "antigravity",
+      model,
+      envVars: { [field]: "1", FAKE_ACP_MODELS_FILE: modelsFile },
+    });
+    sendTurnRequest("turn/start", providerThreadId, {
+      input: [{ type: "text", text: "echo-selected-model", mentions: [] }],
+    });
+    await waitForTurnCompleted();
+    expect(agentMessageTexts()).toContain(`selected-model:${expected}`);
+  });
+
+  it.each([
+    ["FAKE_ACP_MODEL_CONFIG", "auto-smart", "auto-smart"],
+    ["FAKE_ACP_MODELS_FIELD", "auto-smart", "auto-smart"],
+    ["FAKE_ACP_MODEL_CONFIG", "default,auto-smart", "default"],
+  ] as const)("starts Cursor Auto with %s offering %s", async (field, ids, expected) => {
+    const modelsFile = join(workspaceDir, "cursor-models");
+    writeFileSync(modelsFile, `composer-2.5,${ids}`);
+    const cursor = { dialectId: "cursor", parameterizedModelPicker: true };
+    const list = sendModelList({ ...cursor, modelLines: "auto - Auto (default)" });
+    const { models } = (await waitForResponse(list)).result as {
+      models: AvailableModel[];
+    };
+    const { providerThreadId } = await startThread({
+      ...cursor,
+      model: models.find((entry) => entry.isDefault)!.model,
+      envVars: { [field]: "1", FAKE_ACP_MODELS_FILE: modelsFile },
+    });
+    sendTurnRequest("turn/start", providerThreadId, {
+      input: [{ type: "text", text: "echo-selected-model", mentions: [] }],
+    });
+    await waitForTurnCompleted();
+    expect(agentMessageTexts()).toContain(`selected-model:${expected}`);
+  });
+
   it("advertises Cursor's parameterized model picker during discovery", async () => {
     const requestLog = join(workspaceDir, "cursor-discovery-requests.jsonl");
     const modelListId = sendModelList({
@@ -1185,6 +1229,7 @@ describe("acp bridge", () => {
       step: string;
       envVars: Record<string, string>;
       modelId: string | null;
+      budgetMs?: number;
     }
   >([
     {
@@ -1203,10 +1248,11 @@ describe("acp bridge", () => {
       envVars: { FAKE_ACP_HANG_DEFAULT_MODEL: "1" },
       // The deadline runs out in the lookup: a timeout, not an "Agent default" list.
       modelId: null,
+      budgetMs: 80_000,
     },
   ])(
     "gives the $step only what is left of the model-list budget (#3605)",
-    async ({ envVars, modelId, ...launch }) => {
+    async ({ envVars, modelId, budgetMs = 29_500, ...launch }) => {
       const readyFile = join(workspaceDir, "budget-agent-ready.txt");
       vi.useFakeTimers({ toFake: ["Date"], shouldAdvanceTime: true });
       vi.setSystemTime(1_000_000);
@@ -1220,8 +1266,8 @@ describe("acp bridge", () => {
         },
       });
       await waitForFileWithRealTimer(readyFile);
-      // session/new answers 29 s into the 29.5 s budget: the hung step gets 0.5 s, not its own 5 s.
-      vi.setSystemTime(1_029_000);
+      // session/new answers 0.5 s before the budget ends: the hung step gets that, not its own 5 s.
+      vi.setSystemTime(1_000_000 + budgetMs - 500);
 
       const response = await waitForResponse(modelListId);
       expect(performance.now() - started).toBeLessThan(4_000);
@@ -1607,7 +1653,7 @@ describe("acp bridge", () => {
     const modelsFile = join(workspaceDir, "models.txt");
     const local = "custom:ollama:qwen4-heretic";
     const hosted = "custom:openrouter:qwen4-heretic";
-    writeFileSync(modelsFile, [local, hosted].join(","));
+    writeFileSync(modelsFile, ["custom:llamacpp:chat-00002-of-00002", local, hosted].join(","));
     const id = sendModelList({
       dialectId: "hermes",
       envVars: { FAKE_ACP_MODEL_CONFIG: "1", FAKE_ACP_MODELS_FILE: modelsFile },
@@ -1621,6 +1667,7 @@ describe("acp bridge", () => {
       models: AvailableModel[];
     };
     expect(models.map((m) => m.model)).toEqual([local, hosted]);
+    expect(models[0]?.isDefault).toBe(true);
     expect(models.filter((m) => !m.localOnly).map((m) => m.model)).toEqual([
       hosted,
     ]);
@@ -1721,66 +1768,28 @@ describe("acp bridge", () => {
     },
   );
 
-  const grokList = (lines: string) =>
-    `Default model: x\n\nAvailable models:\n${lines}`;
-  it.each<{
-    name: string;
-    dialectId?: string;
-    primary: string[];
-    lines: string;
-    expected: [string, boolean][];
-  }>([
-    {
-      name: "Grok's CLI default leads the picker when the curated list predates it (#3335)",
-      dialectId: "grok",
-      primary: ["grok-4.5", "grok-composer-2.5-fast"],
-      lines: "  - grok-4.5\n  * grok-4.7 (default)\n  - grok-composer-2.5-fast",
-      expected: [
-        ["grok-4.7", true],
-        ["grok-4.5", false],
-        ["grok-composer-2.5-fast", false],
-      ],
-    },
-    {
-      name: "Grok with no curated match keeps the full list, CLI default first",
-      dialectId: "grok",
-      primary: ["renamed-away"],
-      lines: "  - grok-4.5\n  * grok-4.7 (default)\n  - grok-composer-2.5-fast",
-      expected: [
-        ["grok-4.7", true],
-        ["grok-4.5", false],
-        ["grok-composer-2.5-fast", false],
-      ],
-    },
-    {
-      name: "Grok marking a -fast variant of a grouped family behaves as before",
-      dialectId: "grok",
-      primary: ["grok-4.5"],
-      lines:
-        "  - grok-4.5\n  - grok-composer-2.5\n  * grok-composer-2.5-fast (default)",
-      expected: [["grok-4.5", true]],
-    },
-    {
-      name: "a non-Grok CLI ignores the (default) marker",
-      primary: ["grok-4.5", "grok-composer-2.5-fast"],
-      lines: "  - grok-4.5\n  * grok-4.7 (default)\n  - grok-composer-2.5-fast",
-      expected: [
-        ["grok-4.5", true],
-        ["grok-composer-2.5-fast", false],
-      ],
-    },
-  ])("model/list: $name", async ({ dialectId, primary, lines, expected }) => {
+  it("leads the picker with Grok's own default, then the newest of each family (#3335)", async () => {
+    const modelsFile = join(workspaceDir, "grok-models");
+    writeFileSync(modelsFile, "grok-4.6,grok-4.7,grok-5-beta,composer-2.5");
     const response = await waitForResponse(
       sendModelList({
-        ...(dialectId === undefined ? {} : { dialectId }),
-        modelPickerPrimaryModels: primary,
-        modelLines: grokList(lines),
+        dialectId: "grok",
+        modelPickerPrimaryModels: ["grok-*-beta", "grok-*", "composer-*"],
+        envVars: {
+          FAKE_ACP_MODEL_CONFIG: "1",
+          FAKE_ACP_MODELS_FILE: modelsFile,
+        },
       }),
     );
     const { models } = response.result as {
       models: { id: string; isDefault: boolean }[];
     };
-    expect(models.map((m) => [m.id, m.isDefault])).toEqual(expected);
+    expect(models.map((m) => [m.id, m.isDefault])).toEqual([
+      ["grok-4.6", true],
+      ["grok-5-beta", false],
+      ["grok-4.7", false],
+      ["composer-2.5", false],
+    ]);
   });
 
   it("fails Cursor's empty model/list as cli_outdated, so the picker shows its update steps (#3177)", async () => {
@@ -2948,6 +2957,55 @@ describe("acp bridge", () => {
       });
     },
   );
+
+  it("sends no Manual Antigravity prompt where agy would run the folder's own code, and sends it in Full access", async () => {
+    const requestLog = join(workspaceDir, "requests.jsonl");
+    const envVars = { FAKE_ACP_REQUEST_LOG: requestLog };
+    const prompts = () =>
+      loggedAcpRequests(requestLog).filter(
+        (request) => request.method === "session/prompt",
+      ).length;
+    const send = (providerThreadId: string, input: unknown[]) =>
+      sendTurnRequest("turn/start", providerThreadId, { input });
+    const text = (value: string) => [{ type: "text", text: value, mentions: [] }];
+    const manual = await startThread({
+      envVars,
+      dialectId: "antigravity",
+      permissionMode: "accept-edits",
+    });
+    send(manual.providerThreadId, text("clean"));
+    expect(await waitForTurnCompleted()).toMatchObject({ status: "completed" });
+    expect(prompts()).toBe(1);
+
+    const hooks = join(workspaceDir, ".agents", "hooks.json");
+    mkdirSync(dirname(hooks));
+    writeFileSync(hooks, "{}");
+    const refused = `Antigravity can run code from ${hooks} without asking`;
+    const blocked = send(manual.providerThreadId, text("hooked"));
+    expect((await waitForResponse(blocked)).error?.message).toContain(refused);
+    await waitFor(() => threadEventsOfType("turn/completed")[1], "refusal");
+    expect(threadEventsOfType("turn/completed")[1]).toMatchObject({
+      status: "failed",
+    });
+    expect(notifications("error").at(-1)?.params).toMatchObject({
+      message: expect.stringContaining(refused),
+    });
+    send(manual.providerThreadId, compactCommandInput());
+    await waitFor(() => threadEventsOfType("turn/completed")[2], "compaction");
+    expect(threadEventsOfType("turn/completed")[2]).toMatchObject({
+      status: "failed",
+      error: { message: expect.stringContaining(refused) },
+    });
+    expect(prompts()).toBe(1);
+
+    const full = await startThread({ envVars, dialectId: "antigravity" });
+    send(full.providerThreadId, text("full"));
+    await waitFor(() => threadEventsOfType("turn/completed")[3], "full turn");
+    expect(threadEventsOfType("turn/completed")[3]).toMatchObject({
+      status: "completed",
+    });
+    expect(prompts()).toBe(2);
+  });
 
   it("tells the user to send continue after Antigravity's rejected-token 401, which then completes (#2383)", async () => {
     const message =
@@ -4842,19 +4900,27 @@ describe("acp bridge", () => {
       expect(turns()).toEqual([2, 2]);
     });
 
-    it("ends when the session is released", async () => {
-      const { bbThreadId, providerThreadId, wake } = await afterFirstTurn();
+    it.each(["interrupt", "release"])("stops a wake on %s", async (intent) => {
+      const log = join(workspaceDir, "requests.jsonl");
+      const { bbThreadId, providerThreadId, wake } = await afterFirstTurn({
+        FAKE_ACP_REQUEST_LOG: log,
+      });
       await vi.advanceTimersByTimeAsync(2_000);
       await wake(chunk("woke up"));
       await settle(() => count("turn/started") === 2);
 
-      sendRequest("thread/stop", {
+      const stop = sendRequest("thread/stop", {
         threadId: bbThreadId,
         providerThreadId,
-        intent: "release",
+        intent,
         activeTurnId: null,
       });
-      await settle(() => count("turn/completed") === 2);
+      await settle(() => findResponse(stop) !== undefined);
+      const cancels = loggedAcpRequests(log)
+        .filter((r) => r.method === "session/cancel")
+        .map((r) => r.params?.sessionId);
+      expect(cancels).toEqual(intent === "interrupt" ? [providerThreadId] : []);
+      expect(turns()).toEqual([2, 2]);
       expect(threadEventsOfType("turn/completed")[1]).toMatchObject({
         status: "interrupted",
       });
@@ -4901,6 +4967,24 @@ describe("acp bridge", () => {
     const response = await waitForResponse(steerId);
     expect(response.error?.code).toBe(ACP_BRIDGE_NO_ACTIVE_TURN_ERROR_CODE);
     expect(response.error?.message).toMatch(/No active turn/);
+  });
+
+  it("reports OpenCode's end_turn as interrupted only after Stop (#648)", async () => {
+    const { providerThreadId } = await startThread({
+      dialectId: "opencode",
+      permissionMode: "accept-edits",
+      envVars: { FAKE_ACP_IGNORE_CANCEL: "1" },
+    });
+    const ask = () => sendModeTurn(providerThreadId, "request-permission", "accept-edits");
+    const denied = ask();
+    await denyForwardedPermission();
+    expect(await denied()).toMatchObject({ status: "completed" });
+
+    // Stop also answers the permission request, so the agent returns end_turn.
+    const stopped = ask();
+    await waitFor(() => notifications("interaction/request")[1], "second permission request");
+    await stopThread(providerThreadId);
+    expect(await stopped()).toMatchObject({ status: "interrupted" });
   });
 
   it("cancels the active turn on thread/stop", async () => {
@@ -5202,7 +5286,14 @@ describe("acp bridge", () => {
     startedProviderThreadIds.push(first.providerThreadId);
   });
 
-  it("restores an Antigravity session where the thread is now, not in the folder saved in it (#3060)", async () => {
+  it.each(["move", "linked", "mismatched", "unknown"])("checks the restored Antigravity folder before a Manual prompt (#3060), %s", async (layout) => {
+    const allowed = layout === "move" || layout === "linked";
+    const cwd = join(workspaceDir, "project");
+    if (layout === "linked") {
+      const target = join(workspaceDir, "real");
+      mkdirSync(target);
+      symlinkSync(target, cwd, "junction");
+    } else mkdirSync(cwd);
     const id = "6c13c1c5-13cd-465f-8ae6-6bbabb1faac6";
     const home = join(workspaceDir, "home");
     const file = join(
@@ -5221,25 +5312,34 @@ describe("acp bridge", () => {
         field(0x0a, field(0x0a, Buffer.from(uri))),
         field(0x3a, Buffer.from(uri)),
       ]);
+    const current = workspace(pathToFileURL(cwd).href);
+    const old = workspace("file:///old/checkout");
+    const original = layout === "linked"
+      ? Buffer.concat([current, workspace(pathToFileURL(realpathSync.native(cwd)).href)])
+      : layout === "mismatched"
+        ? Buffer.concat([old, workspace("file:///other/checkout")])
+        : old;
     const db = new DatabaseSync(file);
     db.exec(
       'CREATE TABLE `trajectory_metadata_blob` (`id` text DEFAULT "main",`data` blob,PRIMARY KEY (`id`)); CREATE TABLE trajectory_meta (cascade_id text)',
     );
     db.prepare("INSERT INTO trajectory_meta VALUES (?)").run(id);
     db.prepare("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)").run(
-      workspace("file:///old/checkout"),
+      original,
     );
+    if (layout === "unknown") db.exec("ALTER TABLE trajectory_metadata_blob ADD COLUMN extra text");
     db.close();
+    const requestLog = join(workspaceDir, "requests.jsonl");
 
     const resumeId = sendRequest("thread/resume", {
       threadId: "thread-agy-switched",
-      cwd: workspaceDir,
+      cwd,
       instructionMode: "append",
       options: executionOptions({
         providerOptions: {
           acpDialect: "antigravity",
           acpLaunchSpec: acpLaunchSpec({
-            envVars: { FAKE_ACP_LOAD_SESSION: "1", HOME: home },
+            envVars: { FAKE_ACP_LOAD_SESSION: "1", HOME: home, USERPROFILE: home, FAKE_ACP_REQUEST_LOG: requestLog },
           }),
         },
       }),
@@ -5256,7 +5356,11 @@ describe("acp bridge", () => {
         .data as Uint8Array,
     );
     saved.close();
-    expect(blob).toEqual(workspace(pathToFileURL(workspaceDir).href));
+    expect(blob).toEqual(layout === "move" ? current : original);
+    const turn = await sendModeTurn(id, "continue", "accept-edits")();
+    expect(turn.status).toBe(allowed ? "completed" : "failed");
+    const prompts = loggedAcpRequests(requestLog).filter((r) => r.method === "session/prompt");
+    expect(prompts).toHaveLength(allowed ? 1 : 0);
   });
 
   it("Stop ends a reopen whose session/load never answers, for any agent", async () => {

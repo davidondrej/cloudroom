@@ -82,7 +82,7 @@ interface SessionInFlightEntry extends InFlightEntry<SessionModelDiscoveryResult
 }
 
 interface RunningDiscovery {
-  readonly connection: AcpAgentConnection;
+  readonly kill: () => Promise<void>;
   stopped: boolean;
   readonly cleanedUp: Promise<void>;
 }
@@ -439,7 +439,9 @@ export function createModelDiscovery(): ModelDiscoveryService {
 
     let finishCleanup!: () => void;
     const discovery: RunningDiscovery = {
-      connection,
+      // Kill descendant processes too: agy leaves user MCP servers running on exit (#3564). Hermes's gateway stops
+      // itself once idle, and killing it makes every load a slow first start.
+      kill: () => connection.kill({ descendants: dialect?.id !== "hermes" }),
       stopped: false,
       cleanedUp: new Promise<void>((resolve) => {
         finishCleanup = resolve;
@@ -462,7 +464,7 @@ export function createModelDiscovery(): ModelDiscoveryService {
       if (startupTimer !== undefined) clearTimeout(startupTimer);
       startupTimer = setTimeout(
         () => {
-          void connection.kill({ descendants: true });
+          void discovery.kill();
           rejectStartup(timedOutError);
         },
         Math.max(0, currentDeadline - Date.now()),
@@ -591,7 +593,14 @@ export function createModelDiscovery(): ModelDiscoveryService {
         return { models };
       } catch (error) {
         if (discovery.stopped) throw stoppedError;
-        if (error === timedOutError) throw error;
+        // Hermes gives up on a stuck gateway after 60 s, before our own limit.
+        if (
+          error === timedOutError ||
+          (dialect?.id === "hermes" &&
+            /Gateway (starting: deadline|bootstrap timed out)/.test(String(error)))
+        ) {
+          throw timedOutError;
+        }
         if (
           error instanceof AcpAuthRequiredError ||
           isAcpAuthRequiredResponse(error)
@@ -615,8 +624,7 @@ export function createModelDiscovery(): ModelDiscoveryService {
         if (startupTimer !== undefined) clearTimeout(startupTimer);
         if (pluginWaitTimer !== undefined) clearTimeout(pluginWaitTimer);
 
-        // Kill descendant processes too: agy leaves user MCP servers running on exit (#3564).
-        const exited = connection.kill({ descendants: true });
+        const exited = discovery.kill();
         const deleteArgs =
           probeSessionId === undefined
             ? undefined
@@ -796,7 +804,7 @@ export function createModelDiscovery(): ModelDiscoveryService {
   function endDiscoveries(): Promise<unknown> {
     const cleanups = Array.from(runningDiscoveries, (discovery) => {
       discovery.stopped = true;
-      void discovery.connection.kill({ descendants: true });
+      void discovery.kill();
       return discovery.cleanedUp;
     });
     return Promise.race([

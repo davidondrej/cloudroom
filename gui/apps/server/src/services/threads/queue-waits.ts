@@ -9,6 +9,7 @@ import {
   listStoredTurnInputAcceptedRowsByClientRequestIds,
   listStoredTurnRejectedRowsByClientRequestIds,
   requeueClaimedQueuedThreadMessage,
+  threads,
   type ClaimedQueuedThreadMessageRow,
   type DbConnection,
   type DbNotifier,
@@ -16,6 +17,7 @@ import {
   type DbTransaction,
   type QueuedThreadMessageRow,
 } from "@cloudroom/db";
+import { and, eq, sql } from "drizzle-orm";
 import { permissionModeSchema } from "@cloudroom/domain";
 import type {
   ClientTurnRequestId,
@@ -27,6 +29,7 @@ import type {
   Thread,
   ThreadQueuedMessage,
 } from "@cloudroom/domain";
+import type { StartedOnBehalfOf } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import {
   emitPluginMessageDispatched,
@@ -162,6 +165,7 @@ export interface QueuedDispatchMessage {
 
 export interface RecordQueuedMessageWaitArgs {
   thread: Thread;
+  startedOnBehalfOf: StartedOnBehalfOf | null;
   message: QueuedDispatchMessage;
   waitingOn: QueuedMessageWaitingOn;
   /**
@@ -200,8 +204,8 @@ export function recordQueuedMessageWait(
 
   if (args.claimed === null) {
     row = deps.db.transaction(
-      (tx) =>
-        createQueuedThreadMessageInTransaction(tx, {
+      (tx) => {
+        const created = createQueuedThreadMessageInTransaction(tx, {
           threadId: args.thread.id,
           content: args.message.input,
           senderThreadId: args.message.senderThreadId,
@@ -213,7 +217,16 @@ export function recordQueuedMessageWait(
           sendAt: args.sendAt,
           payload: args.message.payload,
           systemNotice: args.message.systemNotice,
-        }),
+        });
+        // Other messages can queue before the thread starts. Only this row belongs to the saved start.
+        if (args.startedOnBehalfOf !== null) {
+          tx.update(threads)
+            .set({ startupContext: sql`json_set(${threads.startupContext}, '$.queuedMessageId', ${created.id})` })
+            .where(and(eq(threads.id, args.thread.id), eq(threads.status, "pending")))
+            .run();
+        }
+        return created;
+      },
       { behavior: "immediate" },
     );
   } else {

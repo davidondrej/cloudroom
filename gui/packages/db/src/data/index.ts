@@ -68,6 +68,7 @@ export {
   getHighWaterMarks,
   getLastStoredProviderThreadId,
   getLastStoredTurnRequestEvent,
+  getLatestBackgroundTaskEventRow,
   getLatestCompletedThreadContextClearSequence,
   getLatestStoredConversationOutlineSequence,
   getLatestStoredRateLimitsEventForProvider,

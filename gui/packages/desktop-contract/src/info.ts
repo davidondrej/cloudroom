@@ -12,6 +12,12 @@ const roomDesktopDownloadStateSchema = z.enum([
   "failed",
 ]);
 
+const roomDesktopDownloadProgressSchema = z.object({
+  bytesPerSecond: z.number(),
+  total: z.number(),
+  transferred: z.number(),
+});
+
 // Your Macs on the same Cloudroom account, and which one this window shows.
 const roomDesktopComputersSchema = z.object({
   list: z.array(
@@ -56,6 +62,8 @@ export type RoomDesktopVitals = z.infer<typeof roomDesktopVitalsSchema>;
 export const roomDesktopInfoSchema = z.object({
   autoUpdateEnabled: z.boolean().optional(),
   computers: roomDesktopComputersSchema.optional(),
+  /** The running update download, about once a second. A bad value is dropped: it must never hold back the rest. */
+  downloadProgress: roomDesktopDownloadProgressSchema.optional().catch(undefined),
   downloadState: roomDesktopDownloadStateSchema.optional(),
   /** The last install (Restart to update, or ShipIt after a quit) left this version installed. */
   installFailed: z.boolean().optional(),

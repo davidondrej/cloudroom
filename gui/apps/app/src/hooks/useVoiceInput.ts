@@ -99,6 +99,7 @@ function resolveRecordingErrorMessage(
         return "Microphone permission denied";
       case "NotFoundError":
       case "DevicesNotFoundError":
+      case "OverconstrainedError":
         return hasPreferredAudioInput
           ? "Selected microphone was not found"
           : "No microphone was found";

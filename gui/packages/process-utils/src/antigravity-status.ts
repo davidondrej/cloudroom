@@ -1,8 +1,9 @@
 import { execFile } from "node:child_process";
+import { realpathSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { execPortableFile } from "./index.js";
 
@@ -172,6 +173,14 @@ export function moveAntigravityWorkspace(
   from: string | undefined,
   to: string,
 ): Buffer {
+  return rewriteAntigravityWorkspace(blob, from, to).data;
+}
+
+function rewriteAntigravityWorkspace(
+  blob: Uint8Array,
+  from: string | undefined,
+  to: string,
+) {
   let root = from?.replace(/\/+$/, "");
   const move = (value: Buffer, folder = true) => {
     if (!value.toString().startsWith("file://")) return value;
@@ -233,15 +242,38 @@ export function moveAntigravityWorkspace(
       ? Buffer.concat([...parts, data.subarray(copied)])
       : data;
   };
-  return rewrite(Buffer.from(blob), (field, value) =>
+  // agy can save both the given path and its real path. Manual checks exactly those two paths.
+  const destination = path.resolve(to);
+  let realDestination: string | undefined;
+  let hasFolder = false;
+  let hasListing = false;
+  let matches = true;
+  const folder = (uri: Buffer, listing: boolean) => {
+    const moved = move(uri);
+    if (listing) hasListing = true;
+    else hasFolder = true;
+    try {
+      const saved = path.resolve(fileURLToPath(moved.toString()));
+      if (saved !== destination) {
+        realDestination ??= realpathSync.native(destination);
+        matches &&= saved === realDestination;
+      }
+    } catch {
+      matches = false;
+    }
+    return moved;
+  };
+  const data = rewrite(Buffer.from(blob), (field, value) =>
     field === 7
-      ? move(value)
+      ? folder(value, true)
       : field === 1
-        ? rewrite(value, (inner, uri) =>
-            inner === 1 || inner === 2 ? move(uri, inner === 1) : uri,
-          )
+        ? rewrite(value, (inner, uri) => {
+            if (inner === 1) return folder(uri, false);
+            return inner === 2 ? move(uri, false) : uri;
+          })
         : value,
   );
+  return { data, verified: hasFolder && hasListing && matches };
 }
 
 /** Writes the moved workspace into an agy conversation file only when it is exactly the layout agy 1.5 makes: anything
@@ -280,7 +312,7 @@ export function moveAntigravityConversation(
         .prepare("SELECT 1 FROM trajectory_meta WHERE cascade_id=? LIMIT 1")
         .get(id)
     )
-      return;
+      return false;
     db.exec("BEGIN IMMEDIATE");
     try {
       const row = db
@@ -290,13 +322,15 @@ export function moveAntigravityConversation(
         .get();
       const moved =
         row?.data instanceof Uint8Array
-          ? moveAntigravityWorkspace(row.data, from, to)
+          ? rewriteAntigravityWorkspace(row.data, from, to)
           : null;
-      if (moved && !moved.equals(row!.data as Uint8Array))
+      // Never commit a partial move if another saved workspace still points elsewhere.
+      if (moved?.verified && !moved.data.equals(row!.data as Uint8Array))
         db.prepare(
           "UPDATE trajectory_metadata_blob SET data=? WHERE id='main'",
-        ).run(moved);
+        ).run(moved.data);
       db.exec("COMMIT");
+      return moved?.verified ?? false;
     } catch (error) {
       db.exec("ROLLBACK");
       throw error;

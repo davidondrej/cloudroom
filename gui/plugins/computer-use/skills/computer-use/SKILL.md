@@ -47,11 +47,12 @@ room-cli computer-use setup [--screen-recording | --browser]   # macOS permissio
   - They may have just turned it on. Recheck with `status` first.
   - Never tell them to remove Cloudroom in System Settings unless the `hint` does for their macOS.
 - Linux Wayland, no windows for a running app: follow `hint` in `status`.
-- `element_outside_target_window` with `escalation.recommended` `get_window_state` (seen in Tauri and WebKit windows):
-  - Take one fresh `get_window_state`. Retry with its new token.
+- `reason` `element_outside_target_window` (seen in Tauri and WebKit windows):
+  - Its message says to act by element? Do that.
+  - Otherwise take one fresh `get_window_state`. Retry with its new token.
   - Refused again? Stop snapshotting. Click by `x`,`y` with `pid` and `window_id`, from a fresh screenshot of that window.
   - For a field, click it, then `type_text`.
-  - Another `escalation`? Follow it instead.
+  - The reply has an `escalation`? Follow it instead.
 - Never `launch_app` a running app. It opens a second, empty copy.
 
 ## The loop: look once, plan, act, read the reply
@@ -86,7 +87,7 @@ Look once. Then send all the steps you already know in one call.
    - Menus (`invoke_menu`) and all other tools need their own call.
 4. **Read the reply** as it is. It is plain text: each step, then the whole window after the last one, with fresh tokens. That is your next look.
    - `ok` alone proves nothing. Check the window in the reply.
-   - `stale or no longer running` means the window closed.
+   - `window_not_found` means the window closed.
    - Add `"observe":{"include_screenshot":true}` when the tree can't tell you.
    - Always add it before you submit a form. The tree can mislabel fields.
 5. **A step failed?** The call stopped there. The reply says whether that step may have acted. Check the window, then send only what's left.

@@ -72,6 +72,8 @@ def mac():
     f["sip"] = run(["csrutil", "status"])
     try:
         su = plistlib.load(open("/Library/Preferences/com.apple.SoftwareUpdate.plist", "rb"))
+        if not isinstance(su, dict):
+            raise plistlib.InvalidFileException()
         f["auto_updates"] = {k: su.get(k) for k in ("AutomaticCheckEnabled", "AutomaticDownload", "AutomaticallyInstallMacOSUpdates",
                                                     "CriticalUpdateInstall", "ConfigDataInstall")}
     except PLIST_ERRORS:
@@ -91,6 +93,8 @@ def apps():
     for path in sorted(glob.glob("/Applications/*.app") + glob.glob(os.path.join(HOME, "Applications/*.app"))):
         try:
             info = plistlib.load(open(os.path.join(path, "Contents/Info.plist"), "rb"))
+            if not isinstance(info, dict):
+                continue
         except PLIST_ERRORS:
             continue
         found.append(f"{os.path.basename(path)[:-4]} {info.get('CFBundleShortVersionString') or info.get('CFBundleVersion') or '?'}")
@@ -122,6 +126,8 @@ def startup_items():
                 continue
             try:
                 p = plistlib.load(open(path, "rb"))
+                if not isinstance(p, dict):
+                    raise plistlib.InvalidFileException()
                 program = p.get("Program") or (p.get("ProgramArguments") or ["?"])[0]
             except PLIST_ERRORS:
                 program = "unreadable"

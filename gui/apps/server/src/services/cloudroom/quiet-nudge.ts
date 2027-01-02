@@ -9,19 +9,20 @@ import { clip } from "../threads/thread-purpose.js";
 import { cloudroom } from "./commands.js";
 import { onPaidPlan } from "./gpu-offer.js";
 
-// A paying customer who typed nothing here for a whole weekday gets one notification with their next step (ADR
-// 20261224-133410, docs/scopes/emails.md#quiet-customers). The website decides who gets it and how often, and emails
-// them if they stay away (web/lib/quiet-customers.ts). The push-notifications plugin shows it.
+// A paying customer who typed nothing here for a whole weekday gets one notification with their next step (ADRs
+// 20261224-133410 and 20261231-200010, docs/scopes/emails.md#quiet-customers). The website decides who gets it and how
+// often, writes it for Free accounts that bought credits, and emails them if they stay away
+// (web/lib/quiet-customers.ts). The push-notifications plugin shows it.
 const ASK_AGAIN_MS = 6 * 3_600_000;
 const DAYS_BACK = 10;
 const FROM_HOUR = 9, TO_HOUR = 21;
 const UNCENSORED = /uncensored|abliterat|obliterat|\bvenice\//iu;
 
-/** `say` goes into the thread's chat input after a click. Null: nothing to type. */
-export interface QuietNudge { title: string; body: string; threadId: string; say: string | null }
+/** `say` goes into the thread's chat input after a click. */
+export interface QuietNudge { title: string; body: string; threadId: string; say: string }
 
 interface Waiting { thread: NonNullable<ReturnType<typeof getThread>>; uncensored: boolean }
-const claimSchema = z.object({ ok: z.boolean(), wait_ms: z.number().positive() });
+const claimSchema = z.object({ ok: z.boolean(), wait_ms: z.number().positive(), title: z.string().optional(), body: z.string().optional() });
 let askAt = 0;
 
 const weekend = (day: Date) => day.getDay() === 0 || day.getDay() === 6;
@@ -55,6 +56,9 @@ function waitingThread(deps: AppDeps, now: number): Waiting | null {
   return hidden;
 }
 
+/** On a paid plan, or with extra credits left. Only the website knows whether those were bought. */
+const mayGetIt = async (deps: AppDeps) => (await onPaidPlan(deps)) || (cloudroom(deps).sandboxes.planUsage()?.extraCredits ?? 0) > 0;
+
 export async function quietNudge(deps: AppDeps, plugins: PluginService, now = Date.now()): Promise<QuietNudge | null> {
   const here = new Date(now);
   if (now < askAt || weekend(here) || here.getHours() < FROM_HOUR || here.getHours() >= TO_HOUR) return null;
@@ -62,14 +66,16 @@ export async function quietNudge(deps: AppDeps, plugins: PluginService, now = Da
   askAt = now + ASK_AGAIN_MS;
   // With usage data off the website knows no active days, so it would refuse.
   const sharing = deps.config.telemetryAllowed !== false && getAppSettings(deps.db).telemetryEnabled;
-  const found = sharing && (await onPaidPlan(deps)) ? waitingThread(deps, now) : null;
+  const found = sharing && (await mayGetIt(deps)) ? waitingThread(deps, now) : null;
   if (!found) return null;
   const claim = claimSchema.parse(await cloudroom(deps).sandboxes.popups({ quiet: "claim" }));
   askAt = now + claim.wait_ms;
   if (!claim.ok) return null;
   const { thread, uncensored } = found, threadId = thread.id, name = clip(thread.title ?? thread.titleFallback ?? "", 60);
-  if (uncensored || !name) return { title: "Your agent is waiting for you", body: "Pick up where you left off.", threadId, say: null };
-  const say = thread.status === "error" ? "try again" : (await promptSuggestion(deps, threadId, undefined, plugins)) ?? "what's left to do here?";
+  // No AI reads an Uncensored thread, so its step is always the same.
+  const say = thread.status === "error" ? "try again" : (uncensored ? null : await promptSuggestion(deps, threadId, undefined, plugins)) ?? "what's left to do here?";
+  if (claim.title && claim.body) return { title: claim.title, body: claim.body, threadId, say };
+  if (uncensored || !name) return { title: "Your agent is waiting for you", body: "Pick up where you left off.", threadId, say };
   return { title: `“${name}” is waiting`, body: `Next step: ${say}`, threadId, say };
 }
 

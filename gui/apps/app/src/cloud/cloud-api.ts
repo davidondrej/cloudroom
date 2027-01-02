@@ -25,6 +25,8 @@ export interface CloudThreadSummary {
   /** Where it runs; missing from older websites. */
   machine?: "cloud" | "vps";
   experiment?: boolean;
+  /** A shared-sandbox child's: the thread whose sandbox it runs in. It keeps its agent. */
+  sandbox_thread_id?: string | null;
 }
 
 export interface CloudProjectSummary {
@@ -56,10 +58,20 @@ export interface CloudHistory {
   records: CloudRecord[];
   truncated: boolean;
   awake: boolean;
+  /** The Core session read. An agent switch starts a new one, whose sequences count from 1 again. Older websites omit it. */
+  session?: string;
+  /** A first read's: the session this one continued (an agent switch), null when none, absent when not known. */
+  continued_from?: string | null;
+  /** A `session` read's: that session's own agent, from its start. */
+  continued_agent?: { harness: string; model: string | null } | null;
 }
+/** `pending`: Core is still finishing the switch; the thread's row shows how it ends. */
+export type CloudSwitch = { harness: string; model: string | null; reasoning: string | null; pending: boolean };
 
 export interface CloudListeners {
   records: (records: CloudRecord[]) => void;
+  /** The stream's first frame: the session it follows. Older websites don't send it. */
+  session?: (session: string) => void;
   asleep: () => void;
   error: () => void;
   open: () => void;
@@ -112,6 +124,8 @@ export interface CloudUncensoredCatalog {
 export type CloudModels = Partial<Record<"codex" | "claude-code" | "antigravity" | "pi" | "cursor" | "opencode" | "hermes", CloudModel[]>> & {
   connected?: string[];
   uncensored?: CloudUncensoredCatalog;
+  /** This website switches a thread's agent (`switch_agent`). */
+  switch_agent?: boolean;
 };
 
 /** Claude's moving names, beside the exact models they mean (ADR 0249), and Codex's internal models. Neither Cores
@@ -153,7 +167,8 @@ export interface CloudApi {
   threads(): Promise<CloudThreadSummary[]>;
   projects(): Promise<CloudProjectSummary[]>;
   usage(): Promise<CloudUsage>;
-  history(threadId: string, after: number): Promise<CloudHistory>;
+  /** `session`: an earlier one's saved records (from before an agent switch); never wakes the sandbox. */
+  history(threadId: string, after: number, session?: string): Promise<CloudHistory>;
   send(
     threadId: string,
     text: string,
@@ -209,12 +224,19 @@ export interface CloudApi {
     input: { model?: string; reasoning?: string },
   ): Promise<void>;
   setSpeed(threadId: string, speed: "fast" | "default"): Promise<void>;
+  /** Another agent, or a model its session can't change in place. A website without it answers 400. */
+  switchAgent(
+    threadId: string,
+    input: { requestId: string; harness: string; model: string; reasoning?: string },
+  ): Promise<CloudSwitch>;
   create(body: CloudCreate): Promise<CloudThreadSummary>;
   warm(): Promise<void>;
   listen(
     threadId: string,
     after: number,
     listeners: CloudListeners,
+    /** The session `after` is from. Another one than the thread's gets only its `session` frame, then the end. */
+    session?: string | null,
   ): () => void;
   subscribeEvents(onChanged: () => void): () => void;
 }
@@ -364,8 +386,8 @@ export const cloudApi: CloudApi = {
       )
     ).projects,
   usage: () => request<CloudUsage>("usage"),
-  history: (threadId, after) =>
-    request<CloudHistory>(`threads/${threadId}?after=${after}`, {
+  history: (threadId, after, session) =>
+    request<CloudHistory>(`threads/${threadId}?after=${after}${session ? `&session=${encodeURIComponent(session)}` : ""}`, {
       signal: AbortSignal.timeout(HISTORY_TIMEOUT_MS),
     }),
   send: async (threadId, text, requestId, surface, attachments, serviceTier) =>
@@ -471,6 +493,8 @@ export const cloudApi: CloudApi = {
     void (await post(threadId, { action: "set_model", ...input })),
   setSpeed: async (threadId, speed) =>
     void (await post(threadId, { action: "set_speed", service_tier: speed })),
+  switchAgent: async (threadId, { requestId, ...input }) =>
+    (await post(threadId, { action: "switch_agent", request_id: requestId, ...input })) as unknown as CloudSwitch,
   create: async (body) =>
     (
       await request<{ thread: CloudThreadSummary }>("threads", {
@@ -481,13 +505,17 @@ export const cloudApi: CloudApi = {
     ).thread,
   warm: async () =>
     void (await request<{ ok: true }>("warm", { method: "POST" })),
-  listen(threadId, after, listeners) {
+  listen(threadId, after, listeners, session) {
     const source = new EventSource(
-      `/__cloud/threads/${threadId}/stream?after=${after}&forms=1`,
+      `/__cloud/threads/${threadId}/stream?after=${after}&forms=1${session ? `&session=${encodeURIComponent(session)}` : ""}`,
     );
     source.onopen = listeners.open;
     source.onmessage = (event) =>
       listeners.records(JSON.parse(event.data) as CloudRecord[]);
+    source.addEventListener("session", (event) => {
+      const { session } = JSON.parse((event as MessageEvent<string>).data) as { session?: unknown };
+      if (typeof session === "string") listeners.session?.(session);
+    });
     source.addEventListener("asleep", () => {
       source.close();
       listeners.asleep();

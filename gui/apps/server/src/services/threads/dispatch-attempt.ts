@@ -115,6 +115,7 @@ export const pendingThreadStartContextSchema = z.object({
   providerInput: z.array(promptInputSchema).optional(),
   seedWithoutRun: z.boolean().optional(),
   startedOnBehalfOf: startedOnBehalfOfSchema.nullable(),
+  queuedMessageId: z.string().optional(),
   titleProvided: z.boolean(),
 });
 export type PendingThreadStartContext = z.infer<
@@ -476,6 +477,7 @@ async function runDispatchAttempt(
     if (args.dropIfDeferred) throw new Error("Dropped instead of queued");
     const entry = recordQueuedMessageWait(deps, {
       thread,
+      startedOnBehalfOf: args.startedOnBehalfOf,
       message: queuedMessage,
       waitingOn,
       sendAt,
@@ -732,6 +734,14 @@ async function runDispatchAttempt(
   };
 
   if (!sendNow && hasMessageDispatchHooks()) {
+    const queued = claimed === null ? null : toThreadQueuedMessage(claimed);
+    if (queued !== null && thread.status === "pending") {
+      const start = readPendingThreadStartContext(deps, thread.id);
+      if (start?.queuedMessageId === queued.id && start.startedOnBehalfOf) {
+        queued.initiator = start.startedOnBehalfOf.initiator;
+        queued.senderThreadId = start.startedOnBehalfOf.senderThreadId;
+      }
+    }
     const outcome = await runMessageDispatchHookPass(deps, {
       thread,
       threadResponse: toThreadResponseFromThread(deps, { thread }),
@@ -762,8 +772,7 @@ async function runDispatchAttempt(
       fromComposer:
         args.queuePayload.kind === "inline" &&
         args.queuePayload.fromComposer === true,
-      queuedMessage:
-        claimed === null ? null : toThreadQueuedMessage(claimed),
+      queuedMessage: queued,
       pluginSubmission: args.pluginSubmission,
       continueAfterHooks: continueThroughCoreWaits,
     });

@@ -95,9 +95,20 @@ export class ConnectTunnel {
     this.publish();
   }
 
-  async expose(port: number, host: ShareHost): Promise<ShareListing> {
-    const listing = await this.options.shares.add(port, host);
+  /** The link works at once at the port's own address, and gets its readable name a few seconds later. */
+  async expose(port: number, host: ShareHost, name?: string): Promise<ShareListing> {
+    await this.options.shares.add(port, host);
     this.publish();
+    const listing = await this.options.shares.name(port, host, name);
+    this.publish();
+    return listing;
+  }
+
+  /** For a tapped localhost link: the link the port has now, at once. A name can't contain "--", so that link has none yet
+   *  and gets one meanwhile. One with a name keeps it, or the page just opened would lose its address. */
+  async open(port: number, host: ShareHost): Promise<ShareListing> {
+    const listing = await this.options.shares.add(port, host);
+    if (listing.url.includes("--")) void this.expose(port, host).catch(() => {});
     return listing;
   }
 

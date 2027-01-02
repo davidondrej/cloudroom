@@ -33,7 +33,6 @@ import {
 } from "@cloudroom/domain";
 import type {
   TimelineApprovalWorkRow,
-  TimelineConversationAttachments,
   TimelineConversationRow,
   TimelineConversationTurnRequest,
   TimelineNonOperationSystemRow,
@@ -50,10 +49,8 @@ type TimelineAssistantConversationRow = Extract<
 >;
 import {
   getEventTurnId,
-  parsePromptInput,
   type AcceptedClientRequest,
   type EventMeta,
-  type ParsedPromptInput,
 } from "./events.js";
 import { getProviderModelFallbackData } from "./extractors.js";
 import {
@@ -63,6 +60,8 @@ import {
   messageId,
   OWNERSHIP_CHANGE_VERBS,
   parseAgentMessageEnvelope,
+  parsePromptInput,
+  toAttachments,
 } from "./utils.js";
 
 export const PROVIDER_AUTH_FAILED_TITLE = "Provider authorization failed";
@@ -208,17 +207,6 @@ export function resolveTurnRequestKind(
   if (expected === null) return "message";
   if (accepted !== undefined && accepted.turnId !== expected) return "message";
   return "steer";
-}
-
-function toAttachments(parsed: ParsedPromptInput): TimelineConversationAttachments {
-  return {
-    webImages: parsed.webImages,
-    localImages: parsed.localImages,
-    localFiles: parsed.localFiles,
-    imageUrls: parsed.imageUrls,
-    localImagePaths: parsed.localImagePaths,
-    localFilePaths: parsed.localFilePaths,
-  };
 }
 
 function buildClientUserRow(
@@ -1033,6 +1021,26 @@ export function parseOperationEvent(
           },
         };
       }
+      if (neverStop?.firstFailure) {
+        const { firstFailure, fromProvider, toModel } = neverStop;
+        return {
+          kind: "operation",
+          mode: "plain",
+          row: {
+            ...makeBase("first-failure"),
+            operationKind: "generic",
+            title: `${fromProvider} couldn't answer, so ${toModel} took over`,
+            detail: firstFailure.detail,
+            status: "completed",
+            completedAt: meta.createdAt,
+            firstFailure: {
+              provider: fromProvider,
+              model: toModel,
+              kind: firstFailure.kind,
+            },
+          },
+        };
+      }
       const creditRefund = creditRefundSchema.safeParse(
         event.metadata?.creditRefund,
       ).data;
@@ -1052,8 +1060,8 @@ export function parseOperationEvent(
         };
       }
       // A failed Teleport to Local is the user's only sign the move didn't happen (#3565); its handoff seed stays hidden.
-      // Older versions' crash notice appended the raw error (paths, stderr), so it shows fixed text. The rest is safe
-      // server text and shows as written. Raw details stay in the server log.
+      // Older versions' crash notice appended the raw error (paths, stderr), so it shows fixed text. The rest
+      // shows as written. Raw details stay in the server log.
       const failedTeleportLocal =
         event.operation === THREAD_TELEPORT_LOCAL_OPERATION &&
         event.status === "failed";

@@ -24,6 +24,7 @@ import {
   seedHostSession,
   seedProjectWithSource,
   seedThread,
+  seedThreadRuntimeState,
   seedTurnStarted,
 } from "../helpers/seed.js";
 import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
@@ -420,6 +421,41 @@ describe("thread stop dispatch", () => {
           memory: { usedBytes: 70 * 2 ** 30, totalBytes: 128 * 2 ** 30 },
         },
       ]);
+    });
+  });
+
+  it("reports a memory kill without a daemon turn end only for a delegated child", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, sessionId, thread: parent } = seedActiveThreadStopFixture({
+        harness, status: "idle", value: 9,
+      });
+      const environmentId = environment.id;
+      seedThreadRuntimeState(harness.deps, { environmentId, threadId: parent.id, providerThreadId: "provider-parent" });
+      const childArgs = { environmentId, parentThreadId: parent.id, projectId: parent.projectId, status: "active" } as const;
+      const fork = seedThread(harness.deps, { ...childArgs, originKind: "fork", originPluginId: "side-chat" });
+      const child = seedThread(harness.deps, childArgs);
+      for (const { id: threadId } of [fork, child]) {
+        seedTurnStarted(harness.deps, { environmentId, threadId, turnId: `turn-${threadId}` });
+        const response = await harness.app.request("/internal/session/thread-memory-limit", {
+          method: "POST",
+          headers: internalAuthHeaders(harness),
+          body: JSON.stringify({ sessionId, threadId, usedBytes: 10 * 2 ** 30, totalBytes: 16 * 2 ** 30 }),
+        });
+        expect(response.status).toBe(200);
+        const stop = await waitForQueuedCommand(harness, ({ command }) =>
+          command.type === "thread.stop" && command.threadId === threadId,
+        );
+        await reportQueuedCommandError(harness, stop, { errorCode: "unknown_environment", errorMessage: "Runtime gone" });
+        await waitForStopRpcIdle({ threadId });
+        expect(getThread(harness.db, threadId)?.status).toBe("idle");
+      }
+      const { command } = await waitForQueuedCommand(harness, ({ command }) =>
+        command.type === "turn.submit" && command.threadId === parent.id, 3_500,
+      );
+      const input = command.type === "turn.submit" ? command.input[0] : undefined;
+      const text = input?.type === "text" ? input.text : "";
+      expect(text).toContain(`@thread:${child.id} was interrupted (memory protection: its processes used 10 GB of the computer's 16 GB).`);
+      expect(text).not.toContain(fork.id);
     });
   });
 

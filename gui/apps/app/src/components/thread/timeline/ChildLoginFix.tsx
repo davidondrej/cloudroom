@@ -27,7 +27,7 @@ export function childLoginFailure(cause: string): ChildLoginFailure | null {
  *  and the rest keep their logins where only the user can fix them. */
 function signInFor(providerId: string | undefined, guess: SignIn | null): SignIn | null {
   if (providerId === undefined) return guess;
-  return providerId === "codex" ? "codex" : providerId === "acp-cursor" ? "cursor" : null;
+  return providerId === "codex" ? "codex" : providerId === "acp-cursor" || providerId === "acp-grok" ? "cursor" : null;
 }
 
 const NAMES = { codex: ["Codex", "ChatGPT"], cursor: ["Cursor", "Cursor"] } as const;

@@ -6,6 +6,7 @@ import {
   MEDIUM_REASONING_EFFORT,
   ULTRACODE_REASONING_EFFORT,
   XHIGH_REASONING_EFFORT,
+  experimental_withVersions as withVersions,
   type AvailableModel,
   type ModelReasoningEffort,
 } from "@cloudroom/plugin-sdk/provider-bridge";
@@ -16,7 +17,7 @@ import {
   cloneReasoningEfforts,
   type ClaudeCodeCatalogEntry,
 } from "./model-catalog.js";
-import { aboveOlderClaude, claudeModelLabel } from "./model-catalog-data.js";
+import { claudeModelLabel } from "./model-catalog-data.js";
 
 type EffortProfile = "xhigh" | "sonnet" | "haiku";
 
@@ -243,27 +244,26 @@ interface ClaudeCodeModelsOutput {
 export function buildClaudeCodeModels(
   discoveredModels: readonly ModelInfo[],
 ): ClaudeCodeModelsOutput {
-  const activeModels = CLAUDE_CODE_ACTIVE_CATALOG.map((entry) =>
+  const builtIn = CLAUDE_CODE_ACTIVE_CATALOG.map((entry) =>
     materializeCatalogEntry(entry),
   );
-  const includedIds = new Set(activeModels.map((item) => item.model));
+  const includedIds = new Set(builtIn.map((item) => item.model));
 
-  const orderedDiscovered = [
+  const discovered = [
     ...discoveredModels.filter((item) => item.value !== "default"),
     ...discoveredModels.filter((item) => item.value === "default"),
-  ];
-  for (const item of orderedDiscovered) {
+  ].flatMap((item) => {
     const resolvedId = item.resolvedModel ?? item.value;
-    if (includedIds.has(resolvedId)) continue;
+    if (includedIds.has(resolvedId)) return [];
     includedIds.add(resolvedId);
-    // A version the catalog lacks goes above the older ones of its family (ADR 20261227-223000); others go last.
-    const older = aboveOlderClaude(activeModels, resolvedId);
-    activeModels.splice(
-      older < 0 ? activeModels.length : older,
-      0,
-      materializeDiscoveredEntry(item),
-    );
-  }
+    return [materializeDiscoveredEntry(item)];
+  });
+  // A version the catalog lacks goes above the older ones of its family (ADR 20261227-223000); others go last.
+  const versions = withVersions(builtIn, discovered);
+  const activeModels = [
+    ...versions,
+    ...discovered.filter((item) => !versions.includes(item)),
+  ];
 
   const discoveredIds = new Set<string>();
   const resolvedByAlias = new Map<string, string>();

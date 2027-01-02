@@ -63,6 +63,7 @@ interface CallContext {
   readonly experimental_paths: {
     readonly dataDir: string;
     readonly tempDir: string;
+    readonly privateTempDir: string;
   };
   experimental_emitSignal(signal: string, payload: unknown): Promise<void>;
   experimental_watch(
@@ -120,6 +121,7 @@ interface WorkerArgs {
   readonly generation: string;
   readonly dataDir: string;
   readonly tempDir: string;
+  readonly privateTempDir: string;
   readonly disposeTimeoutMs: number;
 }
 
@@ -150,8 +152,15 @@ function postIpc(payload: object): void {
 }
 
 function parseWorkerArgs(argv: readonly string[]): WorkerArgs {
-  const [artifactPath, pluginId, generation, dataDir, tempDir, timeoutRaw] =
-    argv;
+  const [
+    artifactPath,
+    pluginId,
+    generation,
+    dataDir,
+    tempDir,
+    privateTempDir,
+    timeoutRaw,
+  ] = argv;
   const disposeTimeoutMs =
     timeoutRaw === undefined ? DEFAULT_DISPOSE_GRACE_MS : Number(timeoutRaw);
   if (
@@ -163,6 +172,8 @@ function parseWorkerArgs(argv: readonly string[]): WorkerArgs {
     !isAbsolute(dataDir) ||
     tempDir === undefined ||
     !isAbsolute(tempDir) ||
+    privateTempDir === undefined ||
+    !isAbsolute(privateTempDir) ||
     !Number.isSafeInteger(disposeTimeoutMs) ||
     disposeTimeoutMs <= 0
   ) {
@@ -174,6 +185,7 @@ function parseWorkerArgs(argv: readonly string[]): WorkerArgs {
     generation,
     dataDir,
     tempDir,
+    privateTempDir,
     disposeTimeoutMs,
   };
 }
@@ -597,6 +609,7 @@ class HostWorkerRuntime {
       experimental_paths: {
         dataDir: this.args.dataDir,
         tempDir: this.args.tempDir,
+        privateTempDir: this.args.privateTempDir,
       },
       experimental_emitSignal: async (signalName, payload) => {
         const signalSpec = args.entry.experimental_signals?.[signalName];

@@ -2,8 +2,10 @@ import { useEffect, useRef, useState } from "react";
 import type { SyntheticEvent } from "react";
 import {
   experimental_useSidebarThreadIds,
+  experimental_useSidebarThreads,
   useRoomNavigate,
 } from "@cloudroom/plugin-sdk/app";
+import { toast } from "sonner";
 import {
   HoverCard,
   HoverCardContent,
@@ -11,12 +13,15 @@ import {
 } from "@cloudroom/shared-ui/hover-card";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cloudLoginProvider, type CloudLoginProvider } from "@cloudroom/domain/cloud-login";
+import { fixTitle, QUIET_AFTER_MS } from "./lib/paused";
 import type { PausedLoop } from "./src/paused";
 
 const POLL_MS = 60_000;
 const LOOPS_CHANGED = "cloudroom:loops-changed";
+/** The label's own list turned a loop on or off: an open Loops page reloads. */
+export const LABEL_CHANGED = "cloudroom:label-loops-changed";
 
-/** A loop was turned on, off, or deleted here: the label reloads now, not within a minute. */
+/** A loop changed on the Loops page, or it read a newer list: the label reloads now, not within a minute. */
 export const loopsChanged = () => window.dispatchEvent(new Event(LOOPS_CHANGED));
 
 // The app's one Reconnect for an agent Cloud refused (gui/apps/app/src/lib/cloud-reconnect.ts), over window events.
@@ -62,15 +67,15 @@ export function useCloudLoginFixed(then: () => void, delay = 5_000): void {
 }
 
 /** Runs `then` when the app's pop-up after buying a plan saw the new plan or turned Cloud loops on
- *  (gui/apps/app/src/components/PlanLoops.tsx): an open Loops page then shows them without a reload. */
-export function usePlanLoopsChanged(then: () => void): void {
+ *  (gui/apps/app/src/components/PlanLoops.tsx), or on LABEL_CHANGED: an open Loops page then shows them without a reload. */
+export function usePlanLoopsChanged(then: () => void, event = "cloudroom:plan-loops-changed"): void {
   const latest = useRef(then);
   latest.current = then;
   useEffect(() => {
     const changed = () => latest.current();
-    window.addEventListener("cloudroom:plan-loops-changed", changed);
-    return () => window.removeEventListener("cloudroom:plan-loops-changed", changed);
-  }, []);
+    window.addEventListener(event, changed);
+    return () => window.removeEventListener(event, changed);
+  }, [event]);
 }
 
 async function rpc(method: string, input: unknown = null): Promise<unknown> {
@@ -93,13 +98,26 @@ async function rpc(method: string, input: unknown = null): Promise<unknown> {
   return body.result;
 }
 
-const resume = (loop: PausedLoop) =>
+/** Resume runs a paused loop at once, and rejects with why when it failed again. */
+const setOn = (loop: PausedLoop, enabled: boolean) =>
   loop.kind === "local"
-    ? rpc("automations_resume", {
+    ? rpc(enabled ? "automations_resume" : "automations_pause", {
         projectId: loop.projectId,
         automationId: loop.id,
       })
-    : rpc("cloud_automations", { action: "update", id: loop.id, enabled: true });
+    : rpc("cloud_automations", { action: "update", id: loop.id, enabled });
+
+/** The open thread this loop's Fix button started in the last week, if any: still at it, or done and waiting for the user. */
+export function useFixThread(name: string): { working: boolean; label: string; open: () => void } | null {
+  const navigate = useRoomNavigate();
+  const title = fixTitle(name);
+  const [thread] = experimental_useSidebarThreads()
+    .threads.filter((each) => each.title === title && Date.now() - each.createdAt < QUIET_AFTER_MS)
+    .sort((a, b) => b.createdAt - a.createdAt);
+  if (!thread) return null;
+  const working = !["idle", "error"].includes(thread.status) && !thread.hasPendingInteraction;
+  return { working, label: working ? "Fixing…" : "Needs your answer", open: () => navigate.toThread(thread.id) };
+}
 
 const stop = (event: SyntheticEvent) => event.stopPropagation();
 
@@ -120,7 +138,10 @@ export const loginOf = (loop: Pick<PausedLoop, "kind" | "reason">) =>
 export function PausedLoopsLabel() {
   const navigate = useRoomNavigate();
   const [loops, setLoops] = useState<PausedLoop[]>([]);
+  // Each loop's Resume ("trying", "resumed") or Turn off ("stopping", "off") by key, or why it failed.
   const [done, setDone] = useState<Record<string, string>>({});
+  // Changes under way. A list read meanwhile is not shown: a loop leaves only once it works or is off.
+  const trying = useRef(0);
   const [offset, setOffset] = useState(14);
   const label = useRef<HTMLSpanElement>(null);
   // Only the newest answer counts: one that started before a Resume may arrive after it. Icons count separately, so
@@ -149,7 +170,7 @@ export function PausedLoopsLabel() {
           loops?: PausedLoop[];
           threads: Record<string, string>;
         };
-        if (read.loops && request === latest.current) setLoops(read.loops);
+        if (read.loops && request === latest.current && !trying.current) setLoops(read.loops);
         if (icons === latestIcons.current) sendLoopThreads(id, read.threads);
       },
       () => {},
@@ -179,24 +200,40 @@ export function PausedLoopsLabel() {
     load(false, true);
   }, [shown]);
   useCloudLoginFixed(() => load(true));
-  const run = (list: PausedLoop[]) => {
+  const change = (list: PausedLoop[], enabled: boolean) => {
     for (const loop of list) {
-      setDone((d) => ({ ...d, [loop.key]: "resuming" }));
-      resume(loop).then(
-        () => setDone((d) => ({ ...d, [loop.key]: "resumed" })),
-        (error: Error) => setDone((d) => ({ ...d, [loop.key]: error.message })),
-      );
+      const set = (state: string) => setDone((d) => ({ ...d, [loop.key]: state }));
+      trying.current += 1;
+      set(enabled ? "trying" : "stopping");
+      setOn(loop, enabled)
+        .then(
+          () => set(enabled ? "resumed" : "off"),
+          (error: Error) => {
+            set(error.message);
+            toast.error(error.message);
+          },
+        )
+        .finally(() => {
+          trying.current -= 1;
+          if (trying.current) return;
+          load();
+          window.dispatchEvent(new Event(LABEL_CHANGED));
+        });
     }
-    window.setTimeout(load, 1500);
   };
-  const paused = loops.filter((loop) => done[loop.key] !== "resumed");
+  const gone = (loop: PausedLoop) => done[loop.key] === "resumed" || done[loop.key] === "off";
+  const paused = loops.filter((loop) => !gone(loop));
   if (!loops.length) return null;
   const count = paused.length;
+  const held = paused.filter((loop) => loop.billing).length;
+  // Reconnect fixes a refused login and billing a plan limit, not Resume.
+  const resumable = paused.filter((loop) => !loginOf(loop) && !loop.billing);
   return (
     <HoverCard
       openDelay={150}
       closeDelay={200}
       onOpenChange={(open) => {
+        if (open) load(true);
         const row = label.current?.closest("[data-sidebar-navigation-item]");
         if (open && row && label.current)
           setOffset(row.getBoundingClientRect().right - label.current.getBoundingClientRect().right + 14);
@@ -209,7 +246,7 @@ export function PausedLoopsLabel() {
           className="inline-flex shrink-0 items-center gap-1.5 text-xs font-medium text-destructive-text"
         >
           <span className="size-1.5 rounded-full bg-destructive" />
-          {count ? `${count} paused` : "Resumed"}
+          {count ? `${count} paused` : loops.some((loop) => done[loop.key] === "resumed") ? "Resumed" : "Turned off"}
         </span>
       </HoverCardTrigger>
       <HoverCardContent
@@ -217,39 +254,21 @@ export function PausedLoopsLabel() {
         align="start"
         sideOffset={offset}
         alignOffset={-10}
-        className="w-[304px] rounded-xl border-foreground/15 p-1.5 shadow-2xl"
+        className="max-h-96 w-[340px] overflow-y-auto rounded-xl border-foreground/15 p-1.5 shadow-2xl"
         onClick={stop}
         onPointerDown={stop}
       >
         <div className="flex items-center gap-1.5 px-2 pb-2 pt-1.5 text-xs font-medium text-warning-text">
           <Icon name="Pause" className="size-3 fill-current" aria-hidden />
-          {count} loop{count === 1 ? "" : "s"} paused after failed runs
+          {count} loop{count === 1 ? "" : "s"} paused{held === 0 ? " after failed runs" : held === count ? " by your plan's limit" : ""}
         </div>
         {loops.map((loop) => (
-          <div
+          <PausedRow
             key={loop.key}
-            className={`flex items-center gap-2 overflow-hidden rounded-md pl-2 pr-1.5 text-[13px] transition-all duration-300 ${done[loop.key] === "resumed" ? "h-0 opacity-0" : "h-[30px]"}`}
-          >
-            <span className="min-w-0 flex-1 truncate" title={loop.reason}>
-              {loop.name}
-            </span>
-            {loginOf(loop) ? (
-              <ReconnectButton provider={loginOf(loop)!} reason={loop.reason} />
-            ) : done[loop.key] === "resumed" ? (
-              <span className="text-xs font-medium text-primary">Resumed</span>
-            ) : (
-              <button
-                type="button"
-                disabled={done[loop.key] === "resuming"}
-                title={done[loop.key] && done[loop.key] !== "resuming" ? done[loop.key] : undefined}
-                onClick={() => run([loop])}
-                className="flex h-[22px] shrink-0 items-center gap-1.5 rounded-md border border-foreground/15 px-2 text-xs font-medium text-primary hover:border-foreground/40 hover:bg-primary/15 disabled:opacity-50"
-              >
-                <Icon name="Play" className="size-2.5 fill-current" aria-hidden />
-                {done[loop.key] && done[loop.key] !== "resuming" ? "Retry" : "Resume"}
-              </button>
-            )}
-          </div>
+            loop={loop}
+            state={done[loop.key]}
+            onChange={(enabled) => change([loop], enabled)}
+          />
         ))}
         <div className="mt-1.5 flex items-center justify-between border-t border-foreground/10 px-2 pb-1 pt-2 text-xs">
           <button
@@ -259,10 +278,10 @@ export function PausedLoopsLabel() {
           >
             Open Loops
           </button>
-          {paused.filter((loop) => !loginOf(loop)).length > 1 && (
+          {resumable.length > 1 && (
             <button
               type="button"
-              onClick={() => run(paused.filter((loop) => done[loop.key] !== "resuming" && !loginOf(loop)))}
+              onClick={() => change(resumable.filter((loop) => done[loop.key] !== "trying"), true)}
               className="flex items-center gap-1.5 font-semibold text-primary hover:underline"
             >
               <Icon name="Play" className="size-2.5 fill-current" aria-hidden />
@@ -272,6 +291,62 @@ export function PausedLoopsLabel() {
         </div>
       </HoverCardContent>
     </HoverCard>
+  );
+}
+
+const ROW_BUTTON =
+  "flex h-[22px] shrink-0 items-center gap-1.5 rounded-md border border-foreground/15 px-2 text-xs font-medium hover:border-foreground/40 hover:bg-primary/15 disabled:opacity-50";
+
+/** One paused loop in the label's list: Turn off, and the one button that moves it on. */
+function PausedRow({ loop, state, onChange }: { loop: PausedLoop; state: string | undefined; onChange: (enabled: boolean) => void }) {
+  const navigate = useRoomNavigate();
+  const fix = useFixThread(loop.name);
+  const busy = state === "trying" || state === "stopping", gone = state === "resumed" || state === "off";
+  const error = busy || gone ? undefined : state;
+  return (
+    <div
+      className={`flex items-center gap-2 overflow-hidden rounded-md pl-2 pr-1.5 text-[13px] transition-all duration-300 ${gone ? "h-0 opacity-0" : "h-[30px]"}`}
+    >
+      <span className="min-w-0 flex-1 truncate" title={loop.reason}>
+        {loop.name}
+      </span>
+      <button
+        type="button"
+        disabled={busy || gone}
+        onClick={() => onChange(false)}
+        className="shrink-0 text-xs text-muted-foreground hover:text-foreground disabled:opacity-50"
+      >
+        Turn off
+      </button>
+      {loginOf(loop) ? (
+        <ReconnectButton provider={loginOf(loop)!} reason={loop.reason} />
+      ) : loop.billing ? (
+        "cloudroomNative" in window ? null : (
+          <button
+            type="button"
+            onClick={() => navigate.openUrl("https://www.cloudroom.dev/billing?from=loops")}
+            className={`${ROW_BUTTON} text-primary`}
+          >
+            {loop.billing}
+          </button>
+        )
+      ) : fix ? (
+        <button type="button" onClick={fix.open} className={`${ROW_BUTTON} ${fix.working ? "text-muted-foreground" : "text-primary"}`}>
+          {fix.label}
+        </button>
+      ) : (
+        <button
+          type="button"
+          disabled={busy || gone}
+          title={error}
+          onClick={() => onChange(true)}
+          className={`${ROW_BUTTON} text-primary`}
+        >
+          <Icon name="Play" className="size-2.5 fill-current" aria-hidden />
+          {state === "trying" ? "Trying…" : state === "resumed" ? "Resumed" : error ? "Retry" : "Resume"}
+        </button>
+      )}
+    </div>
   );
 }
 

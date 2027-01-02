@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type RefObject } from "react";
-import type { PromptInput, PromptTextMention, ThreadQueuedMessage } from "@cloudroom/domain";
+import { waitsForOtherAgents, type PromptInput, type PromptTextMention, type ThreadQueuedMessage } from "@cloudroom/domain";
 import type { SendQueuedMessageMode } from "@cloudroom/server-contract";
 import { promptDraftToInput, queuedInputToDraft, type PromptDraftAttachment, type PromptDraftState } from "@cloudroom/client-core";
 import type { AttachmentFailure } from "@/components/promptbox/PromptBoxInternal";
@@ -21,6 +21,7 @@ import type { QueuedMessageReorderRequest } from "@/lib/composer/queue";
 import { getUploadErrorMessage, isNetworkTransportError, showMutationErrorToast } from "@/lib/display/errors";
 import { RoomHttpError } from "@/lib/net/sdk";
 import { dropFailedUploads } from "@/lib/stored-uploads";
+import { trackThreadSend } from "./thread-chat-session";
 
 export interface InlineComposerDraftSession {
   editSessionId: number;
@@ -307,11 +308,12 @@ export function useInlineQueuedMessageEditing({
     if (rawState !== null && activeEdit === null) dismissInlineQueuedMessageEditor();
   }, [activeEdit, dismissInlineQueuedMessageEditor, rawState]);
 
-  // The queue to show. A Cloud message that may have run while this app was away stays out until the app knows,
-  // unless it's being edited: hiding it would close the editor and lose the text.
+  // The queue to show, without agents' reports that aren't sent yet. A Cloud message that may have run while this app
+  // was away also stays out until the app knows, unless it's being edited: hiding it would close the editor and lose
+  // the text.
   const editingId = activeEdit?.queuedMessageId;
   const shownQueuedMessages = useMemo(
-    () => queuedMessages.filter((row) => !row.mayHaveRun || row.id === editingId),
+    () => queuedMessages.filter((row) => !waitsForOtherAgents(row) && (!row.mayHaveRun || row.id === editingId)),
     [editingId, queuedMessages],
   );
 
@@ -370,6 +372,7 @@ export function useQueuedMessageActions({
   inlineEditingQueuedMessage,
   dismissInlineQueuedMessageEditor,
   activeComposerDraftInput,
+  stopMutate,
 }: {
   threadId: string;
   queuedMessages: readonly ThreadQueuedMessage[];
@@ -379,6 +382,7 @@ export function useQueuedMessageActions({
   inlineEditingQueuedMessage: InlineQueuedMessageEditState | null;
   dismissInlineQueuedMessageEditor: () => void;
   activeComposerDraftInput: PromptInput[];
+  stopMutate?: (threadId: string) => void;
 }) {
   const updateMutation = useUpdateThreadQueuedMessage();
   const sendMutation = useSendThreadQueuedMessage();
@@ -404,7 +408,8 @@ export function useQueuedMessageActions({
 
       setBusyRow({ id: messageId, action: "send" });
       try {
-        const res = await sendMutation.mutateAsync({ id: threadId, mode, queuedMessageId: messageId });
+        const sendPromise = sendMutation.mutateAsync({ id: threadId, mode, queuedMessageId: messageId });
+        const res = await (stopMutate ? trackThreadSend(threadId, sendPromise, stopMutate) : sendPromise);
         onSendSuccess?.();
         if (mode === "steer" || res?.delivery === "queued" || sendProcessingPersistence === "clear-on-settle") {
           clearIfMatching(messageId);
@@ -418,7 +423,7 @@ export function useQueuedMessageActions({
         clearIfMatching(messageId);
       }
     },
-    [onSendSuccess, sendMutation, sendProcessingPersistence, threadId],
+    [onSendSuccess, sendMutation, sendProcessingPersistence, stopMutate, threadId],
   );
 
   const handleSaveInlineQueuedMessage = useCallback(async () => {

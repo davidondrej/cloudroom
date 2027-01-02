@@ -1,5 +1,5 @@
 // Runway (docs/scopes/swarm.md): seven lights turn on along the chat box when `/swarm` is in the draft,
-// then stay still while the lead plans. They take off when its first agent starts, and each agent's pill lights up.
+// then stay still while the lead plans. They take off when its first agent starts, and the chat's agents line lights up.
 import { useEffect, useRef, useState, type CSSProperties } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -43,23 +43,25 @@ const planning = new Map<string, number>();
 /** When a new thread's swarm was sent. The thread's own page, opening next, keeps the lights on. */
 let fresh = 0;
 
-/** For three minutes, each agent pill that appears in this thread lights up once. */
+/** The agents line lights up once as it appears in this thread. */
 function glow(threadId: string) {
   const style = document.head.appendChild(document.createElement("style"));
-  style.textContent = `@keyframes swarm-pill { from { box-shadow: 0 0 0 1px var(--primary), 0 0 16px var(--primary); } }
-main:has(form[data-composer-thread="${threadId}"]) [data-subagent-bar] > div:first-child > a { animation: swarm-pill .9s ease-out; }`;
+  style.textContent = `@keyframes swarm-line { from { box-shadow: 0 0 0 1px var(--primary), 0 0 16px var(--primary); } }
+main:has(form[data-composer-thread="${threadId}"]) [data-subagent-line] { animation: swarm-line .9s ease-out; }`;
   setTimeout(() => style.remove(), 180_000);
 }
 
-/** The first agent started: the lights leave the chat box for the agent bar. */
+/** The first agent started: the lights leave the chat box for the agents line above it. */
 function launch(box: HTMLElement, threadId: string) {
   if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
   const from = box.getBoundingClientRect();
-  const pane = (box.closest("[data-split-pane-id], main") ?? document.body).getBoundingClientRect();
+  const line = (box.closest("[data-split-pane-id], main") ?? document.body)
+    .querySelector("[data-subagent-line]")
+    ?.getBoundingClientRect();
   for (let i = 0; i < N; i++) {
     const x = from.left + (from.width * (i + 0.5)) / N;
-    const dx = pane.left + 60 + i * 88 - x;
-    const dy = pane.top + 70 - from.top;
+    const dx = (line?.left ?? from.left) + 20 + i * 24 - x;
+    const dy = (line?.top ?? from.top - 50) + 14 - from.top;
     const turn = `rotate(${Math.atan2(dy, dx)}rad)`;
     const light = document.body.appendChild(document.createElement("i"));
     light.style.cssText = `${LIGHT} left: ${x}px; top: ${from.top}px;`;

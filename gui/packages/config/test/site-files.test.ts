@@ -1,12 +1,12 @@
 // A site's upload runs outside every sandbox, from a folder sandboxed agents can write (docs/scopes/security.md). Only
 // files no link leads to go up, and each upload sends the file that was listed, from one checked handle.
 import { execFileSync } from "node:child_process";
-import { linkSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, linkSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Writable } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { listSiteFiles, openNamedFile, uploadAll, uploadToR2 } from "../src/site-files.js";
+import { listSiteFiles, openNamedFile, tarListedFiles, uploadAll, uploadToR2, type ListedFile } from "../src/site-files.js";
 
 /** What reached "R2": each try's headers and body. A body that doesn't match its content-length is refused, as R2 does.
  *  `resets` drops that many next tries at their first chunk, as a lost connection does. */
@@ -153,6 +153,52 @@ describe("uploadAll", () => {
     const files = await listSiteFiles(root, "dist");
     writeFileSync(join(root, "dist", "index.html"), "<h1>hi</h1> and more");
     await expect(upload(files)).rejects.toThrow("changed after it was listed");
+  });
+});
+
+describe("tarListedFiles", () => {
+  const pack = async (files: ListedFile[], chunks: Buffer[] = []) => {
+    for await (const chunk of tarListedFiles(files)) chunks.push(chunk);
+    return Buffer.concat(chunks);
+  };
+
+  it.skipIf(!POSIX)("packs each listed file with its name, mode and bytes, for tar to unpack", async () => {
+    const long = `${"l".repeat(120)}/über-日本-${"f".repeat(100)}.txt`;
+    mkdirSync(join(root, "dist", "l".repeat(120)));
+    writeFileSync(join(root, "dist", long), "long");
+    writeFileSync(join(root, "dist", "empty.txt"), "");
+    writeFileSync(join(root, "dist", "run.sh"), "#!/bin/sh\n");
+    chmodSync(join(root, "dist", "run.sh"), 0o755);
+    const out = join(home, "out");
+    mkdirSync(out);
+    execFileSync("tar", ["-xf", "-", "-C", out], { input: await pack(await listSiteFiles(root, "dist")) });
+    expect(readFileSync(join(out, long), "utf8")).toBe("long");
+    expect(readFileSync(join(out, "assets", "app.js"))).toEqual(readFileSync(join(root, "dist", "assets", "app.js")));
+    expect(statSync(join(out, "empty.txt")).size).toBe(0);
+    expect(statSync(join(out, "run.sh")).mode & 0o100).toBe(0o100);
+  });
+
+  it.skipIf(!POSIX)("packs a file at the size it has when opened, and fails clearly when it gets shorter while read", async () => {
+    const log = join(root, "dist", "app.log"), out = join(home, "out");
+    writeFileSync(log, "a".repeat(200_000));
+    const files = (await listSiteFiles(root, "dist")).filter((file) => file.rel === "app.log");
+    appendFileSync(log, "grown");
+    mkdirSync(out);
+    execFileSync("tar", ["-xf", "-", "-C", out], { input: await pack(files) });
+    expect(readFileSync(join(out, "app.log"), "utf8").endsWith("grown")).toBe(true);
+    // The pack reads on demand: after the first 64 KiB of the file, it is cut short.
+    let read = 0;
+    await expect((async () => { for await (const _ of tarListedFiles(files)) if (++read === 3) truncateSync(log, 10); })()).rejects.toThrow("app.log got shorter while it was packed");
+  });
+
+  it.skipIf(!POSIX)("fails on a folder swapped for a link after the listing, and never packs what it leads to", async () => {
+    const files = await listSiteFiles(root, "dist"), chunks: Buffer[] = [];
+    mkdirSync(join(home, "private", "assets"));
+    renameSync(secret, join(home, "private", "assets", "app.js"));
+    renameSync(join(root, "dist", "assets"), join(root, "dist", "old"));
+    symlinkSync(join(home, "private", "assets"), join(root, "dist", "assets"));
+    await expect(pack(files, chunks)).rejects.toThrow("changed after it was listed");
+    expect(Buffer.concat(chunks).toString()).not.toContain(SECRET);
   });
 });
 

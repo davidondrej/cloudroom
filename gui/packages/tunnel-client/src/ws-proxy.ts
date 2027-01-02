@@ -1,5 +1,6 @@
 import { WebSocket as NodeWebSocket, type RawData } from "ws";
 import type { Frame } from "@cloudroom/tunnel-contract";
+import { firstError, lookupLocalhost } from "./http-proxy.js";
 import type { TunnelClientLogger } from "./logger.js";
 
 type WsDataFrame = Extract<Frame, { type: "ws-data" }>;
@@ -110,6 +111,7 @@ export class WsStreamProxy {
     try {
       return new NodeWebSocket(args.url.toString(), args.protocols, {
         headers: args.headers,
+        lookup: lookupLocalhost,
       });
     } catch (error) {
       this.hooks.send({
@@ -170,7 +172,7 @@ export class WsStreamProxy {
     });
     stream.socket.on("error", (error: Error) => {
       this.hooks.log.warn(
-        `origin ws error on ${stream.path}: ${error.message}`,
+        `origin ws error on ${stream.path}: ${firstError(error).message}`,
       );
     });
   }

@@ -442,6 +442,52 @@ describe("installServerRegistrySkill", () => {
     }
   });
 
+  it.each(["EINVAL", "ENOENT", null])("installs on Windows with npx.cmd spawn error %s (#5970)", async (code) => {
+    const dataDir = await mkdtemp(join(tmpdir(), "bb-registry-win-"));
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    try {
+      Object.defineProperty(process, "platform", { value: "win32" });
+      vi.stubEnv("PATH", dataDir);
+      stubDownloadedSkill("find-skills");
+      if (code) {
+        spawnMock.mockImplementationOnce(() => {
+          throw Object.assign(new Error(`spawn ${code}`), { code });
+        }).mockImplementationOnce((command, args, { cwd, env }) => {
+          expect(command).toBe(process.execPath);
+          expect(basename(args[0])).toBe("npm-cli.js");
+          expect(args).toContain("skills@1.5.19");
+          expect(args).toContain("--ignore-scripts");
+          expect(env.ELECTRON_RUN_AS_NODE).toBe("1");
+          const dir = join(cwd, "node_modules", "skills");
+          mkdirSync(dir, { recursive: true });
+          writeFileSync(join(dir, "package.json"), '{"bin":{"skills":"cli.js"}}');
+          const child = new EventEmitter();
+          queueMicrotask(() => child.emit("close", 0));
+          return child;
+        });
+      }
+      const result = await installServerRegistrySkill({
+        dataDir,
+        userSkillsRootPath: join(dataDir, "skills"),
+        packageRef: "vercel-labs/skills",
+        registrySkillId: "github.com/vercel-labs/skills/find-skills",
+        skillId: "find-skills",
+      });
+      expect(await readFile(result.filePath, "utf8")).toContain("Test skill.");
+      expect(spawnMock).toHaveBeenCalledTimes(code ? 3 : 1);
+      const [command, args, { cwd }] = spawnMock.mock.calls.at(-1)!;
+      expect(command).toBe(code ? process.execPath : "npx.cmd");
+      if (code) expect(args[0]).toBe(join(cwd, "node_modules", "skills", "cli.js"));
+      expect(args.slice(-8)).toEqual([
+        "add", "vercel-labs/skills", "--agent", "universal", "--skill", "find-skills", "--copy", "--yes",
+      ]);
+      expect(await readdir(dirname(cwd))).toEqual([]);
+    } finally {
+      Object.defineProperty(process, "platform", platform);
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it("says Node.js with npm is needed when npx is not on PATH (#2160)", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "bb-registry-no-npx-test-"));
     try {

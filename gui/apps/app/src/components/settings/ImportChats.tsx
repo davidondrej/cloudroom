@@ -22,11 +22,12 @@ const APPS = [
   ["acp-antigravity", "Antigravity"],
   ["acp-opencode", "OpenCode"],
   ["acp-cursor", "Cursor"],
+  ["acp-grok", "Grok Build"],
   ["acp-hermes-agent", "Hermes"],
   ["t3code", "T3 Code"],
   ["conductor", "Conductor"],
 ] as const;
-const TEXT_ONLY_APPS = new Set<Harness>(["acp-hermes-agent", "acp-antigravity", "acp-cursor"]);
+const TEXT_ONLY_APPS = new Set<Harness>(["acp-hermes-agent", "acp-antigravity", "acp-cursor", "acp-grok"]);
 export const RANGES = [["last 7 days", 7], ["last 30 days", 30], ["all time", null]] as const;
 export const PALETTE = {
   "--ic-ink": "var(--ob-ink, var(--foreground))",

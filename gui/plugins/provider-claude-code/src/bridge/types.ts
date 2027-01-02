@@ -16,6 +16,7 @@ import type {
 import type { SdkSessionOptions } from "./sdk-session.js";
 import type { ClaudeSessionLifecycle } from "./session-lifecycle.js";
 import type { BuildSessionOptionsArgs } from "./session-options.js";
+import type { UnsavedClaudeSession } from "./unsaved-sessions.js";
 
 export interface BridgeEventNotification {
   id?: string | number;
@@ -83,6 +84,8 @@ export interface ThreadAttachment {
   sessionOptions: SdkSessionOptions;
   settingsSignature: string;
   threadIdRef: ThreadIdRef;
+  /** A session Cloudroom started fresh that Claude hasn't saved yet (#568). */
+  unsavedSession?: UnsavedClaudeSession;
 }
 
 export type CanonicalTurnStartParams = z.infer<

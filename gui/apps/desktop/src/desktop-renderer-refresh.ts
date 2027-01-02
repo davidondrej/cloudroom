@@ -73,7 +73,7 @@ export function createRendererAutoRefresh(args: {
   };
 
   const arm = (entry: TrackedWindow, reason: Reason, minAgeMs: number, now: number) => {
-    if (entry.loaded && !entry.armed && now - entry.loadedAt >= minAgeMs) {
+    if (entry.loaded && (!entry.armed || reason === "freezes") && now - entry.loadedAt >= minAgeMs) {
       entry.armed = reason;
     }
   };
@@ -172,6 +172,7 @@ export function createRendererAutoRefresh(args: {
           // on Windows/Linux where memory pressure leads to OOM crashes; macOS still recovers via freezes.
           if (platform !== "darwin") {
             entry.highRamSamples = ramMb > RAM_MB ? entry.highRamSamples + 1 : 0;
+            if (ramMb <= RAM_MB && entry.armed === "ram") entry.armed = null;
           }
         }
         if (entry.highRamSamples >= RAM_SAMPLES) arm(entry, "ram", HEALTH_COOLDOWN_MS, now);

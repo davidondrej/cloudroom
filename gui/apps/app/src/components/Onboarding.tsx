@@ -788,6 +788,7 @@ function AgentStep({ progress, onDone, onPickExtra, stamped, left, choices, setC
         )}
       </div>
       <MoreAgents agents={macAgents.data ?? []} picked={agents.other} pick={pick} />
+      <p className="mt-4 text-[12.5px] text-(--ob-muted)">If an agent can't answer your first message, DeepSeek does, via Cloudroom. Change it in Settings.</p>
       {offline && <CloudOffline />}
       {/* Hidden until an agent connects, so the choices don't distract from Connect. */}
       {showingChoices && (ask.mac || ask.logins) && (

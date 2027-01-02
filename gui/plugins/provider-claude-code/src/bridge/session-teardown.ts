@@ -245,7 +245,11 @@ export function replaceThreadSession(
   const replacement = reg.createSession(args.attachment);
   args.attachment.residentSession = replacement;
   reg.startResidentSession(args.attachment, args.providerThreadId);
-  reg.sendThreadIdentity(args.threadId, args.providerThreadId);
+  // A session Claude never saved restarts under a new ID (#568).
+  reg.sendThreadIdentity(
+    args.threadId,
+    args.attachment.providerThreadId ?? args.providerThreadId,
+  );
   reg.sendSessionReset(args.threadId);
   return replacement;
 }

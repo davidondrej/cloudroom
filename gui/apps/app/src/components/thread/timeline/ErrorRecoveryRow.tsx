@@ -372,6 +372,7 @@ export function useFallbackSwitch(threadId: string, active: boolean) {
         id: threadId,
         providerId: agent.providerId,
         model: agent.model,
+        permissionMode: agent.permissionMode,
         ...(isCloud ? { reasoningLevel: agent.reasoningLevel } : {}),
         resend: true,
       },

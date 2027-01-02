@@ -18,7 +18,7 @@ import {
 import { chmod, mkdir, readFile, readdir, realpath, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { BlockList, connect, isIP } from "node:net";
 import { homedir, networkInterfaces, totalmem } from "node:os";
-import { delimiter, dirname, join, resolve, sep } from "node:path";
+import { delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { promisify } from "node:util";
@@ -543,6 +543,12 @@ function findOnPath(command: string, env: NodeJS.ProcessEnv = process.env): stri
         ? ["/usr/local/bin", join(homedir(), ".local/bin")]
         : [];
   const dirs = [...rawPath.split(delimiter), ...extraDirs];
+  if (process.platform === "win32" && command === "ollama") {
+    const local = env.LOCALAPPDATA?.trim();
+    const programs = env.ProgramFiles?.trim();
+    if (local && isAbsolute(local)) dirs.push(join(local, "Programs", "Ollama"));
+    if (programs && isAbsolute(programs)) dirs.push(join(programs, "Ollama"));
+  }
   const exts =
     process.platform === "win32"
       ? (env.PATHEXT ?? ".EXE;.CMD;.BAT").split(";").filter(Boolean)
@@ -1386,6 +1392,10 @@ let remoteOllama: {
   inFlight: Promise<DetectedLocalModel[] | null> | null;
 } | null = null;
 
+// Keep only the last local scan's model details. Loaded context still comes from /api/ps.
+let localOllamaScan = 0;
+let localOllamaDetails = new Map<string, { caps: string[]; trainedCtx: number | undefined; numCtx: number }>();
+
 async function probeOllama(
   timeoutMs: number,
   unusable: UnusableLocalRecord = { models: {}, lmStudioFormats: {} },
@@ -1408,6 +1418,7 @@ async function probeOllama(
         origin,
         REMOTE_OLLAMA_TIMEOUT_MS,
         unusable,
+        null,
         deadline,
         previous,
       )
@@ -1428,7 +1439,7 @@ async function probeOllama(
     );
     return { running: listed !== null, baseUrl, models };
   }
-  const listed = await listOllamaModels(origin, timeoutMs, unusable);
+  const listed = await listOllamaModels(origin, timeoutMs, unusable, ++localOllamaScan);
   if (listed) return { running: true, baseUrl, models: listed };
   const models: DetectedLocalModel[] = [];
   if (canStartOllama()) {
@@ -1458,12 +1469,13 @@ async function listOllamaModels(
   origin: string,
   timeoutMs: number,
   unusable: UnusableLocalRecord,
+  localScan: number | null,
   signal?: AbortSignal,
   previous: readonly DetectedLocalModel[] = [],
 ): Promise<DetectedLocalModel[] | null> {
   const baseUrl = `${origin}/v1`;
   const [tags, ps] = await Promise.all([
-    fetchJson<{ models?: Array<{ name?: string; model?: string }> }>(
+    fetchJson<{ models?: Array<{ name?: string; model?: string; digest?: string; modified_at?: string }> }>(
       `${origin}/api/tags`,
       {
         timeoutMs,
@@ -1479,10 +1491,14 @@ async function listOllamaModels(
     }>(`${origin}/api/ps`, { timeoutMs, ...(signal ? { signal } : {}) }),
   ]);
   if (!tags || !Array.isArray(tags.models)) return null;
-  const names = tags.models
-    .map((m) => (typeof m.name === "string" ? m.name : typeof m.model === "string" ? m.model : ""))
+  const models = tags.models
+    .map((m) => ({
+      name: typeof m.name === "string" ? m.name : typeof m.model === "string" ? m.model : "",
+      digest: m.digest,
+      modified: m.modified_at,
+    }))
     .filter(
-      (name) =>
+      ({ name }) =>
         name.length > 0 &&
         !isEmbeddingModelName(name) &&
         !unusable.models[unusableModelKey("ollama", name)],
@@ -1498,9 +1514,14 @@ async function listOllamaModels(
   }
   const defaultOllamaCap = defaultOllamaContextWindow();
 
+  const next: typeof localOllamaDetails = new Map();
   const inspected = await Promise.all(
-    names.map(async (name): Promise<DetectedLocalModel | null> => {
-      const info = await fetchJson<{
+    models.map(async ({ name, digest, modified }): Promise<DetectedLocalModel | null> => {
+      const key = localScan !== null && typeof digest === "string" && digest
+        ? JSON.stringify([origin, name, digest, modified])
+        : null;
+      const cached = key ? localOllamaDetails.get(key) : undefined;
+      const info = cached ? null : await fetchJson<{
         capabilities?: string[];
         model_info?: Record<string, unknown>;
         parameters?: string;
@@ -1510,16 +1531,18 @@ async function listOllamaModels(
         timeoutMs: Math.max(timeoutMs, 450),
         ...(signal ? { signal } : {}),
       });
-      const kept = info ? undefined : previous.find((m) => m.id === name);
+      const kept = info || cached ? undefined : previous.find((m) => m.id === name);
       if (kept) return kept;
-      const caps = Array.isArray(info?.capabilities)
-        ? info.capabilities.map((c) => c.toLowerCase())
-        : [];
+      const details = cached ?? {
+        caps: Array.isArray(info?.capabilities) ? info.capabilities.map((c) => c.toLowerCase()) : [],
+        trainedCtx: ollamaTrainedCtx(info?.model_info),
+        numCtx: Number(/^num_ctx\s+(\d+)/mu.exec(info?.parameters ?? "")?.[1]),
+      };
+      if (key && (info || cached)) next.set(key, details);
+      const { caps, trainedCtx, numCtx } = details;
       if (caps.includes("embedding") && !caps.includes("completion")) return null;
-      const trainedCtx = ollamaTrainedCtx(info?.model_info);
       // A model's own num_ctx wins: Ollama reloads the model with it on the next request,
       // capped at the trained size.
-      const numCtx = Number(/^num_ctx\s+(\d+)/mu.exec(info?.parameters ?? "")?.[1]);
       const contextWindow =
         numCtx >= 2048
           ? Math.min(numCtx, trainedCtx ?? numCtx, 262144)
@@ -1538,6 +1561,7 @@ async function listOllamaModels(
       };
     }),
   );
+  if (localScan === localOllamaScan) localOllamaDetails = next;
   return inspected.filter((m): m is DetectedLocalModel => m !== null);
 }
 
@@ -1890,7 +1914,11 @@ export async function detectLocalInference(options?: {
     : llama8080.running
       ? llama8080.baseUrl
       : `http://127.0.0.1:${LLAMACPP_PORT}/v1`;
-  const llamaModels = [...llamaManaged.models];
+  // Both live and saved router lists can name each shard separately, with or without .gguf.
+  const llamaModels = llamaManaged.models.filter(({ id }) => {
+    const shard = id.match(/-(\d{5})-of-\d{5}(?:\.gguf)?$/iu);
+    return !shard || shard[1] === "00001";
+  });
   const seenLlama = new Set(llamaModels.map((m) => m.id));
   for (const m of llama8080.models) {
     if (!seenLlama.has(m.id)) llamaModels.push(m);

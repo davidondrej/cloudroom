@@ -36,6 +36,7 @@ import { sandboxThread, type SandboxTrigger, type SandboxWakeTrigger } from "./s
 import { CloudStatusPreviews } from "./status-previews.js";
 import { binding, type Binding } from "./store.js";
 import { createDeepapiConsent } from "./deepapi-consent.js";
+import { historyProgress } from "./events.js";
 import { CloudStream } from "./stream.js";
 import { CloudTransfers } from "./transfers.js";
 
@@ -128,7 +129,7 @@ class CloudroomService {
       start: () => this.delivery.start(),
       deliver: (threadId) => this.delivery.deliver(threadId),
       follow: (saved, client) => this.stream.follow(saved, client),
-      readHistory: (threadId, again) => this.stream.readHistory(threadId, again),
+      readHistory: (threadId) => this.stream.readHistory(threadId, "archive"),
       enqueue: (threadId, id, action, input, at) => this.queueEngine.enqueue(threadId, id, action, input, at),
       currentReasoning: (threadId, saved) => this.queueEngine.currentReasoning(threadId, saved),
       saveSpeed: (thread, speed, tx) => this.queueEngine.saveSpeed(thread, speed, tx),
@@ -229,6 +230,22 @@ class CloudroomService {
   diskUse(threadId: string) { return diskUse(this.rt, threadId); }
   /** Reads the disk again after a file left it, so its notice is right at once. */
   async measureDisk(threadId: string) { await this.stream.measureDisk(threadId, await this.rt.threadClient(threadId, false), true); }
+  /** CLI reads have no screen subscription. A partial read must not look like a complete backup. */
+  async readMissingHistory(threadId: string) {
+    const db = this.host.db, saved = binding(db, threadId);
+    if (!saved?.sessionId || sandboxThread(saved.coreUrl) !== threadId || this.rt.peek(threadId)?.stream) return;
+    const pending = historyProgress(db, threadId), shown = this.host.hasShownEvents(threadId);
+    if (shown && !pending && !this.rt.peek(threadId)?.historyRead) return;
+    const unavailable = () => new ApiError(503, "cloud_history_unavailable", "Could not load this Cloud thread's history. Try again shortly.");
+    await this.rt.requireOwnThread(saved);
+    if (binding(db, threadId)?.sessionId !== saved.sessionId) throw unavailable();
+    await this.stream.readHistory(threadId, "cli");
+    const current = binding(db, threadId);
+    if (current?.sessionId !== saved.sessionId || !current.cursor || !this.host.hasShownEvents(threadId)
+      || this.rt.peek(threadId)?.historyState !== `${saved.sessionId}:${current.cursor}`
+      || historyProgress(db, threadId)) throw unavailable();
+  }
+
   runOnVm(input: VmRun, threadId?: string, signal?: AbortSignal) { return this.rt.runOnVm(input, threadId, signal); }
   threadWorkspace(threadId: string, signal?: AbortSignal) { return this.rt.threadWorkspace(threadId, signal); }
   runInCheckout(threadId: string, script: string, stdin?: Buffer, signal?: AbortSignal, wake?: boolean) { return this.rt.runInCheckout(threadId, script, stdin, signal, wake); }

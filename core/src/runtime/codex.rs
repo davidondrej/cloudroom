@@ -819,6 +819,13 @@ impl Adapter for Protocol {
     }
     fn respond(&self, value: &Value) -> Vec<Value> {
         if value.get("method").is_some() && value.get("id").is_some() {
+            if value["method"] == "item/tool/call" {
+                // Codex hides RPC errors for tools carried over from a Local thread.
+                return vec![json!({"id":value["id"],"result":{
+                    "success":false,
+                    "contentItems":[{"type":"inputText","text":"Local plugin tools are unavailable in Cloud threads."}]
+                }})];
+            }
             vec![
                 json!({"id":value["id"],"error":{"code":-32601,"message":"interaction unsupported by this core slice"}}),
             ]

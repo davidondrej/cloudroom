@@ -22,6 +22,7 @@ import { z } from "zod";
 import { resolveCodexHome } from "../codex-home.js";
 import type { ThreadResumeParams } from "../generated/codex-app-server/schema/v2/ThreadResumeParams.js";
 import { prepareSessionWorkspaceConfig } from "../git-root-staging.js";
+import { resolveRealDirectory } from "../git-writable-roots.js";
 import {
   codexManagedPolicyError,
   codexProjectSettingsError,
@@ -441,14 +442,21 @@ async function readAndValidateCodexSettings(
 ): Promise<{
   commandGuardEnabled: boolean;
   configData: z.infer<typeof configReadResultSchema>["config"];
+  cwd: string;
 }> {
   const commandGuardEnabled =
     args.options.providerOptions?.commandGuardEnabled !== false;
   const workspace = sessionOptions.permissionScope === "workspace";
+  // Codex uses cwd as a writable root and refuses symlinks in it. Keep both spellings untrusted.
+  // On Windows, native realpath can turn a mapped drive into a UNC path.
+  const cwd =
+    workspace && process.platform !== "win32"
+      ? (resolveRealDirectory(args.cwd) ?? args.cwd)
+      : args.cwd;
   const readResult = await connection
     .request({
       method: "config/read",
-      params: { cwd: args.cwd, includeLayers: workspace },
+      params: { cwd, includeLayers: workspace },
       resultSchema: configReadResultSchema,
       timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
     })
@@ -458,8 +466,10 @@ async function readAndValidateCodexSettings(
     });
 
   if (workspace) {
-    const settingsError = codexProjectSettingsError(args.cwd, readResult);
-    if (settingsError !== null) throw new Error(settingsError);
+    for (const dir of new Set([args.cwd, cwd])) {
+      const settingsError = codexProjectSettingsError(dir, readResult);
+      if (settingsError !== null) throw new Error(settingsError);
+    }
   }
 
   if (commandGuardEnabled && readResult?.config?.features?.hooks === false) {
@@ -493,14 +503,14 @@ async function readAndValidateCodexSettings(
   ) {
     const linuxErr = await codexLinuxSandboxError({
       codexCommand: findCliExecutable("codex", process.env) ?? "codex",
-      cwd: args.cwd,
+      cwd,
       env: buildAppServerEnv(),
       extraArgs: codexProjectTrustArgs(args.cwd, sessionOptions),
     });
     if (linuxErr !== null) throw new Error(linuxErr);
   }
 
-  return { commandGuardEnabled, configData: readResult?.config };
+  return { commandGuardEnabled, configData: readResult?.config, cwd };
 }
 
 function buildThreadOpenRpc(args: {
@@ -894,7 +904,7 @@ export async function constructThreadSession(
     configureSessionMcpCapabilities(session, codexVersion);
 
     await signInCloudroomAccount(connection, decoded.sessionOptions.envVars);
-    const { commandGuardEnabled, configData } =
+    const { commandGuardEnabled, configData, cwd } =
       await readAndValidateCodexSettings(
         connection,
         args,
@@ -909,7 +919,7 @@ export async function constructThreadSession(
         : null;
     const openRpc = buildThreadOpenRpc({
       state,
-      construct: args,
+      construct: { ...args, cwd },
       sessionOptions: decoded.sessionOptions,
       additionalWorkspaceWriteRoots: decoded.additionalWorkspaceWriteRoots,
       commandGuardEnabled,

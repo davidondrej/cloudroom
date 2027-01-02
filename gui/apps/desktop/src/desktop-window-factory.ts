@@ -101,6 +101,7 @@ interface OpenExternalUrlArgs {
 }
 
 interface CreateDesktopWindowFactoryArgs {
+  backgroundColor?: () => string;
   browserWindowCreator: DesktopBrowserWindowCreator;
   createWindowStateKey(): WindowStateKey;
   displayWorkAreas: DisplayWorkArea[] | null;
@@ -167,6 +168,7 @@ interface LoadUrlIntoWindowArgs {
 }
 
 interface CreateWindowOptionsArgs {
+  backgroundColor?: string;
   bounds: WindowBounds;
   icon: DesktopWindowIcon;
   isLinuxTransparent: boolean;
@@ -210,7 +212,9 @@ function createWindowOptions(
     ...(args.isLinuxFrameless ? { frame: false } : {}),
     ...(args.isLinuxTransparent
       ? { backgroundColor: "#00000000", transparent: true }
-      : {}),
+      : args.backgroundColor !== undefined
+        ? { backgroundColor: args.backgroundColor }
+        : {}),
     ...(args.isMac
       ? {
           frame: false,
@@ -401,6 +405,7 @@ export function createDesktopWindowFactory(
       }
       const browserWindow = args.browserWindowCreator.create(
         createWindowOptions({
+          backgroundColor: args.backgroundColor?.(),
           bounds: restoredState.bounds,
           icon: args.icon,
           isLinuxTransparent: args.isLinuxTransparent,

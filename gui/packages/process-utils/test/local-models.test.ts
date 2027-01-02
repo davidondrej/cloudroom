@@ -775,6 +775,26 @@ describe("local-models", () => {
     ]);
   });
 
+  it("lists only the first shard of each split GGUF on the managed llama.cpp router", async () => {
+    vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
+    const data = [
+      { id: "chat-00002-of-00002" },
+      { id: "chat-00001-of-00002" },
+      { id: "reason-00001-of-00003.gguf" },
+      { id: "reason-00003-of-00003.gguf" },
+      { id: "single.gguf" },
+    ];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) =>
+      String(input).endsWith(":9931/v1/models")
+        ? Response.json({ data })
+        : new Response(null, { status: 404 }),
+    );
+    const { models } = await detectLocalInference();
+    expect(models.filter((m) => m.engine === "llamacpp").map((m) => m.id)).toEqual([
+      "chat-00001-of-00002", "reason-00001-of-00003.gguf", "single.gguf",
+    ]);
+  });
+
   it("uses localModelMaxTokens in the LM Studio OpenAI-compatible fallback", async () => {
     vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
@@ -1292,6 +1312,68 @@ describe("local-models", () => {
   const ollamaModels = async () =>
     (await detectLocalInference()).models.filter((m) => m.engine === "ollama");
   const ollamaIds = async () => (await ollamaModels()).map((m) => m.id);
+
+  it("only inspects changed Ollama tags again and still reads the live context", async () => {
+    vi.stubEnv("ROOM_LOCAL_MODELS_DIR", makeTmpDir());
+    vi.stubEnv("OLLAMA_HOST", "127.0.0.1");
+    const models = Array.from({ length: 24 }, (_, i) => ({ name: `chat:${i}`, digest: `v${i}` }));
+    let context = 4096;
+    const shown: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path === "/api/tags") return Response.json({ models });
+      if (path === "/api/ps") return Response.json({ models: [{ name: "chat:0", context_length: context }] });
+      if (path === "/api/show") {
+        shown.push(JSON.parse(String(init?.body)).name);
+        return Response.json({ capabilities: ["completion", "vision"] });
+      }
+      return new Response(null, { status: 404 });
+    });
+
+    await ollamaModels();
+    expect(shown).toHaveLength(24);
+    shown.length = 0;
+    context = 8192;
+    expect((await ollamaModels())[0]).toMatchObject({ contextWindow: 8192, vision: true });
+    expect(shown).toEqual([]);
+    models[1]!.digest = "updated";
+    await ollamaModels();
+    expect(shown).toEqual(["chat:1"]);
+  });
+
+  it.skipIf(process.platform === "win32")("starts a new Windows Ollama install but prefers PATH", async () => {
+    const root = stoppedLocalOllama();
+    const installed = join(root, "Programs", "Ollama");
+    const programs = join(root, "Program Files");
+    const marker = join(root, "started");
+    for (const dir of [installed, join(programs, "Ollama"), root]) {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "ollama.exe"), '#!/bin/sh\necho "$0 $1" > "$OLLAMA_MODELS/started"\n', { mode: 0o755 });
+    }
+    vi.stubEnv("LOCALAPPDATA", root);
+    vi.stubEnv("ProgramFiles", programs);
+    vi.stubEnv("OLLAMA_HOST", "127.0.0.1");
+    vi.stubEnv("PATHEXT", ".exe");
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      if (!existsSync(marker)) throw new Error("ECONNREFUSED");
+      return Response.json({ models: [] });
+    });
+    const platform = process.platform;
+    Object.defineProperty(process, "platform", { value: "win32" });
+    try {
+      for (const [path, expected] of [["", installed], [root, root]] as const) {
+        vi.stubEnv("PATH", path);
+        await expect(startLocalEngine("ollama")).resolves.toBe(true);
+        expect(readFileSync(marker, "utf8").trim()).toBe(`${join(expected, "ollama.exe")} serve`);
+        rmSync(marker);
+      }
+      vi.stubEnv("PATH", "");
+      vi.stubEnv("LOCALAPPDATA", undefined);
+      expect(await ollamaIds()).toEqual(["llama3.2:3b"]);
+    } finally {
+      Object.defineProperty(process, "platform", { value: platform });
+    }
+  });
 
   it.each([
     ["127.0.0.1", "http://127.0.0.1:11434"],

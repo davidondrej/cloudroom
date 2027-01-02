@@ -4,6 +4,7 @@ import {
   type RequestOptions,
 } from "node:http";
 import { request as httpsRequest } from "node:https";
+import type { LookupFunction } from "node:net";
 import { WebSocket as NodeWebSocket } from "ws";
 import {
   chunkBody,
@@ -21,6 +22,20 @@ export const INVALID_PATH_BODY = "invalid tunnel path";
 
 const utf8Encode = new TextEncoder();
 
+/** Where a server on `localhost` listens: IPv4, or only IPv6, like a plain `vite` on a Mac. Tried in this order. */
+export const lookupLocalhost: LookupFunction = (_hostname, options, done) =>
+  // Node takes only one address when `--no-network-family-autoselection` is set.
+  options.all
+    ? done(null, [
+        { address: "127.0.0.1", family: 4 },
+        { address: "::1", family: 6 },
+      ])
+    : done(null, "127.0.0.1", 4);
+
+/** When no address answers, Node wraps their errors in one that says nothing. */
+export const firstError = (error: Error): Error =>
+  error instanceof AggregateError ? error.errors[0] : error;
+
 export interface OriginHttpRequestArgs {
   body: Buffer | undefined;
   headers: Record<string, string>;
@@ -36,6 +51,7 @@ export function requestOriginHttp(
   const options: RequestOptions = {
     method: args.method,
     signal: args.signal,
+    lookup: lookupLocalhost,
     headers:
       args.body === undefined
         ? args.headers
@@ -43,7 +59,7 @@ export function requestOriginHttp(
   };
   return new Promise<IncomingMessage>((resolve, reject) => {
     const req = transport(args.url, options, resolve);
-    req.once("error", reject);
+    req.once("error", (error) => reject(firstError(error)));
     req.end(args.body);
   });
 }

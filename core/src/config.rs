@@ -92,6 +92,7 @@ impl Config {
             "openclaw" => Kind::OpenClaw,
             "agent-zero" => Kind::AgentZero,
             "omp" => Kind::Omp,
+            "grok" => Kind::Grok,
             "dsh" => Kind::Dsh,
             "a0lite" => Kind::A0Lite,
             _ => return Err(io::Error::other("unsupported CLOUDROOM_HARNESS")),
@@ -168,6 +169,7 @@ impl Config {
             // Agent Zero's bridge; the agent itself is the user's own server (ADR 20261116-153548).
             (Kind::AgentZero, "a0", ".agent-zero"),
             (Kind::Omp, "omp", ".omp/agent"),
+            (Kind::Grok, "grok", ".grok"),
             (Kind::Dsh, "dsh", ".dsh"),
             (Kind::A0Lite, "a0lite", ".a0lite"),
         ] {

@@ -35,6 +35,9 @@ patchedDependencies:
   app-builder-lib@26.15.7:
     hash: 391118c6d62efcd45e06a2308270dc00dd8cf9e1760e7d3c926f144061546d4c
     path: patches/app-builder-lib@26.15.7.patch
+  electron-updater@6.8.11:
+    hash: bec3b262834f7b7b47b3ef94ab610db95d67174fad4e8f44df3ba0c825472cbc
+    path: patches/electron-updater@6.8.11.patch
   oniguruma-to-es@4.3.4:
     hash: c894e70dbf504d1ae06fcd4e714310092460e78f6804ab489ed066c151ee2817
     path: patches/oniguruma-to-es@4.3.4.patch
@@ -360,7 +363,7 @@ importers:
         version: link:../../packages/host-daemon-contract
       electron-updater:
         specifier: ^6.8.11
-        version: 6.8.11
+        version: 6.8.11(patch_hash=bec3b262834f7b7b47b3ef94ab610db95d67174fad4e8f44df3ba0c825472cbc)
       room-runtime:
         specifier: workspace:*
         version: link:../../packages/room-runtime
@@ -12370,7 +12373,7 @@ snapshots:
 
   electron-to-chromium@1.5.411: {}
 
-  electron-updater@6.8.11:
+  electron-updater@6.8.11(patch_hash=bec3b262834f7b7b47b3ef94ab610db95d67174fad4e8f44df3ba0c825472cbc):
     dependencies:
       builder-util-runtime: 9.7.0
       fs-extra: 10.1.0

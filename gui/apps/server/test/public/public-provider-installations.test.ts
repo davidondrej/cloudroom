@@ -188,6 +188,7 @@ describe("public provider installation routes", () => {
         "acp-antigravity",
         "pi",
         "acp-hermes-agent",
+        "acp-grok",
         "acp-cursor",
         "acp-dsh",
       ]);
@@ -197,6 +198,7 @@ describe("public provider installation routes", () => {
         "Antigravity",
         "Pi",
         "Hermes Agent",
+        "Grok Build",
         "Cursor",
         "DeepSeek Harness",
       ]);
@@ -211,7 +213,6 @@ describe("public provider installation routes", () => {
       ).toEqual([
         "acp-opencode",
         "acp-omp",
-        "acp-grok",
         "acp-fx",
         "acp-openclaw",
         "acp-droid",
@@ -237,6 +238,7 @@ describe("public provider installation routes", () => {
         "acp-antigravity",
         "pi",
         "acp-hermes-agent",
+        "acp-grok",
         "acp-cursor",
         "acp-dsh",
       ]);
@@ -281,6 +283,7 @@ describe("public provider installation routes", () => {
         "acp-antigravity",
         "pi",
         "acp-hermes-agent",
+        "acp-grok",
         "acp-cursor",
         "acp-dsh",
       ]);
@@ -289,6 +292,7 @@ describe("public provider installation routes", () => {
         "Antigravity",
         "Pi",
         "Hermes Agent",
+        "Grok Build",
         "Cursor",
         "DeepSeek Harness",
       ]);

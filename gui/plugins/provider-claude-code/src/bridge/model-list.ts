@@ -14,17 +14,22 @@ import {
   type ClaudeEffortSettings,
 } from "../model-list.js";
 import { translateMissingClaudeCliError } from "./missing-cli-error.js";
-import { claudeSpawnOptions } from "./sdk-session.js";
+import {
+  buildSdkPermissionOptions,
+  claudeSpawnOptions,
+} from "./sdk-session.js";
 import { resolveClaudeCodeExecutable } from "./session-options.js";
 
 function createProbeQueryOptions(env: NodeJS.ProcessEnv): Options {
   const executable = resolveClaudeCodeExecutable({ env });
   return {
-    allowDangerouslySkipPermissions: true,
     cwd: process.cwd(),
     env,
     maxTurns: 0,
-    permissionMode: "bypassPermissions",
+    ...buildSdkPermissionOptions({
+      permissionMode: "bypassPermissions",
+      approvedPlanPermissionMode: undefined,
+    }),
     persistSession: false,
     settingSources: [],
     ...(executable ? { pathToClaudeCodeExecutable: executable } : {}),

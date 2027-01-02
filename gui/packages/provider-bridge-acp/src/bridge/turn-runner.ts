@@ -303,12 +303,27 @@ export function requestSteerCancel(session: AcpThreadSession): void {
   });
 }
 
+/**
+ * Why no prompt may reach the agent now: outside Full access, it would first run the folder's own code with no
+ * approval card. Checked before every `session/prompt`, since the agent reads those files at each prompt.
+ */
+function promptRefusal(session: AcpThreadSession): string | undefined {
+  return session.policy.permissionMode === "full"
+    ? undefined
+    : session.manualRestoreError ?? session.dialect.manualPromptError?.(session.cwd);
+}
+
 export function joinSteer(
   io: BridgeIoPort,
   session: AcpThreadSession,
   steerMeta: string,
   pending: AcpPendingTurnInput,
 ): void {
+  if (promptRefusal(session) !== undefined) {
+    // The prompt loop refuses it after the running prompt, where the user sees why.
+    session.queuedInputs.push(pending);
+    return;
+  }
   // Joined steers arrive mid-turn and must never re-send session instructions.
   const prompt = buildPromptContentBlocks(pending.input, {
     supportsImageInput: session.supportsImageInput,
@@ -468,7 +483,9 @@ export function runPrompts(
       const isInitialSend =
         busyAttempts === 0 && retriedVerifyBatch !== pending;
 
+      const refusal = promptRefusal(session);
       try {
+        if (refusal !== undefined) throw new Error(refusal);
         session.promptRequestPending = true;
         const prompt = buildPromptContentBlocks(
           pending.flatMap((item) => item.input),
@@ -566,12 +583,12 @@ export function runPrompts(
         }
         session.promptRequestPending = false;
         for (const item of pending) {
-          dropTurnInput(io, item, "ACP turn failed before the prompt was sent");
+          dropTurnInput(io, item, refusal ?? "ACP turn failed before the prompt was sent");
         }
         dropQueuedTurnInputs(
           io,
           session,
-          "ACP turn failed before the steer was sent",
+          refusal ?? "ACP turn failed before the steer was sent",
         );
         session.cancelRequested = false;
 
@@ -674,6 +691,7 @@ export function runPrompts(
         continue;
       }
 
+      if (session.stopping && stopReason === "end_turn") stopReason = "cancelled";
       const emptyTurnError = session.dialect.emptyTurnError;
       if (
         stopReason === "end_turn" &&
@@ -724,14 +742,18 @@ export function startCompaction(
     threadId: session.threadId,
   });
 
-  const promptPromise = session.connection.request({
-    method: "session/prompt",
-    params: {
-      sessionId: session.providerThreadId,
-      prompt: [{ type: "text", text: "/compact" }],
-    },
-    resultSchema: acpPromptResultSchemaFor(session.dialect),
-  });
+  const refusal = promptRefusal(session);
+  const promptPromise =
+    refusal !== undefined
+      ? Promise.reject(new Error(refusal))
+      : session.connection.request({
+          method: "session/prompt",
+          params: {
+            sessionId: session.providerThreadId,
+            prompt: [{ type: "text", text: "/compact" }],
+          },
+          resultSchema: acpPromptResultSchemaFor(session.dialect),
+        });
   acceptTurnInput(io, session, pending);
 
   session.turnSettled = promptPromise

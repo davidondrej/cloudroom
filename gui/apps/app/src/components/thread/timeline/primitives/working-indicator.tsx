@@ -23,8 +23,11 @@ const GRID_CELLS = Array.from({ length: 9 }, (_, i) => (
 interface HarnessSpinnerSpec {
   frames: number;
   frameMs: number;
+  /** A hex color, or the theme's "foreground" or "primary". */
   color: string;
   mode: "mask" | "color";
+  /** The cubes take the logo's color instead of lime. */
+  cubes?: "logo";
 }
 
 /**
@@ -57,14 +60,21 @@ function WorkingSpinner() {
     "--spinner-url": `url("${spec.url}")`,
     "--spinner-frames": spec.frames,
     "--spinner-duration": `${spec.frames * spec.frameMs}ms`,
-    "--spinner-color":
-      spec.color === "foreground" ? "var(--foreground)" : spec.color,
+    "--spinner-color": spec.color.startsWith("#")
+      ? spec.color
+      : `var(--${spec.color})`,
   } as CSSProperties;
 
   return (
-    <span className="harness-fusion" style={vars}>
+    <span
+      className="harness-fusion"
+      data-color={spec.color}
+      data-cubes={spec.cubes}
+      data-mode={spec.mode}
+      style={vars}
+    >
       {baseGrid}
-      <span className="harness-spinner" data-mode={spec.mode}>
+      <span className="harness-spinner">
         <b />
         {GRID_CELLS}
       </span>

@@ -93,9 +93,11 @@ describe("acp process topology", () => {
   }, 30_000);
 
   it("gives Hermes a 90 s RPC timeout on resume without changing other ACP agents", async () => {
-    expect(slowProviderRpcTimeoutMs("acp-hermes-agent")).toBe(90_000);
-    expect(slowProviderRpcTimeoutMs("acp-cursor")).toBeUndefined();
-    expect(slowProviderRpcTimeoutMs("acp-antigravity")).toBeUndefined();
+    // Windows gives every agent 2 minutes (#730).
+    const windows = process.platform === "win32" ? 120_000 : undefined;
+    expect(slowProviderRpcTimeoutMs("acp-hermes-agent")).toBe(windows ?? 90_000);
+    expect(slowProviderRpcTimeoutMs("acp-cursor")).toBe(windows);
+    expect(slowProviderRpcTimeoutMs("acp-antigravity")).toBe(windows);
 
     const runtime = withBridgeLaunch(
       createAgentRuntime({

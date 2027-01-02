@@ -40,6 +40,7 @@ const ALWAYS_VISIBLE_PROVIDER_IDS = [
   "acp-antigravity",
   "acp-cursor",
   "acp-dsh",
+  "acp-grok",
   "acp-hermes-agent",
   "claude-code",
   "codex",
@@ -316,6 +317,7 @@ describe("provider model catalog prewarm", () => {
         expect(prewarmed()).toEqual([
           "acp-antigravity",
           "acp-dsh",
+          "acp-grok",
           "acp-hermes-agent",
           "catalog-probe",
           "claude-code",
@@ -330,6 +332,7 @@ describe("provider model catalog prewarm", () => {
         expect(prewarmed()).toEqual([
           "acp-antigravity",
           "acp-dsh",
+          "acp-grok",
           "acp-hermes-agent",
           "catalog-probe",
           "catalog-probe",

@@ -57,8 +57,14 @@ const ACCOUNT_PROVIDERS = [
   "claude-code",
   "codex",
   "acp-cursor",
+  "acp-grok",
   "acp-antigravity",
 ] as const;
+
+const SHARED_ACCOUNTS: Record<string, string> = {
+  "acp-cursor": "acp-grok",
+  "acp-grok": "acp-cursor",
+};
 
 const randomDelay = (minMs: number, maxMs: number): number =>
   minMs + Math.floor(Math.random() * (maxMs - minMs + 1));
@@ -435,6 +441,16 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
             (provider) => provider.providerId === providerId,
           );
           const local = index < 0 ? undefined : machine.providers[index];
+          // Cursor and Grok Build share these accounts: they show on the one installed here.
+          const twin = SHARED_ACCOUNTS[providerId];
+          const missing = (entry: UsageProvider | undefined) =>
+            !entry || entry.usage?.status === "not_installed";
+          if (
+            twin &&
+            missing(local) &&
+            !missing(machine.providers.find((entry) => entry.providerId === twin))
+          )
+            continue;
           const base =
             local ??
             (metadata ? normalizedProvider(metadata, undefined) : null);

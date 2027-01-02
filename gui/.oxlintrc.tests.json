@@ -114,6 +114,54 @@
           }
         ]
       }
+    },
+    {
+      "files": [
+        "apps/**/*.{ts,tsx}",
+        "plugins/**/*.{ts,tsx}",
+        "packages/**/*.{ts,tsx}"
+      ],
+      "rules": {
+        "bb/no-os-temp-staging": [
+          "error",
+          {
+            "allow": {
+              "apps/desktop/src/browser-import/mac-app-icon.ts": 1,
+              "apps/host-daemon/src/codex-app-server-pool.ts": 1,
+              "apps/server/src/services/cloudroom/save-file.ts": 1,
+              "packages/local-open-targets/src/mac.ts": 1,
+              "plugins/accounts/src/claude.ts": 2,
+              "plugins/computer-use/host-windows.ts": 2,
+              "plugins/computer-use/host.ts": 2,
+              "plugins/environment-git-worktree/host/worktree.ts": 1,
+              "plugins/provider-acp/src/ai-inference.ts": 2,
+              "plugins/provider-claude-code/src/bridge/provider-maintenance.ts": 2,
+              "plugins/provider-claude-code/src/bridge/skill-plugins.ts": 1,
+              "plugins/provider-codex/src/bridge/session-state.ts": 1,
+              "plugins/provider-codex/src/session-params.ts": 1,
+              "plugins/provider-pi/src/bridge/bridge-controller.ts": 1
+            }
+          }
+        ]
+      }
+    },
+    {
+      "files": [
+        "**/__tests__/**",
+        "**/test/**",
+        "**/tests/**",
+        "**/testing/**",
+        "**/*.test.ts",
+        "**/*.test.tsx",
+        "**/*.spec.ts",
+        "**/*.spec.tsx",
+        "**/*test-support*",
+        "**/*.stories.tsx",
+        "**/scripts/**"
+      ],
+      "rules": {
+        "bb/no-os-temp-staging": "off"
+      }
     }
   ]
 }

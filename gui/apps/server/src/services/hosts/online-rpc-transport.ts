@@ -11,6 +11,7 @@ import { cloudroom, localBurnCoach } from "../cloudroom/commands.js";
 import { inactiveHostUnavailableDetails } from "../lib/lifecycle-api-errors.js";
 import { perDbRegistry } from "../lib/per-db-registry.js";
 import {
+  SLASH_COMMAND,
   takesInstructions,
   withInstructionInput,
 } from "../threads/custom-instructions.js";
@@ -151,7 +152,12 @@ function prepareBurnCoachDispatch(
     return { command, ...(onSent ? { onSent } : {}) };
   }
   const coach = localBurnCoach(deps.db, command.threadId);
-  if (!coach || !takesInstructions(command.input)) {
+  const first = command.input[0];
+  if (
+    !coach ||
+    !takesInstructions(command.input) ||
+    (first?.type === "text" && SLASH_COMMAND.test(first.text))
+  ) {
     return { command, ...(onSent ? { onSent } : {}) };
   }
   const augmented = withInstructionInput(command, [

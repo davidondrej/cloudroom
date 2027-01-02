@@ -274,7 +274,7 @@ function FilePreviewTab({
     const copyPath = resolveAbsoluteFilePath({ path: tab.path, rootPath: isProjectTab ? projectRootPath : workspaceRoot });
     original =
       tab.environmentId !== null ? (
-        <LazyWorkspaceFilePreviewTabContent {...shared} copyPath={copyPath} environmentId={tab.environmentId} markdownLinkRouting={markdownLinkRouting} onOpenInBrowser={onOpenInBrowser} source={tab.source} statusLabel={tab.statusLabel} threadId={imageThreadId} />
+        <LazyWorkspaceFilePreviewTabContent {...shared} copyPath={copyPath} environmentId={tab.environmentId} markdownLinkRouting={markdownLinkRouting} onOpenInBrowser={onOpenInBrowser} source={tab.source} threadId={imageThreadId} />
       ) : projectPreviewId !== null ? (
         <LazyProjectFilePreviewTabContent {...shared} copyPath={copyPath} environmentId={routing.environmentId} hostId={routing.hostId} markdownLinkRouting={markdownLinkRouting} projectId={projectPreviewId} rootPath={projectRootPath} threadId={imageThreadId} />
       ) : (

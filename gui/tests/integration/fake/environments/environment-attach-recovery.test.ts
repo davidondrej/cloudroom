@@ -7,6 +7,7 @@ import {
   commitHooks,
   createHarness,
 } from "../../../../apps/host-daemon/test/command/dispatch-helpers.js";
+import { scaleTimeoutMs } from "../../helpers/time.js";
 
 const tempPaths: string[] = [];
 
@@ -23,6 +24,34 @@ async function createSetupPath(name: string, script: string): Promise<string> {
   tempPaths.push(path);
   await commitHooks(path, { setup: script });
   return path;
+}
+
+async function waitForSetupStart(
+  path: string,
+  environmentId: string,
+  options: Parameters<typeof dispatchCommand>[1],
+  attach: Promise<unknown>,
+) {
+  try {
+    await Promise.race([
+      expect
+        .poll(() => readFile(join(path, "started"), "utf8").catch(() => ""), {
+          timeout: scaleTimeoutMs(10_000),
+        })
+        .toBe("started\n"),
+      attach.then(() => {
+        throw new Error("Attach finished before setup was released");
+      }),
+    ]);
+  } catch (error) {
+    // Stop the waiting script before afterEach removes its workspace.
+    await dispatchCommand(
+      { type: "environment.attach.cancel", environmentId },
+      options,
+    );
+    await attach.catch(() => {});
+    throw error;
+  }
 }
 
 describe("environment attach recovery", () => {
@@ -45,9 +74,7 @@ describe("environment attach recovery", () => {
       options,
     );
 
-    await expect
-      .poll(() => readFile(join(path, "started"), "utf8").catch(() => ""))
-      .toBe("started\n");
+    await waitForSetupStart(path, "env-setup-cancel", options, provision);
     await expect(
       dispatchCommand(
         {
@@ -81,9 +108,7 @@ describe("environment attach recovery", () => {
     };
 
     const first = dispatchCommand(command, options);
-    await expect
-      .poll(() => readFile(join(path, "started"), "utf8").catch(() => ""))
-      .toBe("started\n");
+    await waitForSetupStart(path, command.environmentId, options, first);
     const second = dispatchCommand(command, options);
     await writeFile(join(path, "proceed"), "");
 

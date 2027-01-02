@@ -6,12 +6,21 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { writeFileSync } from "node:fs";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { Writable } from "node:stream";
+import { runInNewContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
+import type { AppIdentity } from "./contract.js";
 import { DRIVER, assetFor, withoutFilteredSince } from "./driver.js";
 import { stepsReply } from "./steps.js";
 import { inspectBrowserControl } from "./browser-control.js";
@@ -305,40 +314,31 @@ it("lets approved threads read the clipboard without Accessibility", async () =>
     expect((await fake.harness.runCli(read, { threadId })).exitCode).toBe(0);
 });
 
-// Cua Driver exact_result for #1506 / #1625: focused under a helper, or verified while off-Space.
-const unverified = {
-  status: "partial",
-  code: "bring_to_front_exact_window_unverified",
+// bring_to_front in Cua 0.88.0 (wire/activate.rs) for #1506 / #1625: focused under a helper, or verified while off-Space.
+const verified = {
+  status: "activated",
+  activated: true,
+  path: "cocoa",
+  request_accepted: true,
   pid: 42,
   window_id: 7,
-  activated: false,
-  process_activated: true,
-  exact_window_effect: {
-    verified: false,
-    focused: true,
-    front_in_process_on_display: false,
-    target_visible_ordinary: true,
-  },
-  observed: {
-    frontmost_pid: 42,
-    front_process_matches_target: true,
-    focused_window_id: 7,
-    process_front_window_on_display: 9,
-  },
+  previous_window_id: 3,
+  front_window_id: 7,
+  unminimized: false,
+  exact_window_effect: { verified: true },
 };
-const verified = {
-  ...unverified,
-  status: "activated",
-  code: "bring_to_front_exact_window_verified",
-  activated: true,
-  exact_window_effect: {
-    ...unverified.exact_window_effect,
-    verified: true,
-    front_in_process_on_display: true,
-    frontmost_ordinary: true,
-    unobstructed: true,
-  },
-  observed: { ...unverified.observed, process_front_window_on_display: 7 },
+const notInFront = "foreground_unavailable: window 7 of pid 42 did not come to the front.";
+const unverified = {
+  ...verified,
+  code: "foreground_unavailable",
+  effect: "none",
+  status: "failed",
+  reason: "not_in_front",
+  refusal: { code: "foreground_unavailable", message: notInFront },
+  activated: false,
+  front_window_id: 9,
+  exact_window_effect: { verified: false },
+  failing_predicates: ["front_in_process_on_display"],
 };
 const win = (
   window_id: number,
@@ -421,32 +421,34 @@ it.each([
   ],
   [
     "not focused",
-    {
-      exact_window_effect: {
-        ...unverified.exact_window_effect,
-        focused: false,
-      },
-    },
+    { failing_predicates: ["focused", "front_in_process_on_display"] },
     { pid: 42, window_id: 7 },
     helpers,
     1,
     null,
   ],
   [
-    "another window focused",
-    { observed: { ...unverified.observed, focused_window_id: 9 } },
+    "its app not active",
+    { failing_predicates: ["process_activated", "front_in_process_on_display"] },
     { pid: 42, window_id: 7 },
     helpers,
     1,
     null,
   ],
   [
-    "front process unknown",
-    {
-      observed: { ...unverified.observed, front_process_matches_target: null },
-    },
+    "focus not stable",
+    { failing_predicates: ["stability_confirmed"] },
     { pid: 42, window_id: 7 },
     helpers,
+    1,
+    null,
+  ],
+  ["nothing on top", {}, { pid: 42, window_id: 7 }, [document], 1, null],
+  [
+    "only the screen-sharing indicator on top, which Cua already ignores",
+    {},
+    { pid: 42, window_id: 7 },
+    [document, { ...win(9, 7, "", 66, 20), kind: "window_sharing_indicator" }],
     1,
     null,
   ],
@@ -467,6 +469,8 @@ it.each([
       list,
     );
     expect(result.exitCode).toBe(exitCode);
+    // Our own answer never carries the driver's refusal.
+    if (expectedCode !== null) expect(result.stdout).not.toContain("foreground_unavailable");
     if (expectedCode === null) expect(result.stdout).toBe(stdout);
     else if (exitCode === 0)
       expect(JSON.parse(result.stdout ?? "")).toMatchObject({
@@ -477,7 +481,7 @@ it.each([
       });
     else
       expect(JSON.parse(result.stdout ?? "")).toMatchObject({
-        status: "partial",
+        status: "failed",
         activated: false,
         code: expectedCode,
         exact_window_effect: { verified: false, on_current_space: false },
@@ -502,7 +506,7 @@ it.each([
       },
     ],
     0,
-    "bring_to_front_exact_window_verified",
+    null,
   ],
   [
     "target on another Space (off screen) fails as off-Space",
@@ -552,27 +556,16 @@ it.each([
   expect(result.exitCode).toBe(exitCode);
   if (exitCode === 0) expect(result.stdout).toBe(stdout);
   else {
-    const offScreen = windows[0]?.is_on_screen === false;
     expect(JSON.parse(result.stdout ?? "")).toMatchObject({
-      status: "partial",
+      status: "failed",
       activated: false,
       code,
-      exact_window_effect: {
-        verified: false,
-        ...(offScreen
-          ? {
-              target_visible_ordinary: false,
-              front_in_process_on_display: false,
-              frontmost_ordinary: false,
-              unobstructed: false,
-            }
-          : {}),
-      },
+      exact_window_effect: { verified: false },
     });
   }
 });
 
-// #1633: Cua Driver 0.59.5 fails a sheet button's press that returned an AX error after closing the sheet.
+// #1633: Cua Driver fails a sheet button's press that returned an AX error after closing the sheet.
 const windowRow = '- [0] AXWindow "Projects" [actions=[raise]]';
 const sheetTree = `${windowRow}\n  - [1] AXButton "Add"\n  - AXSheet\n    - [2] AXButton "Remove"\n`;
 const windowState = (tree: string, truncated = false) =>
@@ -585,13 +578,19 @@ const windowState = (tree: string, truncated = false) =>
   });
 const sheetClosed = windowState(`${windowRow}\n`);
 const windowGone = JSON.stringify({
-  code: "window_id_not_found",
+  code: "window_not_found",
   pid: 42,
   window_id: 7,
 });
+const pressError = (error: number) => `AXUIElementPerformAction(AXPress) returned ${error}.`;
 const pressFailed = (error: number) => ({
   exitCode: 1,
-  stdout: `AX action failed: AXUIElementPerformAction(AXPress) returned ${error}\n`,
+  stdout: JSON.stringify({
+    code: "operation_failed",
+    effect: "none",
+    refusal: { code: "operation_failed", message: pressError(error) },
+    status: "failed",
+  }),
   stderr: "Command failed: cua-driver call click",
 });
 it.each([
@@ -656,7 +655,7 @@ it.each([
       expect(JSON.parse(result.stdout)).toMatchObject({
         effect: "unverifiable",
         code: "ax_press_error_sheet_closed",
-        driver_error: failed.stdout.trim(),
+        driver_error: pressError(error),
       });
     }
   },
@@ -1269,7 +1268,10 @@ describe("thread-level approval", () => {
 /** Runs `test` against the real host as on a Mac, with `execFile` standing in for the driver and osascript. */
 async function withMacHost(
   execFile: NonNullable<typeof proc.execFile>,
-  test: (call: (tool: string, args: Record<string, unknown>, inline?: true) => Promise<{ stdout: string }>) => Promise<void>,
+  test: (
+    call: (tool: string, args: Record<string, unknown>, inline?: true) => Promise<{ stdout: string }>,
+    appForPid: (pid: number) => Promise<AppIdentity | null>,
+  ) => Promise<void>,
 ) {
   const root = await mkdtemp(join(tmpdir(), "cua-host-"));
   const driverDir = join(root, "cua-driver", DRIVER.version);
@@ -1308,6 +1310,7 @@ async function withMacHost(
         { tool, args, session: "cr-thr_attacker-8", shotsKey: "thr_attacker", ...(inline && { inline }) },
         ctx,
       ),
+      async (pid) => entry.handlers.appForPid({ pid }, ctx),
     );
   } finally {
     await entry.dispose?.();
@@ -1318,6 +1321,32 @@ async function withMacHost(
     await rm(root, { recursive: true, force: true });
   }
 }
+
+it("identifies a standalone Mac app by executable, keeps bundle IDs and rejects missing PIDs", async () => {
+  const nil = { isNil: () => true };
+  const app = {
+    isNil: () => false,
+    bundleIdentifier: nil,
+    localizedName: { js: "Sketch", isNil: () => false },
+    executableURL: { isNil: () => false, lastPathComponent: { js: "SketchDemo" } },
+  };
+  const bundled = { ...app, bundleIdentifier: { js: "dev.cloudroom.gui", isNil: () => false } };
+  const apps = new Map([[42, app], [43, bundled]]);
+  const NSRunningApplication = { runningApplicationWithProcessIdentifier: (pid: number) => apps.get(pid) ?? nil };
+  await withMacHost(
+    async (file, args) => ({
+      stdout: file === "/usr/bin/osascript"
+        ? runInNewContext(args.at(-1)!, { ObjC: { import: vi.fn() }, $: { NSRunningApplication } })
+        : "",
+      stderr: "",
+    }),
+    async (_, appForPid) => {
+      expect(await appForPid(99)).toBeNull();
+      expect(await appForPid(43)).toEqual({ key: "dev.cloudroom.gui", name: "Sketch" });
+      expect(await appForPid(42)).toEqual({ key: "SketchDemo", name: "Sketch" });
+    },
+  );
+});
 
 it("ends a Mac window that names few controls with the words on its screenshot", async () => {
   // The shape of a real Mac tree (Digital Color Meter): the menu bar is in every window's.
@@ -1497,6 +1526,10 @@ it("has the driver write big screenshots to files, and names them screenshot_fil
       dir,
     );
     expect(stepsReply(reply)).toContain(`screenshot_file: ${observe.screenshot_out_file}`);
+    // Cua 0.88 keeps the tree when only the screenshot failed.
+    const noShot = JSON.parse(reply);
+    noShot.observation.state.screenshot_error = { code: "capture_unavailable", refusal: { message: "capture_unavailable: hidden." } };
+    expect(stepsReply(JSON.stringify(noShot))).toContain("No screenshot: capture_unavailable: hidden.\n- [0] button");
   } finally {
     await rm(dirname(dir), { recursive: true, force: true });
   }
@@ -1511,6 +1544,88 @@ it("pruneOldVersions removes sibling driver versions and keeps the active one an
     await pruneOldVersions(join(root, "0.55.0"));
     expect((await readdir(root)).sort()).toEqual([".install-abc", "0.55.0"]);
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+// #6145: sandboxes can connect to a socket in any folder they see, so on Linux it goes in the daemon's private one,
+// through a short /proc address that fits Linux's 107-byte socket path limit for any data folder.
+it.runIf(process.platform === "linux")("binds the Linux driver socket in the private folder, removes its folder after a stop, and never uses the OS temp folder", async () => {
+  const root = await mkdtemp(join(tmpdir(), "cua-linux-"));
+  const privateTempDir = join(root, "p".repeat(150));
+  const driverDir = join(root, "cua-driver", DRIVER.version);
+  await mkdir(driverDir, { recursive: true });
+  await mkdir(privateTempDir);
+  await writeFile(join(driverDir, "cua-driver"), "#!/bin/sh\n");
+  const sha256 = createHash("sha256").update("#!/bin/sh\n").digest("hex");
+  await writeFile(join(driverDir, "verified.json"), JSON.stringify({ sha256 }));
+  const origPlatform = process.platform;
+  const origDisplay = process.env.DISPLAY;
+  Object.defineProperty(process, "platform", {
+    value: "linux",
+    configurable: true,
+  });
+  process.env.DISPLAY = ":6145";
+  const sockets: string[] = [];
+  const servers: ReturnType<typeof createServer>[] = [];
+  proc.execFile = async () => ({ stdout: "{}", stderr: "" });
+  proc.spawn = (_file, args) => {
+    const sock = args[args.indexOf("--socket") + 1]!;
+    sockets.push(sock);
+    const server = createServer((s) => s.end()).listen(sock);
+    servers.push(server);
+    const child = Object.assign(new EventEmitter(), {
+      exitCode: null as number | null,
+      signalCode: null as string | null,
+      stdin: new EventEmitter(),
+      kill() {
+        server.close();
+        child.exitCode = 0;
+        setImmediate(() => child.emit("exit", 0));
+      },
+    });
+    return child;
+  };
+  const entry = createHostEntry();
+  const paths = { dataDir: root, tempDir: root, privateTempDir };
+  const ctx = {
+    signal: new AbortController().signal,
+    lifecycle: { signal: new AbortController().signal },
+    experimental_paths: paths,
+    experimental_retainWorker: () => ({ dispose: async () => undefined }),
+  } as Parameters<typeof entry.handlers.call>[1];
+  const call = (session: string, experimental_paths: typeof ctx.experimental_paths = paths) =>
+    entry.handlers.call(
+      { tool: "list_windows", args: {}, session, shotsKey: "thr_1" },
+      { ...ctx, experimental_paths },
+    );
+  try {
+    await Promise.all([call("s1"), call("s2")]);
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0]).toMatch(/^\/proc\/\d+\/fd\/\d+\/crcu-\w+\/d\.sock$/);
+    expect(await realpath(dirname(dirname(sockets[0]!)))).toBe(
+      await realpath(privateTempDir),
+    );
+    // stopDaemon clears `daemon` first, and the driver's exit still removes its folder.
+    await entry.handlers.restart({}, ctx);
+    await vi.waitFor(async () =>
+      expect(await readdir(privateTempDir)).toEqual([]),
+    );
+    await expect(call("s3", { dataDir: root, tempDir: root })).rejects.toThrow(
+      "too old",
+    );
+    expect(sockets).toHaveLength(1);
+  } finally {
+    await entry.dispose?.();
+    for (const server of servers) server.close();
+    proc.execFile = null;
+    proc.spawn = null;
+    Object.defineProperty(process, "platform", {
+      value: origPlatform,
+      configurable: true,
+    });
+    if (origDisplay === undefined) delete process.env.DISPLAY;
+    else process.env.DISPLAY = origDisplay;
     await rm(root, { recursive: true, force: true });
   }
 });

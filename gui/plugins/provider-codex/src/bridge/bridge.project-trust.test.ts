@@ -4,6 +4,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -116,6 +117,39 @@ function turnStartInputs(): string[][] {
       parsed.success ? [parsed.data.params.input.map((part) => part.text)] : [],
     );
 }
+
+it.each([MANUAL_SESSION_OPTIONS, FULL_ACCESS_SESSION_OPTIONS])(
+  "resolves a symlinked parent only for POSIX workspaces ($permissionScope)",
+  async (options) => {
+    const alias = join(workspaceDir, "alias");
+    symlinkSync(repoDir, alias, "junction");
+    mkdirSync(join(repoDir, "sub"));
+    const cwd = join(alias, "sub");
+    harness.sendRequest(1, "thread/start", {
+      threadId: THREAD_ID,
+      cwd,
+      instructionMode: "append",
+      options,
+    });
+    expect((await harness.waitForResponse(1)).error).toBeUndefined();
+    const requests = readFileSync(requestLogPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    const workspace = options.permissionScope === "workspace";
+    const real = join(repoDir, "sub");
+    const expected = workspace && process.platform !== "win32" ? real : cwd;
+    for (const method of ["thread/start", "config/read"]) {
+      const request = requests.find((r) => r.method === method);
+      expect(request?.params.cwd).toBe(expected);
+    }
+    if (workspace) {
+      expect(untrustedFolders(spawnedArgs()[0] ?? [])).toEqual(
+        expect.arrayContaining([cwd, real]),
+      );
+    }
+  },
+);
 
 it("starts a Manual thread untrusted and sends AGENTS.md at user priority on turn 1 and after compaction", async () => {
   harness.sendRequest(1, "thread/start", {

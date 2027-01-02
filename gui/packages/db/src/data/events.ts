@@ -160,6 +160,7 @@ export {
 } from "./event-turn-queries.js";
 export {
   countContextCompactions,
+  getLatestBackgroundTaskEventRow,
   hasOpenTurnContextCompaction,
   hasTurnContextCompaction,
   latestContextResetSequence,

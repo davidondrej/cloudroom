@@ -394,6 +394,35 @@ export function buildSdkPermissionOptions(
   };
 }
 
+/** Claude really answered: streamed or sent a model reply, never only its own rejection. */
+export function claudeAnswered(message: SDKMessage): boolean {
+  if (message.type === "stream_event") return true;
+  if (message.type === "assistant") {
+    return !message.error && message.message.model !== "<synthetic>";
+  }
+  return (
+    message.type === "result" &&
+    !message.is_error &&
+    message.usage.output_tokens > 0
+  );
+}
+
+/**
+ * The session a message proves Claude runs in: it answered there, or finished
+ * a turn there without an error, as after /clear. A start that fails can carry
+ * an ID Claude never saved, also on its init (F#11347), so no other message
+ * moves a thread to another session (#568).
+ */
+export function confirmedSessionId(message: SDKMessage): string | undefined {
+  const sessionId = message.session_id?.trim();
+  if (!sessionId) return undefined;
+  const finished =
+    message.type === "result" &&
+    message.subtype === "success" &&
+    !message.is_error;
+  return finished || claudeAnswered(message) ? sessionId : undefined;
+}
+
 export class SdkSession {
   private query: Query | undefined;
   private sessionId: string | undefined;
@@ -1064,10 +1093,6 @@ export class SdkSession {
   }
 
   private captureSessionId(message: SDKMessage): void {
-    const { session_id } = message;
-    const providerThreadId = session_id?.trim() ?? "";
-    if (providerThreadId.length > 0) {
-      this.sessionId = providerThreadId;
-    }
+    this.sessionId = confirmedSessionId(message) ?? this.sessionId;
   }
 }

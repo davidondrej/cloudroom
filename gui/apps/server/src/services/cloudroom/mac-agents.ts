@@ -16,6 +16,8 @@ const hasSecret = (value: unknown): boolean =>
       typeof entry === "string" ? /(key|token|access|refresh|secret)$/i.test(name) && entry.trim() !== "" : hasSecret(entry));
 const setsSecret = (text: string) => /^[ \t]*(export[ \t]+)?[\w.-]*(key|token|secret)[ \t]*=[ \t]*["']?[^\s"'#]/im.test(text);
 
+export const macGrokSignedIn = async () => hasSecret(parse(await read(join(dir("GROK_HOME", ".grok"), "auth.json"))));
+
 const AGENTS: [id: string, cli: string, signedIn: () => Promise<boolean>][] = [
   ["pi", "pi", async () => hasSecret(parse(await read(join(dir("PI_CODING_AGENT_DIR", ".pi/agent"), "auth.json"))))],
   ["acp-opencode", "opencode", async () => hasSecret(parse(await macOpencodeLogin()))],
@@ -25,7 +27,7 @@ const AGENTS: [id: string, cli: string, signedIn: () => Promise<boolean>][] = [
     return hasSecret(parse(await read(join(home, "auth.json")))) || setsSecret(await read(join(home, ".env"))) || HERMES_CONFIG_KEY.test(stripCloudroomYamlProvider(stripLocalHermesConfigYaml(await read(join(home, "config.yaml")))));
   }],
   ["acp-openclaw", "openclaw", async () => (await macOpenclawLogin()) !== null],
-  ["acp-grok", "grok", async () => Boolean(process.env.XAI_API_KEY) || hasSecret(parse(await read(join(dir("GROK_HOME", ".grok"), "auth.json"))))],
+  ["acp-grok", "grok", async () => Boolean(process.env.CURSOR_API_KEY) || await macGrokSignedIn()],
   ["acp-devin", "devin", async () => setsSecret(await read(join(dir("XDG_DATA_HOME", ".local/share"), "devin", "credentials.toml")))],
   ["acp-kimi", "kimi", async () => (await macKimiLogin()) !== null],
   // agy keeps its sign-in in the Keychain, so ask agy: signed out, `agy models` fails with "Please sign in".

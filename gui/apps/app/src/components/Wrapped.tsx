@@ -3,11 +3,16 @@ import { atom, useAtom, useAtomValue, useSetAtom } from "jotai";
 import { useQuery } from "@tanstack/react-query";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@cloudroom/shared-ui/dialog";
-import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
+import { CompactViewportOverrideProvider, useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
+import { useMediaQuery } from "@cloudroom/shared-ui/hooks/use-media-query";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { useCorner } from "@cloudroom/shared-ui/lib/corner";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import cloudUrl from "../../../../assets/room-cloud.png";
+import paperUrl from "../../../../assets/wrapped-paper-cloud.webp";
+import paperWideUrl from "../../../../assets/wrapped-paper-wide.webp";
+import paperNightUrl from "../../../../assets/wrapped-paper-night.webp";
+import paperCardUrl from "../../../../assets/wrapped-paper-card.webp";
 import { fetchWithAppSurface } from "@/lib/shell/surface";
 import { getLocalStorage } from "@/lib/settings/storage";
 import { getRoomDesktopInfo } from "@/lib/room-desktop";
@@ -27,18 +32,19 @@ import {
   YEARLY_SLIDE_COUNT,
   YEARLY_SUMMARY_SLIDE,
   type Wrapped as WrappedData,
+  type WrappedCardState,
 } from "@/lib/wrapped-card";
 import { autoCreditWrappedAtom, useReferrals } from "@/components/settings/ReferralsSettingsSection";
 
 // Monthly & Yearly Wrapped (docs/scopes/wrapped.md): from the 1st, a small card at the top right says last month
 // (or on Jan 1st, the full year that just ended) is wrapped. The corner module decides when that card may show.
-// Yearly Wrapped opens a 5-slide Swiss Annual Report story ending on the shareable 16:9 card, with a Year | December switch.
+// Yearly Wrapped opens a 5-slide cut-paper story ending on the shareable 16:9 card, with a Year | December switch.
 
 const PATH = "/api/v1/cloudroom/wrapped";
 /** The period whose card was opened or closed on this computer. */
 const ANSWERED_KEY = "cloudroom.wrapped.answered";
-/** The last primary period worked out, so it is read from thread history only once. */
-const SAVED_KEY = "cloudroom.wrapped.saved";
+/** The last primary period worked out, so it is read from thread history only once. `.2`: commits were counted wrong before. */
+const SAVED_KEY = "cloudroom.wrapped.saved.2";
 /** Fewer agents than this is not a period worth wrapping. */
 const MIN_AGENTS = 5;
 /** The numbers take a few seconds on a big history, so the app starts first. */
@@ -85,31 +91,36 @@ function saved(period: string): WrappedData | null {
 const report = (month: string, action: "viewed" | "opened" | "closed" | "saved" | "copied" | "shared") =>
   void fetchWithAppSurface(PATH, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ month, action }) }).catch(() => {});
 
-let cloud: Promise<HTMLImageElement> | null = null;
-function loadCloud(): Promise<HTMLImageElement> {
-  cloud ??= new Promise((resolve, reject) => {
+/** The background picture of each Yearly slide. */
+const PAPERS = [paperUrl, paperWideUrl, paperWideUrl, paperNightUrl, paperCardUrl];
+const images: Record<string, Promise<HTMLImageElement>> = {};
+function loadImage(src: string): Promise<HTMLImageElement> {
+  images[src] ??= new Promise((resolve, reject) => {
     const image = new Image();
     image.onload = () => resolve(image);
     image.onerror = reject;
-    image.src = cloudUrl;
+    image.src = src;
   });
-  return cloud;
+  return images[src];
 }
 
 const pngOf = (canvas: HTMLCanvasElement) =>
   new Promise<Blob>((resolve, reject) => canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error("The image could not be made.")), "image/png"));
 
-/** Renders a clean, non-hovered copy of the shareable card (Slide 5 for Yearly) for saving or sharing. */
-async function exportCanvas(wrapped: WrappedData, tokensMode: number, chartMode: number): Promise<HTMLCanvasElement> {
-  const [image] = await Promise.all([loadCloud(), document.fonts.load('800 118px "Inter Variable"')]);
+type Shown = Required<Pick<WrappedCardState, "slide" | "tokensMode" | "chartMode">>;
+/** Renders a clean, non-hovered copy of the slide on screen, for saving, copying or sharing. */
+async function exportCanvas(wrapped: WrappedData, shown: Shown): Promise<HTMLCanvasElement> {
+  const [image, paper] = await Promise.all([loadImage(cloudUrl), loadImage(PAPERS[shown.slide]!), document.fonts.load('800 118px "Inter Variable"')]);
   const offscreen = document.createElement("canvas");
-  drawWrappedCard(offscreen, wrapped, image, { tokensMode, chartMode, slide: YEARLY_SUMMARY_SLIDE });
+  drawWrappedCard(offscreen, wrapped, image, { ...shown, paper });
   return offscreen;
 }
-const exportPng = async (wrapped: WrappedData, tokensMode: number, chartMode: number): Promise<Blob> =>
-  pngOf(await exportCanvas(wrapped, tokensMode, chartMode));
-const copyPng = (wrapped: WrappedData, tokensMode: number, chartMode: number) =>
-  navigator.clipboard.write([new ClipboardItem({ "image/png": exportPng(wrapped, tokensMode, chartMode) })]);
+const exportPng = async (wrapped: WrappedData, shown: Shown): Promise<Blob> => pngOf(await exportCanvas(wrapped, shown));
+/** Async, so a browser without a clipboard rejects instead of throwing: Share then still makes its link. */
+const copyPng = async (wrapped: WrappedData, shown: Shown) =>
+  navigator.clipboard.write([new ClipboardItem({ "image/png": exportPng(wrapped, shown) })]);
+/** Smaller in a narrow popup, like a zoomed-in window. */
+const FOOTER_BUTTON = "h-12 gap-1.5 px-7 text-base font-semibold @max-[560px]:h-10 @max-[560px]:px-4 @max-[560px]:text-sm";
 const pasteShortcut = () => (typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.userAgent) ? "⌘V" : "Ctrl+V");
 
 function hitRect(
@@ -160,7 +171,14 @@ function Story({
   const [chartMode, setChartMode] = useState(0);
   const [chartHover, setChartHover] = useState(false);
   const [slide, setSlide] = useState(0);
-  const [status, setStatus] = useState<string | null>(null);
+  // What happened belongs to the slide it happened on.
+  const [status, setSlideStatus] = useState<{ slide: number; text: string } | null>(null);
+  const setStatus = (text: string | null) => setSlideStatus(text === null ? null : { slide, text });
+  const message = status?.slide === slide ? status.text : null;
+  const onSummary = !isYear || slide === YEARLY_SUMMARY_SLIDE;
+  const shown: Shown = { slide, tokensMode, chartMode };
+  /** The other period is still loading, so the picture on screen is not the one picked. */
+  const stale = wrapped.month !== selectedPeriod;
 
   const selectPeriod = (period: string) => {
     if (period === selectedPeriod) return;
@@ -190,7 +208,7 @@ function Story({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [isYear]);
 
-  const animRef = useRef({ hover: 0, flash: 0, targetHover: 0, mode: 0, cloud: null as HTMLImageElement | null, raf: 0 });
+  const animRef = useRef({ hover: 0, flash: 0, targetHover: 0, mode: 0, cloud: null as HTMLImageElement | null, papers: [] as HTMLImageElement[], raf: 0 });
   useEffect(() => {
     const anim = animRef.current;
     anim.targetHover = !isYear && tokensHover ? 1 : 0;
@@ -206,6 +224,7 @@ function Story({
       if (anim.flash > 0) anim.flash = Math.max(0, anim.flash - dt / 220);
       if (anim.cloud) {
         drawWrappedCard(canvas, wrapped, anim.cloud, {
+          paper: anim.papers[slide],
           tokensMode: anim.mode,
           tokensHoverProgress: anim.hover,
           tokensFlash: anim.flash,
@@ -229,9 +248,10 @@ function Story({
       start();
     } else {
       // Every weight the card uses comes from the one variable font file.
-      void Promise.all([loadCloud(), document.fonts.load('800 118px "Inter Variable"')]).then(([image]) => {
+      void Promise.all([loadImage(cloudUrl), Promise.all(PAPERS.map(loadImage)), document.fonts.load('800 118px "Inter Variable"')]).then(([image, papers]) => {
         if (!live) return;
         anim.cloud = image;
+        anim.papers = papers;
         start();
       }, () => {});
     }
@@ -247,7 +267,7 @@ function Story({
     void work().then(() => { if (done !== undefined) setStatus(done); }, () => setStatus("That didn't work. Try again."));
   };
   const save = async () => {
-    const link = document.createElement("a"), url = URL.createObjectURL(await exportPng(wrapped, tokensMode, chartMode));
+    const link = document.createElement("a"), url = URL.createObjectURL(await exportPng(wrapped, shown));
     link.href = url;
     link.download = `cloudroom-wrapped-${wrapped.month}.png`;
     link.click();
@@ -257,15 +277,15 @@ function Story({
   // and copy the full 16:9 PNG to the clipboard so pressing Cmd+V/Ctrl+V replaces the card with a native photo.
   const share = async () => {
     if (sharing) return;
-    const copiedPromise = copyPng(wrapped, tokensMode, chartMode).then(() => true, () => false);
+    const copiedPromise = copyPng(wrapped, shown).then(() => true, () => false);
     const ref = autoCreditWrapped && referralLink ? referralLink : null;
-    const cacheKey = `${wrapped.month}\n${wrapped.top ?? ""}\n${tokensMode}\n${chartMode}\n${ref ?? ""}`;
+    const cacheKey = `${wrapped.month}\n${wrapped.top ?? ""}\n${slide}\n${tokensMode}\n${chartMode}\n${ref ?? ""}`;
     const uploadPromise = uploadedRef.current?.key === cacheKey
       ? Promise.resolve(uploadedRef.current.url)
-      : exportCanvas(wrapped, tokensMode, chartMode).then((clean) => fetchWithAppSurface(`${PATH}/share`, {
+      : exportCanvas(wrapped, shown).then((clean) => fetchWithAppSurface(`${PATH}/share`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ month: wrapped.month, image: renderWrappedOgCanvas(clean).toDataURL("image/png"), ref }),
+          body: JSON.stringify({ month: wrapped.month, image: renderWrappedOgCanvas(clean).toDataURL("image/png"), ref, ...(onSummary ? {} : { slide: slide + 1 }) }),
           signal: AbortSignal.timeout(4_000),
         })).then(async (response) => {
           if (!response.ok) return null;
@@ -301,7 +321,10 @@ function Story({
     }
   };
 
-  const onSummary = !isYear || slide === YEARLY_SUMMARY_SLIDE;
+  const links: [string, () => void][] = [
+    onSummary ? ["Save image", () => act("saved", save)] : ["Skip to share card", () => setSlide(YEARLY_SUMMARY_SLIDE)],
+    ["Copy image", () => act("copied", () => copyPng(wrapped, shown), "Image copied.")],
+  ];
   const clickableCanvas = (isYear && !onSummary)
     || (isYear && onSummary && chartHover && chartModeCount > 1)
     || (!isYear && tokensHover && tokenModeCount > 1);
@@ -309,22 +332,23 @@ function Story({
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
       {/* Sized by the window's height too: zoomed in (Cmd+=), a short window cut off the title and the buttons.
-          184px = 54 title + 80 buttons + 2 border + 48 margin. The scroll is only for a window too short even for that. */}
-      <DialogContent aria-describedby={undefined} className="max-h-[calc(100vh_-_24px)] max-w-[min(1168px,calc(100vw_-_48px),calc((100vh_-_184px)_*_16_/_9))] gap-0 overflow-x-hidden overflow-y-auto p-0">
+          192px = 54 title + 80 buttons + 2 border + 56 margin, which leaves room for a second footer row. Never narrower
+          than its controls (340px). The scroll is only for a window too short even for that. */}
+      <DialogContent aria-describedby={undefined} className="@container max-h-[calc(100vh_-_24px)] max-w-[min(1168px,calc(100vw_-_48px),max(340px,calc((100vh_-_192px)_*_16_/_9)))] gap-0 overflow-x-hidden overflow-y-auto p-0">
         <div className="flex h-[54px] items-center justify-between gap-4 border-b border-border/60 px-6 pr-12">
-          <DialogTitle className="shrink-0 text-[15px] font-semibold">Your {name} in Cloudroom</DialogTitle>
+          <DialogTitle className={cn("min-w-0 truncate text-[15px] font-semibold", isYear && "@max-[680px]:sr-only")}>Your {name} in Cloudroom</DialogTitle>
           {isYear ? (
-            <div className="flex items-center gap-2.5">
+            <div className="flex min-w-0 items-center gap-2.5">
               <button
                 type="button"
                 aria-label="Previous slide"
                 disabled={slide === 0}
                 onClick={() => setSlide((current) => Math.max(0, current - 1))}
-                className="flex size-7 cursor-pointer items-center justify-center rounded border border-border/80 text-muted-foreground hover:bg-accent hover:text-foreground disabled:cursor-default disabled:opacity-35"
+                className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded border border-border/80 text-muted-foreground hover:bg-accent hover:text-foreground disabled:cursor-default disabled:opacity-35"
               >
                 <Icon name="ChevronLeft" className="size-3.5" />
               </button>
-              <div className="flex w-44 items-center gap-1.5" role="tablist" aria-label="Yearly Wrapped slides">
+              <div className="flex w-44 min-w-0 items-center gap-1.5" role="tablist" aria-label="Yearly Wrapped slides">
                 {Array.from({ length: YEARLY_SLIDE_COUNT }, (_, step) => (
                   <button
                     key={step}
@@ -344,7 +368,7 @@ function Story({
                   type="button"
                   aria-label="Replay story"
                   onClick={() => setSlide(0)}
-                  className="flex size-7 cursor-pointer items-center justify-center rounded border border-border/80 text-muted-foreground hover:bg-accent hover:text-foreground"
+                  className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded border border-border/80 text-muted-foreground hover:bg-accent hover:text-foreground"
                 >
                   <Icon name="RotateCcw" className="size-3" />
                 </button>
@@ -353,7 +377,7 @@ function Story({
                   type="button"
                   aria-label="Next slide"
                   onClick={() => setSlide((current) => Math.min(YEARLY_SUMMARY_SLIDE, current + 1))}
-                  className="flex size-7 cursor-pointer items-center justify-center rounded border border-border/80 text-muted-foreground hover:bg-accent hover:text-foreground"
+                  className="flex size-7 shrink-0 cursor-pointer items-center justify-center rounded border border-border/80 text-muted-foreground hover:bg-accent hover:text-foreground"
                 >
                   <Icon name="ChevronRight" className="size-3.5" />
                 </button>
@@ -415,43 +439,28 @@ function Story({
           }}
         />
         <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4">
-          {onSummary ? (
-            <>
-              <p role="status" className={cn("text-xs", status ? "font-medium text-primary-text" : "text-muted-foreground")}>
-                {status ?? "Made on this computer. Nothing is uploaded until you share."}
-              </p>
-              <div className="flex items-center gap-6">
-                {/* Saving and copying stay quiet text links: sharing is the point of the Story, so it gets the only button. */}
-                {([["Save image", () => act("saved", save)], ["Copy image", () => act("copied", () => copyPng(wrapped, tokensMode, chartMode), "Image copied.")]] as const).map(([label, run]) => (
-                  <button key={label} type="button" onClick={run} className="cursor-pointer text-[13px] text-muted-foreground underline-offset-4 hover:text-foreground hover:underline">{label}</button>
-                ))}
-                {/* The X logo is the name, so the label never spells it out. */}
-                <Button aria-label="Share on X" disabled={sharing} className="h-12 gap-1.5 px-7 text-base font-semibold" onClick={() => act("shared", share)}>
-                  {shareStage === "preparing" ? "Preparing..."
-                    : shareStage === "copied" ? `Copied · Paste (${pasteKey})`
-                    : <>Share on<svg viewBox="0 0 24 24" fill="currentColor" className="size-4" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z" /></svg></>}
-                </Button>
-              </div>
-            </>
-          ) : (
-            <>
-              <p className="text-xs text-muted-foreground">
-                Slide {slide + 1} of {YEARLY_SLIDE_COUNT} · Click or press arrow keys to continue.
-              </p>
-              <div className="flex items-center gap-6">
-                <button
-                  type="button"
-                  onClick={() => setSlide(YEARLY_SUMMARY_SLIDE)}
-                  className="cursor-pointer text-[13px] text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
-                >
-                  Skip to share card
-                </button>
-                <Button className="h-12 gap-1.5 px-7 text-base font-semibold" onClick={() => setSlide((current) => Math.min(YEARLY_SUMMARY_SLIDE, current + 1))}>
+          <p role="status" className={cn("text-xs", message ? "font-medium text-primary-text" : "text-muted-foreground @max-[560px]:hidden")}>
+            {message ?? (onSummary ? "Made on this computer. Nothing is uploaded until you share." : `Slide ${slide + 1} of ${YEARLY_SLIDE_COUNT} · Click or press arrow keys to continue.`)}
+          </p>
+          <div className="ml-auto flex items-center gap-6 @max-[560px]:gap-3">
+            {/* Every slide can be copied and shared (David, 2027-01-01). These stay quiet text links, so Share and Next stand out. */}
+            {links.map(([label, run]) => (
+              <button key={label} type="button" disabled={stale} onClick={run} className={cn("cursor-pointer text-[13px] whitespace-nowrap text-muted-foreground underline-offset-4 hover:text-foreground hover:underline disabled:pointer-events-none disabled:opacity-50", label === "Skip to share card" && "@max-[560px]:hidden")}>{label}</button>
+            ))}
+            <div className="flex items-center gap-3">
+              {/* The X logo is the name, so the label never spells it out. */}
+              <Button aria-label="Share on X" variant={onSummary ? "default" : "outline"} disabled={sharing || stale} className={FOOTER_BUTTON} onClick={() => act("shared", share)}>
+                {shareStage === "preparing" ? "Preparing..."
+                  : shareStage === "copied" ? `Copied · Paste (${pasteKey})`
+                  : <>Share on<svg viewBox="0 0 24 24" fill="currentColor" className="size-4" aria-hidden="true"><path d="M18.244 2.25h3.308l-7.227 8.26 8.502 11.24H16.17l-5.214-6.817L4.99 21.75H1.68l7.73-8.835L1.254 2.25H8.08l4.713 6.231zm-1.161 17.52h1.833L7.084 4.126H5.117z" /></svg></>}
+              </Button>
+              {onSummary ? null : (
+                <Button className={FOOTER_BUTTON} onClick={() => setSlide((current) => Math.min(YEARLY_SUMMARY_SLIDE, current + 1))}>
                   Next<Icon name="ArrowRight" className="size-4" aria-hidden="true" />
                 </Button>
-              </div>
-            </>
-          )}
+              )}
+            </div>
+          </div>
         </div>
       </DialogContent>
     </Dialog>
@@ -460,6 +469,8 @@ function Story({
 
 export function Wrapped() {
   const compact = useIsCompactViewport();
+  // A bottom sheet suits a tall, narrow screen. A zoomed-in window is short and wide: a sheet would cut off the picture and the buttons.
+  const sheet = useMediaQuery("(max-width: 767px) and (orientation: portrait)");
   const [periods, setPeriods] = useState(currentPeriods);
   const { primary: month, secondary } = periods;
   const [selectedPeriod, setSelectedPeriod] = useState(month);
@@ -563,15 +574,17 @@ export function Wrapped() {
         </div>
       ) : null}
       {open && activeWrapped ? (
-        <Story
-          wrapped={activeWrapped}
-          primaryPeriod={month}
-          secondaryPeriod={secondary}
-          selectedPeriod={selectedPeriod}
-          loadingPeriod={secondaryQuery.isFetching}
-          onSelectPeriod={setSelectedPeriod}
-          onClose={() => setOpen(false)}
-        />
+        <CompactViewportOverrideProvider isCompactViewport={sheet}>
+          <Story
+            wrapped={activeWrapped}
+            primaryPeriod={month}
+            secondaryPeriod={secondary}
+            selectedPeriod={selectedPeriod}
+            loadingPeriod={secondaryQuery.isFetching}
+            onSelectPeriod={setSelectedPeriod}
+            onClose={() => setOpen(false)}
+          />
+        </CompactViewportOverrideProvider>
       ) : null}
     </>
   );

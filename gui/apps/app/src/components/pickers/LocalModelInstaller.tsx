@@ -10,7 +10,9 @@ import type {
 } from "@cloudroom/sdk";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
+import { formatDownloadTime, formatSpeed } from "@/lib/display/download";
 import { sdk } from "@/lib/net/sdk";
+import { isLocalEngine } from "./model-picker-option";
 import { restartProviderModels } from "./ModelUnavailable";
 
 export const LOCAL_CAPABLE_PROVIDER_IDS = new Set(["pi", "acp-hermes-agent"]);
@@ -25,25 +27,11 @@ function isPendingDownload(item: LocalModelDownloadSnapshot): boolean {
   return item.status !== "done" && item.status !== "error";
 }
 
-function formatSpeed(bytesPerSecond: number): string {
-  const mb = bytesPerSecond / 1e6;
-  if (mb >= 10) return `${Math.round(mb)} MB/s`;
-  if (mb >= 1) return `${mb.toFixed(1)} MB/s`;
-  return `${Math.max(1, Math.round(bytesPerSecond / 1e3))} KB/s`;
-}
-
-function formatTimeLeft(seconds: number): string {
-  if (seconds < 60) return `${Math.max(1, seconds)}s left`;
-  const minutes = Math.ceil(seconds / 60);
-  if (minutes < 60) return `${minutes} min left`;
-  return `${Math.floor(minutes / 60)}h ${minutes % 60}m left`;
-}
-
 /** "112 MB/s · 24s left", or null when the speed is not known (older server, LM Studio, a stall). */
 export function describeDownloadSpeed(job: LocalModelDownloadSnapshot): string | null {
   if (!job.bytesPerSecond) return null;
   const speed = formatSpeed(job.bytesPerSecond);
-  return job.secondsLeft == null ? speed : `${speed} · ${formatTimeLeft(job.secondsLeft)}`;
+  return job.secondsLeft == null ? speed : `${speed} · ${formatDownloadTime(job.secondsLeft)} left`;
 }
 
 /** The detected local model that is this starter model, if it is already downloaded. Prefers built-in llama.cpp. */
@@ -83,7 +71,9 @@ async function findProviderModel(
   engine?: LocalEngineId | null,
 ): Promise<string | undefined> {
   const result = await restartProviderModels(queryClient, providerId, routing);
-  const models = [...result.models, ...result.selectedOnlyModels];
+  const models = [...result.models, ...result.selectedOnlyModels].filter((m) =>
+    isLocalEngine(m.routeProviderId ?? m.model),
+  );
   const target = localModelId.toLowerCase();
   const bareTarget = target.replace(/\.gguf$/iu, "");
   const matchesTarget = (model: string) => {
@@ -106,8 +96,7 @@ async function findProviderModel(
     const engineMatch = engineScoped.find((m) => matchesTarget(m.model));
     if (engineMatch) return engineMatch.model;
   }
-  const matched = models.find((m) => matchesTarget(m.model));
-  return (matched ?? models[0])?.model;
+  return models.find((m) => matchesTarget(m.model))?.model;
 }
 
 export function LocalModelInstaller({
@@ -243,7 +232,10 @@ export function LocalModelInstaller({
   const errorMessage =
     (failedDownload ? `${failedDownload.modelName}: ${failedDownload.error}` : null) ??
     (startDownload.error instanceof Error ? startDownload.error.message : null) ??
-    (selectInstalled.error instanceof Error ? selectInstalled.error.message : null);
+    (selectInstalled.error instanceof Error ? selectInstalled.error.message : null) ??
+    (selectInstalled.data?.kind === "selected" && !selectInstalled.data.model
+      ? `${providerLabel} doesn't list this local model. Check which models are enabled and try again.`
+      : null);
 
   return (
     <div className="flex min-h-40 flex-1 flex-col gap-2.5 px-2.5 py-2.5 text-xs text-muted-foreground">

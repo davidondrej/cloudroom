@@ -4,7 +4,7 @@ import {
   resolvedCodeThemeSchema,
 } from "./code-colors.js";
 import { isValidGitBranchName } from "./git-state.js";
-import { NEVER_STOP_DEFAULT_MODEL, currentModel } from "./model-levels.js";
+import { NEVER_STOP_DEFAULT_MODEL, currentModel } from "./latest-models.js";
 import { flag, nonEmpty, num, positive, text } from "./shapes.js";
 import { completedTurnDisplaySchema } from "./thread-basics.js";
 
@@ -96,6 +96,8 @@ export const appSettingsSchema = z.strictObject({
   neverStopModel: nonEmpty.transform(currentModel).default(NEVER_STOP_DEFAULT_MODEL),
   /** Moves them back once the limit resets. */
   neverStopAutoReturn: flag.default(true),
+  /** Lets Cloudroom Agent answer when the first message to another agent fails. */
+  firstMessageFallback: flag.default(true),
   providerAutoUpdate: z.array(nonEmpty).default([]),
   hiddenProviderIds: z.array(nonEmpty).default([]),
   /** Empty: the default first, then the most used. */

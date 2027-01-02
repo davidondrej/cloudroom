@@ -32,10 +32,12 @@ describe("plugin host worker lifecycle", () => {
     const artifactPath = join(root, "host.mjs");
     const dataDir = join(root, "data");
     const workerTempDir = join(root, "temp");
+    const privateTempDir = join(root, "private");
     await Promise.all([
       writeFile(artifactPath, artifactSource),
       mkdir(dataDir),
       mkdir(workerTempDir),
+      mkdir(privateTempDir),
     ]);
     const child = fork(
       workerEntryPath,
@@ -45,6 +47,7 @@ describe("plugin host worker lifecycle", () => {
         "generation-1",
         dataDir,
         workerTempDir,
+        privateTempDir,
         String(disposeTimeoutMs),
       ],
       { stdio: ["ignore", "ignore", "pipe", "ipc"] },

@@ -52,7 +52,7 @@ Look once. Then send all the steps you already know in one call.
    - Rows with `actions=[]` ignore background clicks. Add `"delivery_mode":"foreground"` inside that action.
 4. Read the reply as it is. It is plain text: each step, then the whole window after the last one, with fresh tokens. That is your next look.
    - `ok` alone proves nothing. Check the window in the reply.
-   - `stale or no longer running` means the window closed.
+   - `window_not_found` means the window closed.
    - Add `"observe":{"include_screenshot":true}` when the tree can't tell you.
    - Always add it before you submit a form. The tree can mislabel fields.
 5. A step failed? The call stopped there. The reply says whether that step may have acted. Check the window, then send only what's left.

@@ -170,7 +170,6 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Navigation", "sidebar"],
     ["Auto-lift active projects", "sidebar sort order recent activity top"],
     ["Collapse subagents", "sidebar child threads subthreads fold hide expand"],
-    ["Subagent bar", "child threads subthreads top bar header hide show"],
     ["Archived threads", "sidebar archive line footer hide show"],
     ["Harness icons", "sidebar claude code codex provider agent logo"],
     ["Source code", "syntax highlighting renderer"],
@@ -286,6 +285,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
   ]),
   ...entries("limits", "Never Stop", [
     ["Never Stop", "plan limit reset failover fallback model bridge auto-continue cloudroom agent"],
+    ["Answer failed first messages", "never stop fallback deepseek first message failed not signed in"],
   ]),
   ...entries("limits", "Retry", [
     ["Retry", "provider retry overload rate limit wait reset"],

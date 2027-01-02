@@ -37,8 +37,8 @@ import type {
 import {
   NEVER_STOP_DEFAULT_MODEL,
   currentModel,
+  followModel,
   reasoningLevelSchema,
-  versionsOf,
 } from "@cloudroom/domain";
 import type {
   CreateExecutionInputSources,
@@ -80,6 +80,7 @@ import {
 import {
   usePromptBoxEnvironmentPreference,
   usePromptBoxModelPreference,
+  usePromptBoxNewestAtPick,
   usePromptBoxPermissionModePreference,
   usePromptBoxProviderPreference,
   usePromptBoxReasoningLevelPreference,
@@ -684,6 +685,8 @@ export function useThreadCreationOptions(
   const [coreReasoning, setCoreReasoning] = useState<ReasoningLevel>();
   const { setValue: setStoredSelectedModel, value: storedSelectedModel } =
     usePromptBoxModelPreference(effectiveProviderId);
+  const { setValue: setNewestAtPick, value: newestAtPick } =
+    usePromptBoxNewestAtPick(effectiveProviderId);
   const { setValue: setStoredReasoningLevel, value: storedReasoningLevel } =
     usePromptBoxReasoningLevelPreference(effectiveProviderId);
   const { setValue: setStoredServiceTier, value: storedServiceTier } =
@@ -699,17 +702,26 @@ export function useThreadCreationOptions(
         ? renderedThreadSelections.selectedModel
         : "")
     : renderedThreadSelections.selectedModel;
-  // A new thread starts on the newest version of a Cloudroom model, never on one this account can't use, and never
-  // on another provider's copy (Pi and OpenCode list both).
-  const cloudroomModels = (hostModels ?? []).filter(({ model }) => model.startsWith("cloudroom/"));
-  const newest =
-    usesStoredCreateSelections && pickedModel.startsWith("cloudroom/")
-      ? (versionsOf(currentModel(pickedModel), cloudroomModels)[0]?.model ?? currentModel(pickedModel))
-      : pickedModel;
-  const rawSelectedModel =
-    usesStoredCreateSelections && lockedModels.includes(newest)
+  // A new thread starts on the newest version of the last pick, never on one this account can't use. Going back to an
+  // older version sticks until the next one comes out.
+  const newest = followModel(
+    pickedModel,
+    (cloudModels ?? hostModels ?? []).map(({ model }) => model),
+    true,
+  );
+  useEffect(() => {
+    if (usesStoredCreateSelections && modelCatalogIsVerified && newestAtPick === "?")
+      setNewestAtPick(newest);
+  }, [modelCatalogIsVerified, newest, newestAtPick, setNewestAtPick, usesStoredCreateSelections]);
+  const keepsPick =
+    newestAtPick === "?" ||
+    (newestAtPick !== "" && followModel(newestAtPick, [newest], true) === newestAtPick);
+  const startModel = keepsPick ? currentModel(pickedModel) : newest;
+  const rawSelectedModel = !usesStoredCreateSelections
+    ? pickedModel
+    : lockedModels.includes(startModel)
       ? NEVER_STOP_DEFAULT_MODEL
-      : newest;
+      : startModel;
   const rawServiceTier = usesStoredCreateSelections
     ? storedServiceTier ||
       (effectiveProviderMatchesInitialProvider
@@ -899,6 +911,8 @@ export function useThreadCreationOptions(
     effectiveProviderId === readyProviderId
       ? "client-preference"
       : undefined;
+  // The server must run what the composer shows for a model that moved up by itself, not the project's last settings.
+  const hasMoved = rawSelectedModel !== pickedModel;
   const executionInputSources = useMemo(
     () =>
       buildExecutionInputSources({
@@ -913,9 +927,9 @@ export function useThreadCreationOptions(
         scope,
         storedValues: {
           selectedProviderId: storedProviderId,
-          selectedModel: storedSelectedModel,
-          serviceTier: storedServiceTier,
-          reasoningLevel: storedReasoningLevel,
+          selectedModel: hasMoved ? rawSelectedModel : storedSelectedModel,
+          serviceTier: hasMoved ? (serviceTier ?? "") : storedServiceTier,
+          reasoningLevel: hasMoved ? reasoningLevel : storedReasoningLevel,
           permissionMode: storedPermissionMode,
         },
         touchedFields: touchedFieldsPendingReset
@@ -925,7 +939,9 @@ export function useThreadCreationOptions(
     [
       effectiveProviderId,
       effectiveInitialProviderSource,
+      hasMoved,
       permissionMode,
+      rawSelectedModel,
       reasoningLevel,
       scope,
       selectedModel,

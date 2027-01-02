@@ -248,6 +248,7 @@ describe("desktop preload browser API", () => {
       "onSnapshot",
       "onState",
       "openFullDiskAccessSettings",
+      "refreshIfChanged",
       "releaseControl",
       "reload",
       "setBounds",

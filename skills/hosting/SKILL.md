@@ -1,17 +1,17 @@
 ---
 name: hosting
-description: Deploy static and full-stack web apps on *.cloudroom.page with `room-cli deploy`, share private sites, and store app assets with `room-cli storage --site`. Every plan for static; paid plans for full-stack. Billed in Cloud Credits.
+description: Deploy static sites on *.cloudroom.page on any plan with `room-cli deploy`, share private sites, and store app assets with `room-cli storage --site`. Full-stack hosting is available on paid plans only when enabled. Billed in Cloud Credits.
 ---
 
 # Cloudroom Hosting
 
-Host static and full-stack web apps on `*.cloudroom.page`.
+Use `room-cli deploy dist --static` only for sites that work without a server. Replace `dist` with the built folder.
 Store app assets in R2 without leaving Cloudroom.
 
 ## Rules
 
 - **Static sites:** Every plan. Public sites need a paid plan. 1 Cloud Credit/day + 1 per 20 visits (160 files). Stored assets (`--site`): 100 credits/GB-month.
-- **Full-stack apps:** Paid plans, up to 5 apps per user (20 sites total). Default VM is `256m` (0.5 vCPU, 256 MB RAM, 2 GB `/data` with SQLite + Litestream to R2) at **10 credits/active hour** (~7,200/mo always-on). Size tiers (`--size`): `256m`, `512m`, `1g`, `2g`, `4g` (linear rate).
+- **Full-stack apps:** Even on a paid plan, `--start`, auto-detected servers and `room-cli app` require Cloudroom to enable full-stack hosting. Up to 5 apps per user (20 sites total). Default VM is `256m` (0.5 vCPU, 256 MB RAM, 2 GB `/data` with SQLite + Litestream to R2) at **10 credits/active hour** (~7,200/mo always-on). Size tiers (`--size`): `256m`, `512m`, `1g`, `2g`, `4g` (linear rate).
 - **Visibility & sharing:** Private by default. Existing sites keep visibility on redeploy. Pass `--public` only when asked. Share private sites by invited email or revocable link (`room-cli deploy share`).
 - **Caps:** 100 MB per deploy, 2,000 files per static deploy, 5 GB `--site` storage.
 

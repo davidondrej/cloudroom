@@ -3,6 +3,7 @@
 // publish-site.ts runs it where the project lives: on the user's computer (`host.run_script`) or in a Cloud sandbox
 // (`runOnVm`). Only in a Cloud sandbox (`INPUT.build`) does it run the project's build. On the user's computer it runs
 // no project code: sandboxed agents can write the project, and this runs outside every sandbox (docs/scopes/security.md).
+// link-name.ts asks it what a shared port shows (`INPUT.describe`), to name its link.
 // Node built-ins only. It gets `const INPUT = {…}` as its first line and prints one line of JSON.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync, writeFileSync } from "node:fs";
@@ -245,4 +246,58 @@ async function page() {
   await answer({ ...site, page: name, files: [...files] });
 }
 
-await (INPUT.page ? page() : build()).catch((error) => fail("failed", { message: String(error?.message ?? error) }));
+/** The title of a port's page: "" without one, null when no server answers there yet. */
+async function pageTitle(port) {
+  let url = new URL(`http://localhost:${Number(port)}/`);
+  try {
+    for (let hop = 0; hop < 4; hop++) {
+      // A dev server builds its page on the first visit, which takes a few seconds.
+      const response = await fetch(url, { headers: { accept: "text/html" }, redirect: "manual", signal: AbortSignal.timeout(8_000) });
+      const next = response.headers.get("location");
+      if (!next) return await titleIn(response.body ?? []);
+      const to = new URL(next, url);
+      // Another site's title, like a sign-in page's, says nothing about this app.
+      if (to.host !== url.host) return "";
+      url = to;
+    }
+  } catch (error) {
+    if (error?.cause?.code === "ECONNREFUSED") return null;
+  }
+  return "";
+}
+
+async function titleIn(chunks) {
+  const decoder = new TextDecoder();
+  let html = "";
+  for await (const chunk of chunks) {
+    html += decoder.decode(chunk, { stream: true });
+    if (html.length > 200_000 || /<\/title>/i.test(html)) break;
+  }
+  return (/<title[^>]*>([^<]*)/i.exec(html)?.[1] ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
+}
+
+/** What a port shows, to name its link: the `folder` its server runs in, its end (`place`), and the page's title. `busy`:
+ *  the ports in `INPUT.named` with a server from that folder too. Waits for a server that just started. */
+async function describe() {
+  const since = Date.now();
+  let title = await pageTitle(INPUT.port);
+  while (title === null && Date.now() - since < 10_000) {
+    await new Promise((done) => setTimeout(done, 250));
+    title = await pageTitle(INPUT.port);
+  }
+  if (title === null) await fail("not_running");
+  const home = real(homedir()), at = listener(INPUT.port)[0];
+  // A container's port belongs to Docker, whose own folder says nothing.
+  const folder = at && at !== "/" && at !== home && !at.includes("/Library/Containers/") ? at : null;
+  // A server whose first page is elsewhere. Never through a link: a sandboxed agent can write this folder.
+  const index = folder && join(folder, "index.html");
+  if (!title && index && lstatSync(index, { throwIfNoEntry: false })?.isFile()) title = await titleIn([Buffer.from(text(index))]);
+  const others = folder ? INPUT.named.filter((other) => other.port !== INPUT.port && other.folder === folder) : [];
+  await answer({
+    ok: true, folder, title,
+    place: folder ? (holds(home, folder) ? relative(home, folder) : folder).split(/[\\/]/).filter(Boolean).slice(-4).join("/") : "",
+    busy: others.filter((other) => listener(other.port)[0] === folder).map((other) => other.port),
+  });
+}
+
+await (INPUT.describe ? describe() : INPUT.page ? page() : build()).catch((error) => fail("failed", { message: String(error?.message ?? error) }));

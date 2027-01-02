@@ -543,6 +543,8 @@ export async function fetchRemoteBaseBranch(args: {
                 "fetch",
                 "--quiet",
                 "--no-recurse-submodules",
+                // The checkout's config names the remote.
+                "--end-of-options",
                 remoteBase.remote,
                 refspec,
               ],

@@ -266,7 +266,7 @@ it("adds newer built-in Claude Code versions to an older list above their family
     .spyOn(appQueryClient, "ensureQueryData")
     .mockRejectedValue(new Error("offline"));
   try {
-    const row = (model: string, isDefault = false) => ({ model, isDefault });
+    const row = (model: string, isDefault = false) => ({ id: model, model, isDefault });
     const computer = {
       providers: [],
       models: [

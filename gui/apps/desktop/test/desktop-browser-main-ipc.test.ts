@@ -111,6 +111,8 @@ class RecordingDesktopBrowserViewManager implements DesktopBrowserViewManager {
 
   setPageTools(): void {}
 
+  refreshIfChanged(): void {}
+
   async captureTab(): Promise<never> {
     throw new Error("Not used by renderer IPC");
   }

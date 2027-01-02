@@ -481,9 +481,9 @@ export class ConnectTunnelClient {
     return {
       kind: "ok",
       resolved: {
-        origin: `http://127.0.0.1:${port}`,
+        origin: `http://localhost:${port}`,
         publicOrigin: buildMachineSharePublicOrigin(identity, port),
-        host: `127.0.0.1:${port}`,
+        host: `localhost:${port}`,
       },
     };
   }

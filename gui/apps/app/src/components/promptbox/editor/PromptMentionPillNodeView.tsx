@@ -15,7 +15,7 @@ import { promptMentionClipboardDataAttributes } from "@/components/promptbox/men
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { PromptMentionLinkContext } from "./prompt-mention-link";
 import { parsePromptEditorMentionAttrs } from "./prompt-editor-serialization";
-import { useThreadTitleDisplayText } from "@/components/thread/ThreadTitleMentions";
+import { useLiveThreadName } from "@/components/thread/ThreadTitleMentions";
 
 // Pills paint their own selected tint (see `.prompt-mention-selected`), so
 // they hide the native highlight. Skills and harness commands are plain text
@@ -26,8 +26,10 @@ const EDITOR_PILL_CLASS =
 export function PromptMentionPillNodeView({ node }: NodeViewProps) {
   const resolveLink = useContext(PromptMentionLinkContext);
   const attrs = parsePromptEditorMentionAttrs(node.attrs);
-  const threadDisplayLabel = useThreadTitleDisplayText(
-    attrs?.resource.kind === "thread" ? attrs.resource.label : "",
+  const thread = attrs?.resource.kind === "thread" ? attrs.resource : null;
+  const threadDisplayLabel = useLiveThreadName(
+    thread?.threadId ?? null,
+    thread?.label ?? "",
   );
   const fallbackSerializedText =
     typeof node.attrs.serializedText === "string"

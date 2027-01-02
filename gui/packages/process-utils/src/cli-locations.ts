@@ -316,6 +316,16 @@ export function findCliExecutable(
     env,
   );
   const found = selectCliCandidate(cli, candidates);
+  // OpenCode Desktop's .deb puts its GUI on PATH and its CLI beside the app (#5139).
+  if (
+    process.platform === "linux" &&
+    cli === "opencode" &&
+    (found === "/usr/bin/opencode" ||
+      (found === "/bin/opencode" && realpathSync("/bin") === "/usr/bin"))
+  ) {
+    const bundled = "/usr/share/opencode/opencode-cli";
+    if (isExecutableFile(bundled)) return bundled;
+  }
   if (found || process.platform !== "win32" || cli !== "hermes") return found;
 
   const local = env.LOCALAPPDATA?.trim();

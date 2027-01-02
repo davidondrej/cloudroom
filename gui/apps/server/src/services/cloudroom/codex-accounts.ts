@@ -23,6 +23,8 @@ const USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 const SIGN_IN_MS = 10 * 60_000;
 const BROWSER_FINISHED_TTL_MS = 2 * 60_000;
 const USAGE_MS = 5 * 60_000;
+// A failed Local turn checks the login it used at once; repeat failures on it wait a minute (#4704).
+const CHECK_MS = 60_000;
 // The website renews a token once it has 5 of its 10 days left, so 4 days left means a renewal was missed.
 const TOKEN_MARGIN_MS = 4 * 86_400_000;
 
@@ -81,6 +83,7 @@ const tokensSchema = z.object({ access_token: z.string().min(1), refresh_token: 
 export type CodexAccountView = { id: string; name: string | null; email: string | null; plan: string | null; inUse: boolean; error: string | null; credits: Credits; windows: Window[] };
 export type CodexAccountsRequest =
   | { action: "list" }
+  | { action: "check"; id: string }
   | { action: "start" }
   | { action: "poll"; sessionId: string }
   | { action: "use"; id: string | null }
@@ -109,7 +112,26 @@ async function postJson(url: string, body: Record<string, string>, form = false)
 export class CodexAccounts {
   private cached: Cached | null | undefined;
   private loading: Promise<Cached | null> | null = null;
-  private readonly usage = new Map<string, { windows: Window[]; credits: Credits; error: string | null; at: number }>();
+  /** Keyed by access token, so a new sign-in or renewal is read again (#4704). `renewed`: a 401 renewal gave this token
+   *  and OpenAI rejected it too, so only a failed turn renews it again. */
+  private readonly usage = new Map<
+    string,
+    {
+      windows: Window[];
+      credits: Credits;
+      error: string | null;
+      at: number;
+      renewed?: boolean;
+    }
+  >();
+  /** Reply order (#4704): `session` moves on sign-out or an account change, `arrived` counts replies, `sent` numbers
+   *  the user's changes and `kept` is the newest one kept. */
+  private session = 0;
+  private arrived = 0;
+  private sent = 0;
+  private kept = 0;
+  /** When each account's token was last checked, after a failed turn or a usage 401 (#4704). */
+  private readonly checked = new Map<string, number>();
   /** Each pending sign-in keeps the Cloudroom account that started it: its tokens go to that account or nowhere. */
   private readonly signIns = new Map<string, { authId: string; userCode: string; expiresAt: number; account: SandboxAccount }>();
   private browserSignInRun: BrowserCodexSignIn | null = null;
@@ -146,6 +168,11 @@ export class CodexAccounts {
   /** Drops pending sign-ins, on sign-out or an account change. */
   reset(): void {
     this.signIns.clear();
+    this.checked.clear();
+    this.usage.clear();
+    this.session++;
+    this.cached = undefined;
+    this.loading = null;
     this.cancelBrowserSignIn();
   }
 
@@ -312,6 +339,14 @@ export class CodexAccounts {
     if (input.action === "start") return this.start();
     if (input.action === "poll") return this.poll(input.sessionId);
     if (input.action === "list") return this.view(await this.load());
+    // A Local turn on this account failed: its token is read now, whatever the last usage read said (#4704).
+    if (input.action === "check") {
+      const state = await this.load();
+      const account = state?.accounts.find((each) => each.id === input.id);
+      if (account && this.due(account.id))
+        await this.measure(account, () => true, 0);
+      return this.view(await this.load(), false);
+    }
     const previous = await this.load().catch(() => null);
     const before = previous?.selected ?? null;
     const name = (from: Remote | null, id: string | null) => {
@@ -332,13 +367,34 @@ export class CodexAccounts {
     return this.view(state);
   }
 
-  private async view(state: Cached | null): Promise<{ signedIn: boolean; accounts: CodexAccountView[] }> {
+  private async view(
+    state: Cached | null,
+    measure = true,
+  ): Promise<{ signedIn: boolean; accounts: CodexAccountView[] }> {
     if (!state) return { signedIn: false, accounts: [] };
-    await Promise.all(state.accounts.map(account => this.measure(account)));
+    const { selected, userId } = state,
+      { arrived, session } = this;
+    // Only the selected account renews on a usage 401: the others show the error (#4704).
+    if (measure)
+      await Promise.all(
+        state.accounts.map((account) =>
+          this.measure(
+            account,
+            () =>
+              account.id === selected &&
+              !this.usage.get(account.accessToken)?.renewed &&
+              this.due(account.id),
+          ),
+        ),
+      );
+    // A reply arrived meanwhile: show what is kept now, or nothing after sign-out (#4704).
+    if (this.session !== session) return { signedIn: false, accounts: [] };
+    if (this.arrived !== arrived && this.cached?.userId === userId)
+      state = this.cached;
     return {
       signedIn: true,
       accounts: state.accounts.map(account => {
-        const measured = this.usage.get(account.id);
+        const measured = this.usage.get(account.accessToken);
         return {
           id: account.id, name: account.name, email: account.email, plan: account.plan, inUse: account.id === state.selected,
           error: account.error ?? measured?.error ?? null, credits: measured?.credits ?? null,
@@ -355,44 +411,139 @@ export class CodexAccounts {
       if (this.cached !== null) { this.cached = null; await rm(this.path, { force: true }).catch(() => {}); }
       return null;
     }
-    if (this.cached === undefined) this.cached = await readFile(this.path, "utf8").then(text => JSON.parse(text) as Cached, () => null);
+    if (this.cached === undefined) {
+      const session = this.session;
+      const saved = await readFile(this.path, "utf8").then(
+        (text) => JSON.parse(text) as Cached,
+        () => null,
+      );
+      if (this.session !== session) return null;
+      // A reply kept during the read is newer (#4704).
+      if (this.cached === undefined) this.cached = saved;
+    }
     const cached = this.cached?.userId === account.userId ? this.cached : null;
     const selected = cached?.accounts.find(each => each.id === cached.selected);
     const fresh = cached && Date.now() - cached.at < (cached.accounts.length ? 10 : 60) * 60_000 && (!selected?.expiresAt || selected.expiresAt - Date.now() > TOKEN_MARGIN_MS);
     if (fresh && !force) return cached;
-    this.loading ??= this.remember(account, { action: "list" }).finally(() => { this.loading = null; });
-    return this.loading.catch((error: unknown) => { if (cached && !force) return cached; throw error; });
+    if (!this.loading) {
+      const loading = this.remember(account, { action: "list" }).finally(() => {
+        if (this.loading === loading) this.loading = null;
+      });
+      this.loading = loading;
+    }
+    return this.loading.catch((error: unknown) => {
+      const now = this.cached;
+      if (cached && !force && now?.userId === cached.userId) return now;
+      throw error;
+    });
   }
 
   private async save(body: Record<string, unknown>, expected?: SandboxAccount): Promise<Cached> {
     const account = expected ?? await this.account();
     if (!account) throw signInRequired();
-    return this.remember(account, body);
-  }
-
-  private async remember(account: SandboxAccount, body: Record<string, unknown>): Promise<Cached> {
-    const state: Cached = { ...remoteSchema.parse(await this.call(body, account)), userId: account.userId, at: Date.now() };
-    this.cached = state;
-    const temp = `${this.path}.${randomUUID()}.tmp`;
-    await writeFile(temp, JSON.stringify(state), { mode: 0o600 }).then(() => rename(temp, this.path)).catch(() => rm(temp, { force: true }));
+    const state = await this.remember(account, body);
+    if (!state) throw signInRequired();
     return state;
   }
 
-  private async measure(account: Remote["accounts"][number]): Promise<void> {
-    const previous = this.usage.get(account.id);
-    if (previous && Date.now() - previous.at < USAGE_MS) return;
-    try {
-      const response = await fetch(USAGE_URL, {
-        redirect: "error", signal: AbortSignal.timeout(5_000),
-        headers: { authorization: `Bearer ${account.accessToken}`, "chatgpt-account-id": account.accountId ?? "", originator: "cloudroom", accept: "application/json" },
+  /** Keeps a reply and returns what is kept, or null after sign-out or an account change (#4704). */
+  private async remember(
+    account: SandboxAccount,
+    body: Record<string, unknown>,
+  ): Promise<Cached | null> {
+    const { session, arrived } = this;
+    const change = body.action !== "list" && body.action !== "renew";
+    const mine = change ? ++this.sent : this.sent;
+    const reply = remoteSchema.parse(await this.call(body, account));
+    const current = await this.account().catch(() => null);
+    if (this.session !== session || current?.userId !== account.userId)
+      return null;
+    const quiet = this.arrived++ === arrived;
+    // A user's change loses only to one started later. A list or renewal also loses to any change since it was sent.
+    // A reply that overlapped another may hold an older token, so the next read asks the website (#4704).
+    const keep = change ? mine > this.kept : quiet && mine === this.sent;
+    if (keep && change) this.kept = mine;
+    const state: Cached =
+      keep || this.cached?.userId !== account.userId
+        ? {
+            ...reply,
+            userId: account.userId,
+            at: keep && quiet ? Date.now() : 0,
+          }
+        : { ...this.cached, at: 0 };
+    this.cached = state;
+    const temp = `${this.path}.${randomUUID()}.tmp`;
+    await writeFile(temp, JSON.stringify(state), { mode: 0o600 })
+      .then(() => {
+        if (this.cached !== state) throw new Error("A newer reply was kept.");
+        return rename(temp, this.path);
+      })
+      .catch(() => rm(temp, { force: true }));
+    return state;
+  }
+
+  /** Repeat failures and overlapping reads share one check of a token, at most once a minute. */
+  private due(id: string): boolean {
+    const last = this.checked.get(id);
+    if (last !== undefined && Date.now() - last < CHECK_MS) return false;
+    this.checked.set(id, Date.now());
+    return true;
+  }
+
+  /** On a usage 401, `renew()` says whether to ask the website to renew the token now: OpenAI can stop accepting one
+   *  with days left, as after a plan change, and Local turns then get the new one (#4704). */
+  private async measure(
+    account: Remote["accounts"][number],
+    renew: () => boolean,
+    maxAge = USAGE_MS,
+  ): Promise<void> {
+    const previous = this.usage.get(account.accessToken);
+    if (previous && Date.now() - previous.at < maxAge) return;
+    const usageOf = (of: Remote["accounts"][number]) =>
+      fetch(USAGE_URL, {
+        redirect: "error",
+        signal: AbortSignal.timeout(5_000),
+        headers: {
+          authorization: `Bearer ${of.accessToken}`,
+          "chatgpt-account-id": of.accountId ?? "",
+          originator: "cloudroom",
+          accept: "application/json",
+        },
       });
+    let token = account.accessToken,
+      renewed = false;
+    try {
+      let response = await usageOf(account);
+      // An older website answers 400: the 401 shows, as before.
+      if (response.status === 401 && !account.error && renew()) {
+        const fresh = (
+          await this.save({ action: "renew", id: account.id }).catch(() => null)
+        )?.accounts.find((each) => each.id === account.id);
+        if (fresh?.error) throw new Error(fresh.error);
+        if (fresh && fresh.accessToken !== account.accessToken) {
+          token = fresh.accessToken;
+          renewed = true;
+          response = await usageOf(fresh);
+        }
+      }
       if (!response.ok) throw new Error(`Codex usage failed (HTTP ${response.status}).`);
       const usage = usageSchema.parse(await response.json());
       const windows = ([["Primary limit", usage.rate_limit?.primary_window], ["Secondary limit", usage.rate_limit?.secondary_window]] as const)
         .flatMap(([fallback, window]) => window ? [{ label: label(window.limit_window_seconds, fallback), usedPercent: window.used_percent, resetsAt: window.reset_at ? window.reset_at < 1e12 ? window.reset_at * 1_000 : window.reset_at : null }] : []);
-      this.usage.set(account.id, { windows, credits: creditsInUse(usage, windows), error: null, at: Date.now() });
+      this.usage.set(token, {
+        windows,
+        credits: creditsInUse(usage, windows),
+        error: null,
+        at: Date.now(),
+      });
     } catch (error) {
-      this.usage.set(account.id, { windows: previous?.windows ?? [], credits: previous?.credits ?? null, error: error instanceof Error ? error.message : String(error), at: Date.now() });
+      this.usage.set(token, {
+        windows: previous?.windows ?? [],
+        credits: previous?.credits ?? null,
+        error: error instanceof Error ? error.message : String(error),
+        at: Date.now(),
+        renewed: renewed || previous?.renewed,
+      });
     }
   }
 

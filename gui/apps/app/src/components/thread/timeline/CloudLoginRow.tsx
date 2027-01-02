@@ -126,7 +126,8 @@ export function CloudLoginRow({ row, provider, latest, className }: { row: Threa
   if (sw.switchingChecklist) return sw.switchingChecklist(cloudLoginTitle(provider), className);
   if (!latest || !status) return null;
   if (status.sessionId) {
-    if (thread?.providerId && thread.providerId !== provider) {
+    // Grok Build runs on Cursor's login, so there it did reconnect.
+    if (thread?.providerId && thread.providerId !== provider && !(provider === "acp-cursor" && thread.providerId === "acp-grok")) {
       const to = sw.agentOf(thread.providerId);
       return (
         <p className={cn("flex flex-wrap items-center gap-2 py-1 text-sm text-muted-foreground", className)}>

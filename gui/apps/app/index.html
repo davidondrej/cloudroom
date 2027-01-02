@@ -134,6 +134,136 @@
         if (darkTheme) document.documentElement.classList.add("dark");
       })();
     </script>
+    <style>
+      @layer base {
+        :where(body) {
+          background-color: var(--background, #f4f4f4);
+        }
+        :where(.dark body) {
+          background-color: var(--background, #101010);
+          color: var(--foreground, #ededed);
+        }
+      }
+    </style>
+    <script>
+      // A saved module from another build that doesn't fit this one, or a
+      // failed entry script/stylesheet tag, stops the app before React mounts,
+      // where neither AppErrorBoundary nor main.tsx sees it, and the service
+      // worker serves it again on every load (#4581). Same rule, limit and
+      // saved code as reloadForMissingCode in src/components/AppErrorBoundary.tsx.
+      // Runs in <head> with capture:true so failed <link>/<script> tags are caught.
+      (function () {
+        var MISMATCHED_CODE =
+          /Importing binding name .+ (?:is not found|cannot be resolved)|does(?:n't| not) provide an export named|conflicting star exports|import not found|ambiguous indirect export/i;
+        var RELOAD_DELAY_MS = 600;
+        var evaluating = true;
+        document.addEventListener("DOMContentLoaded", function () {
+          evaluating = false;
+        });
+        function isOwnAsset(file) {
+          if (!file) return false;
+          try {
+            var url = new URL(file, location.href);
+            return (
+              url.origin === location.origin &&
+              url.pathname.indexOf("/assets/") === 0
+            );
+          } catch {
+            return false;
+          }
+        }
+        function recover(message, file, assetKind) {
+          var root = document.getElementById("root");
+          if (assetKind !== "stylesheet" && root && root.firstChild) return;
+          var own = isOwnAsset(file);
+          if (
+            !assetKind &&
+            !(evaluating && own) &&
+            !MISMATCHED_CODE.test(message)
+          )
+            return;
+          try {
+            if (
+              Date.now() -
+                Number(sessionStorage.getItem("cloudroom:chunk-reload")) <
+              60000
+            )
+              return;
+            sessionStorage.setItem(
+              "cloudroom:chunk-reload",
+              String(Date.now()),
+            );
+          } catch {
+            return;
+          }
+          // The relay marks its own page when the Mac is asleep. Then only the
+          // app's files come back (from the relay), so the plugins and saved
+          // page stay until the Mac answers again.
+          var macOff = document.querySelector(
+            'meta[name="cloudroom-mac-offline"][content="1"]',
+          );
+          var saved =
+            navigator.onLine === false || typeof caches === "undefined"
+              ? []
+              : [
+                  caches.delete("cloudroom-assets"),
+                  !macOff && caches.delete("cloudroom-plugins"),
+                  !macOff &&
+                    caches.open("cloudroom-shell").then(function (shell) {
+                      return shell.delete("/");
+                    }),
+                  navigator.serviceWorker &&
+                    navigator.serviceWorker
+                      .getRegistration()
+                      .then(function (worker) {
+                        return worker && worker.update();
+                      }),
+                ];
+          var settle = Promise.all([
+            Promise.allSettled(saved),
+            new Promise(function (resolve) {
+              setTimeout(resolve, RELOAD_DELAY_MS);
+            }),
+          ]);
+          Promise.race([
+            settle,
+            new Promise(function (resolve) {
+              setTimeout(resolve, 3000);
+            }),
+          ]).then(function () {
+            var liveRoot = document.getElementById("root");
+            if (assetKind !== "stylesheet" && liveRoot && liveRoot.firstChild)
+              return;
+            location.reload();
+          });
+        }
+        window.addEventListener(
+          "error",
+          function (event) {
+            var target = event && event.target;
+            if (target && target !== window && target.tagName) {
+              var tag = String(target.tagName).toUpperCase();
+              if (tag === "SCRIPT" && isOwnAsset(target.src)) {
+                recover("script load failed", target.src, "script");
+                return;
+              }
+              if (tag === "LINK" && isOwnAsset(target.href)) {
+                var rel = String(target.rel || "").toLowerCase();
+                if (rel === "stylesheet" || rel === "modulepreload") {
+                  recover("link load failed", target.href, rel);
+                }
+                return;
+              }
+            }
+            recover(String(event.message), event.filename, "");
+          },
+          true,
+        );
+        window.addEventListener("unhandledrejection", function (event) {
+          recover(String(event.reason && event.reason.message), "", "");
+        });
+      })();
+    </script>
   </head>
   <body class="room-app-shell">
     <!-- Phone boot checklist: shows what the app is doing until main.tsx paints,
@@ -363,86 +493,6 @@
         style.id = "room-app-theme";
         style.textContent = css;
         document.head.appendChild(style);
-      })();
-    </script>
-    <script>
-      // A saved module from another build that doesn't fit this one stops the
-      // app before React mounts, where neither AppErrorBoundary nor main.tsx
-      // sees it, and the service worker serves it again on every load (#4581).
-      // Same rule, limit and saved code as reloadForMissingCode in
-      // src/components/AppErrorBoundary.tsx. While the app's own modules first
-      // run (before DOMContentLoaded), any error they throw counts: a module
-      // that doesn't fit can also fail while it runs.
-      (function () {
-        var MISMATCHED_CODE =
-          /Importing binding name .+ (?:is not found|cannot be resolved)|does(?:n't| not) provide an export named|conflicting star exports|import not found|ambiguous indirect export/i;
-        var evaluating = true;
-        document.addEventListener("DOMContentLoaded", function () {
-          evaluating = false;
-        });
-        function recover(message, file) {
-          var root = document.getElementById("root");
-          if (root && root.firstChild) return;
-          var own = false;
-          try {
-            var url = new URL(file);
-            own =
-              url.origin === location.origin &&
-              url.pathname.indexOf("/assets/") === 0;
-          } catch {}
-          if (!(evaluating && own) && !MISMATCHED_CODE.test(message)) return;
-          try {
-            if (
-              Date.now() -
-                Number(sessionStorage.getItem("cloudroom:chunk-reload")) <
-              60000
-            )
-              return;
-            sessionStorage.setItem(
-              "cloudroom:chunk-reload",
-              String(Date.now()),
-            );
-          } catch {
-            return;
-          }
-          // The relay marks its own page when the Mac is asleep. Then only the
-          // app's files come back (from the relay), so the plugins and saved
-          // page stay until the Mac answers again.
-          var macOff = document.querySelector(
-            'meta[name="cloudroom-mac-offline"][content="1"]',
-          );
-          var saved =
-            navigator.onLine === false || typeof caches === "undefined"
-              ? []
-              : [
-                  caches.delete("cloudroom-assets"),
-                  !macOff && caches.delete("cloudroom-plugins"),
-                  !macOff &&
-                    caches.open("cloudroom-shell").then(function (shell) {
-                      return shell.delete("/");
-                    }),
-                  navigator.serviceWorker &&
-                    navigator.serviceWorker
-                      .getRegistration()
-                      .then(function (worker) {
-                        return worker && worker.update();
-                      }),
-                ];
-          Promise.race([
-            Promise.allSettled(saved),
-            new Promise(function (resolve) {
-              setTimeout(resolve, 3000);
-            }),
-          ]).then(function () {
-            location.reload();
-          });
-        }
-        window.addEventListener("error", function (event) {
-          recover(String(event.message), event.filename);
-        });
-        window.addEventListener("unhandledrejection", function (event) {
-          recover(String(event.reason && event.reason.message), "");
-        });
       })();
     </script>
     <script type="module" src="/src/main.tsx"></script>

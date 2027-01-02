@@ -56,8 +56,10 @@ interface UseUpdateInventoryOptions {
 
 export function buildUpdateInventoryProviderIssues(
   providerStatus: ProviderCliStatusResponse,
+  hiddenProviderIds: readonly string[] = [],
 ): ProviderCliIssue[] {
   return providerCliEntries(providerStatus)
+    .filter(({ provider }) => !hiddenProviderIds.includes(provider))
     .map(buildProviderCliIssue)
     .filter(isProviderCliIssue);
 }
@@ -130,7 +132,10 @@ export function useUpdateInventory(
     const issues =
       providerStatus === null
         ? []
-        : buildUpdateInventoryProviderIssues(providerStatus);
+        : buildUpdateInventoryProviderIssues(
+            providerStatus,
+            systemConfigQuery.data?.generalSettings?.hiddenProviderIds,
+          );
     return {
       host,
       isPrimary: host.id === primaryHostId,

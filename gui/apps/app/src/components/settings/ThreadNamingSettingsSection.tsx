@@ -601,7 +601,7 @@ export function FeaturePromptsSettingsSection() {
         />
         <FeaturePrompt
           label="Prompt suggestions"
-          description="How Cloudroom guesses your next message. Suggestions stay at 12 words or less. Clear the box to restore the default."
+          description="How Cloudroom guesses your next message. Suggestions stay at 14 words or less. Clear the box to restore the default."
           ariaLabel="Prompt suggestions prompt"
           className="min-h-[420px] text-sm"
           defaultValue={DEFAULT_PROMPT_SUGGESTION_PROMPT}

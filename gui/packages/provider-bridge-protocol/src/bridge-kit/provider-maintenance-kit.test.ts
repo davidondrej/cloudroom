@@ -300,6 +300,9 @@ describe("provider maintenance kit", () => {
   });
 
   it("runs a PowerShell installer on Windows only when one is published", () => {
+    // Constrained Language blocks the TLS line: the install goes on (#6175).
+    const TLS12 =
+      "try { [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12 } catch { };";
     expect(
       downloadedInstallerCommand("https://example.test/install.sh", {
         platform: "win32",
@@ -312,16 +315,19 @@ describe("provider maintenance kit", () => {
         "-ExecutionPolicy",
         "Bypass",
         "-Command",
-        "irm https://example.test/install.ps1 | iex",
+        `${TLS12} irm https://example.test/install.ps1 | iex`,
       ],
-      displayCommand: "irm https://example.test/install.ps1 | iex",
+      displayCommand: `${TLS12} irm https://example.test/install.ps1 | iex`,
     });
-    expect(
-      downloadedInstallerCommand("https://example.test/install.sh", {
-        platform: "linux",
-        powershellUrl: "https://example.test/install.ps1",
-      }).command,
-    ).toBe("sh");
+    const unix = downloadedInstallerCommand("https://example.test/install.sh", {
+      platform: "linux",
+      powershellUrl: "https://example.test/install.ps1",
+    });
+    expect(unix.command).toBe("sh");
+    // https only, redirects too (#6175).
+    expect(unix.args[1]).toContain(
+      "curl -fsSL --proto '=https' --proto-redir '=https' https://example.test/install.sh -o",
+    );
     expect(
       downloadedInstallerCommand("https://example.test/install.sh", {
         platform: "win32",

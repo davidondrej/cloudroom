@@ -303,7 +303,8 @@ export interface ProcessStopResult {
   treeTermination: "confirmed" | "unverified";
 }
 
-const WINDOWS_TREE_KILL_TIMEOUT_MS = 2_000;
+// A busy PC needs seconds to run taskkill. Cut short, only the root ends and its children keep running.
+const WINDOWS_TREE_KILL_TIMEOUT_MS = 10_000;
 const WINDOWS_ROOT_EXIT_TIMEOUT_MS = 1_000;
 
 /** Ends each process and all its descendants with `taskkill /T /F`. */

@@ -321,7 +321,7 @@ describe("machine permission ceiling", () => {
         input: {},
         threadId: thread.id,
       });
-      expect(plan.resolvedExecution.reasoningLevel).toBe("high");
+      expect(plan.resolvedExecution.reasoningLevel).toBe("xhigh");
 
       // Warm in-memory catalog on an ephemeral host (including selectedOnlyModels) is reused without SQLite.
       updateHost(harness.db, harness.hub, host.id, { type: "ephemeral" });
@@ -367,7 +367,7 @@ describe("machine permission ceiling", () => {
       await expect(
         resolveExistingThreadExecutionPlan(harness.deps, {
           executionSource: "client/turn/requested",
-          input: { reasoningLevel: { source: "explicit", value: "xhigh" } },
+          input: { reasoningLevel: { source: "explicit", value: "none" } },
           threadId: thread.id,
         }),
       ).rejects.toMatchObject({
@@ -448,6 +448,73 @@ describe("machine permission ceiling", () => {
         threadId: childThread.id,
       });
 
+      expect(plan.resolvedExecution.permissionMode).toBe("full");
+    });
+  });
+});
+
+describe("Devin offers only Full access", () => {
+  it("never moves a Devin thread saved in Manual to Full access on its own", async () => {
+    await withTestHarness(async (harness) => {
+      const { host } = seedHostSession(harness.deps, {
+        id: "host-devin-saved-manual",
+      });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+      });
+      const thread = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+        providerId: "acp-devin",
+      });
+      // Its last turn ran in Manual, before Devin offered only Full access.
+      seedThreadRuntimeState(harness.deps, {
+        environmentId: environment.id,
+        model: "swe-1.6",
+        permissionMode: "accept-edits",
+        providerThreadId: "provider-devin-saved-manual",
+        threadId: thread.id,
+      });
+      const reuseSavedMode = {
+        executionSource: "client/turn/requested",
+        input: {},
+        threadId: thread.id,
+      } as const;
+
+      // The composer gets no defaults, so it shows and sends no mode.
+      await expect(
+        tryResolveExistingThreadExecutionPlan(harness.deps, reuseSavedMode),
+      ).resolves.toBeNull();
+      await expect(
+        resolveExistingThreadExecutionPlan(harness.deps, reuseSavedMode),
+      ).rejects.toMatchObject({
+        body: {
+          code: "invalid_request",
+          message: `Provider acp-devin only supports full permission mode. This thread is set to accept-edits, and Cloudroom won't widen its access on its own: the user can send it a message with \`room-cli thread tell ${thread.id} --permission-mode full\` on their computer.`,
+        },
+      });
+      await expect(
+        resolveExistingThreadExecutionPlan(harness.deps, {
+          ...reuseSavedMode,
+          input: {
+            permissionMode: { source: "explicit", value: "accept-edits" },
+          },
+        }),
+      ).rejects.toMatchObject({
+        body: {
+          code: "invalid_request",
+          message: "Provider acp-devin only supports full permission mode.",
+        },
+      });
+
+      const plan = await resolveExistingThreadExecutionPlan(harness.deps, {
+        ...reuseSavedMode,
+        input: { permissionMode: { source: "explicit", value: "full" } },
+      });
       expect(plan.resolvedExecution.permissionMode).toBe("full");
     });
   });

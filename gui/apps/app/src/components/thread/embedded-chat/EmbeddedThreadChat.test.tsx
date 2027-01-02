@@ -27,7 +27,9 @@ const mocks = vi.hoisted(() => ({
     reasoning: "medium",
     serviceTier: "default",
     sessionId: null as string | null,
+    switchAgent: false as boolean | undefined,
   },
+  macOff: false,
   providerOptions: [
     { value: "claude-code", label: "Claude Code" },
     { value: "codex", label: "Codex" },
@@ -50,6 +52,8 @@ const mocks = vi.hoisted(() => ({
   sendQueuedMessageMutateAsync: vi.fn(),
   sendThreadMessageMutateAsync: vi.fn(),
   threadRuntimeDisplayStatus: "idle" as string,
+  creationPermissionMode: "auto" as string,
+  defaultExecutionOptions: null as Record<string, unknown> | null,
   timelineRows: [] as Array<{ text: string }>,
   contextWindowUsage: null as { usedTokens: number } | null,
   injectedTimelineProps: [] as Array<unknown>,
@@ -236,7 +240,7 @@ vi.mock("@/hooks/useThreadCreationOptions", () => ({
     setServiceTier: vi.fn(),
     reasoningLevel: "medium",
     setReasoningLevel: vi.fn(),
-    permissionMode: "auto",
+    permissionMode: mocks.creationPermissionMode,
     setPermissionMode: vi.fn(),
     activeModel: { model: "gpt-5", supportedReasoningEfforts: [] },
     modelOptions: [],
@@ -287,6 +291,11 @@ vi.mock("@/hooks/queries/cloudroom-queries", () => ({
   cloudServiceTierSupported: () => false,
   cloudUltraFastSupported: () => false,
   partitionCloudOpenCodeModelOptions: () => null,
+}));
+
+vi.mock("@/cloud/cloud-mode", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/cloud/cloud-mode")>()),
+  macIsOff: () => mocks.macOff,
 }));
 
 vi.mock("@/hooks/usePromptMentions", () => ({
@@ -358,12 +367,7 @@ vi.mock(
 
 vi.mock("@/hooks/queries/thread-default-execution-options-query", () => ({
   useThreadDefaultExecutionOptions: () => ({
-    data: {
-      model: "gpt-5",
-      permissionMode: "auto",
-      reasoningLevel: "medium",
-      serviceTier: undefined,
-    },
+    data: mocks.defaultExecutionOptions,
     isLoading: false,
   }),
 }));
@@ -440,10 +444,12 @@ let testQueryClient = new QueryClient();
 function buildEmbeddedChat({
   threadId = "thr_child",
   surfaceTone = "background",
+  permissionPolicy = "snapshot",
   pluginComposerBottomScope,
 }: {
   threadId?: string;
   surfaceTone?: "background" | "sidebar";
+  permissionPolicy?: "editable" | "snapshot";
   pluginComposerBottomScope?: PluginComposerHost["scope"];
 } = {}) {
   return (
@@ -467,7 +473,7 @@ function buildEmbeddedChat({
           },
           executionDefaultsThreadId: threadId,
           executionResetKey: "thr_parent",
-          permissionPolicy: "snapshot",
+          permissionPolicy,
           environmentSummary: null,
           ...(pluginComposerBottomScope ? { pluginComposerBottomScope } : {}),
         }}
@@ -501,7 +507,9 @@ describe("EmbeddedThreadChat", () => {
       reasoning: "medium",
       serviceTier: "default",
       sessionId: null,
+      switchAgent: false,
     };
+    mocks.macOff = false;
     mocks.providerOptions = [
       { value: "claude-code", label: "Claude Code" },
       { value: "codex", label: "Codex" },
@@ -516,6 +524,13 @@ describe("EmbeddedThreadChat", () => {
     mocks.readTrackingThreads = [];
     mocks.sendQueuedMessageMutateAsync.mockReset().mockResolvedValue({});
     mocks.threadRuntimeDisplayStatus = "idle";
+    mocks.creationPermissionMode = "auto";
+    mocks.defaultExecutionOptions = {
+      model: "gpt-5",
+      permissionMode: "auto",
+      reasoningLevel: "medium",
+      serviceTier: undefined,
+    };
     mocks.timelineRows = [];
     mocks.contextWindowUsage = null;
     mocks.injectedTimelineProps = [];
@@ -654,6 +669,58 @@ describe("EmbeddedThreadChat", () => {
         input: [{ type: "text", text: "Send me", mentions: [] }],
       }),
     );
+  });
+
+  it("sends the editable side chat's access mode when the server gave defaults", async () => {
+    const sent = Promise.withResolvers<unknown>();
+    mocks.sendThreadMessageMutateAsync.mockImplementationOnce((request) => {
+      sent.resolve(request);
+      return Promise.resolve({});
+    });
+    renderEmbeddedChat({ permissionPolicy: "editable" });
+    fireEvent.change(screen.getByTestId("embedded-chat-composer"), {
+      target: { value: "Send me" },
+    });
+    fireEvent.pointerDown(screen.getByText("Send"));
+    fireEvent.click(screen.getByText("Send"));
+    expect(await sent.promise).toMatchObject({
+      id: "thr_child",
+      permissionMode: "auto",
+    });
+  });
+
+  it("never sends a hidden Full from a side chat saved in a mode its agent dropped", async () => {
+    // The agent no longer offers the saved Manual: the server refuses it, so the chat has no defaults and no picker,
+    // while its selection clamps the saved Manual up to Full.
+    mocks.defaultExecutionOptions = null;
+    mocks.creationPermissionMode = "full";
+    const submit = () => {
+      fireEvent.change(screen.getByTestId("embedded-chat-composer"), {
+        target: { value: "Send me" },
+      });
+      fireEvent.pointerDown(screen.getByText("Send"));
+      fireEvent.click(screen.getByText("Send"));
+    };
+    const sent = Promise.withResolvers<unknown>();
+    mocks.sendThreadMessageMutateAsync.mockImplementationOnce((request) => {
+      sent.resolve(request);
+      return Promise.resolve({});
+    });
+    const queued = Promise.withResolvers<unknown>();
+    mocks.createQueuedMessageMutateAsync.mockImplementationOnce((request) => {
+      queued.resolve(request);
+      return Promise.resolve({});
+    });
+
+    const { unmount } = renderEmbeddedChat({ permissionPolicy: "editable" });
+    submit();
+    expect(await sent.promise).not.toHaveProperty("permissionMode");
+    unmount();
+
+    mocks.threadRuntimeDisplayStatus = "active";
+    renderEmbeddedChat({ permissionPolicy: "editable" });
+    submit();
+    expect(await queued.promise).not.toHaveProperty("permissionMode");
   });
 
   it("restores a failed send even after the chat closed", async () => {
@@ -1010,6 +1077,39 @@ describe("EmbeddedThreadChat", () => {
     expect(mocks.latestExecution?.providerSwitchDisabledReason).toBeUndefined();
     expect(mocks.latestExecution?.modelSwitchDisabledReason).toBeUndefined();
     mocks.threadStatus = "active";
+  });
+
+  it("with the Mac off, switches an idle Cloud thread's agent or model only when the website can", () => {
+    mocks.executionTarget = "cloud";
+    mocks.threadProviderId = "codex";
+    mocks.threadStatus = "idle";
+    mocks.cloudThreadState.sessionId = "cr_a";
+    mocks.macOff = true;
+    // A website without `switch_agent` (or a shared-sandbox child): the computer's message, as before.
+    renderEmbeddedChat({ threadId: "thr_cloud_mac_off" });
+    expect(mocks.latestExecution?.providerSwitchDisabledReason).toMatch(/^Open Cloudroom on your /);
+    expect(mocks.latestExecution?.modelSwitchDisabledReason).toMatch(/^Open Cloudroom on your /);
+
+    cleanup();
+    mocks.cloudThreadState.switchAgent = true;
+    renderEmbeddedChat({ threadId: "thr_cloud_mac_off" });
+    expect(mocks.latestExecution?.providerSwitchDisabledReason).toBeUndefined();
+    expect(mocks.latestExecution?.modelSwitchDisabledReason).toBeUndefined();
+    mocks.latestExecution?.onSelectModel?.({ providerId: "claude-code", model: "claude-opus-5-6", reasoningLevel: "high" });
+    expect(mocks.updateThreadMutate.mock.calls.at(-1)?.[0]).toEqual({ id: "thr_cloud_mac_off", providerId: "claude-code", model: "claude-opus-5-6", reasoningLevel: "high" });
+
+    // Busy: its own words, as with the Mac on.
+    cleanup();
+    mocks.threadStatus = "active";
+    renderEmbeddedChat({ threadId: "thr_cloud_mac_off" });
+    expect(mocks.latestExecution?.providerSwitchDisabledReason).toBe("Wait until the agent finishes to switch agents.");
+    expect(mocks.latestExecution?.modelSwitchDisabledReason).toBe("Wait until the agent finishes to switch models.");
+
+    // Hermes can queue a model change on the computer, but the phone needs an idle session.
+    cleanup();
+    mocks.threadProviderId = "acp-hermes-agent";
+    renderEmbeddedChat({ threadId: "thr_cloud_mac_off" });
+    expect(mocks.latestExecution?.modelSwitchDisabledReason).toBe("Wait until the agent finishes to switch models.");
   });
 
   it("omits inherited reasoningLevel when submitting during an in-flight Local switch", async () => {

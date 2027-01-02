@@ -121,12 +121,20 @@ def start_all(d, state, names, status=None):
         save(d, state)
 
 
+def slice_progress(d):
+    try:
+        with open(os.path.join(d, "slices", "progress.json")) as f:
+            progress = json.load(f)
+        return progress if isinstance(progress, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
 def report(d, state, stage):
     if not os.environ.get("ROOM_THREAD_ID"):
         return
-    try:
-        progress = json.load(open(os.path.join(d, "slices", "progress.json")))
-    except (OSError, ValueError):
+    progress = slice_progress(d)
+    if not progress:
         return
     finished = [n for n, r in state["readers"].items() if r.get("output")]  # a failed reader read nothing (#2515)
     read = [0] * len(progress["days"])
@@ -146,8 +154,21 @@ def prompt_file(state):
     return here if not os.path.isfile(path) and os.path.isfile(here) else path
 
 
+def slice_text(d, n):
+    """What a reader gets of slice n. A slice an older extract.py saved is masked again, all but its chats' header lines (#2823)."""
+    text = open(os.path.join(d, "slices", f"slice-{n}.txt"), encoding="utf-8").read()
+    if not os.path.isfile(os.path.join(d, "index.jsonl")):  # another scan's slices (the Cyber scan) hold no chats
+        return text
+    if HERE not in sys.path:  # Python's safe path mode omits the script directory.
+        sys.path.insert(0, HERE)
+    import extract
+    masks = slice_progress(d).get("masks")
+    return text if masks == extract.MASKS else "".join(l if l.startswith("### ") else extract.clean(l, old=True) + "\n" * l.endswith("\n")
+                                                          for l in text.splitlines(True))
+
+
 def start(d, state, n):
-    prompt = open(prompt_file(state), encoding="utf-8").read() + open(os.path.join(d, "slices", f"slice-{n}.txt"), encoding="utf-8").read()
+    prompt = open(prompt_file(state), encoding="utf-8").read() + slice_text(d, n)
     prompt = prompt.replace("\0", " ")  # a chat's NUL byte would stop the launch: process arguments can't hold one (#2569)
     prompt_args = ["--prompt", prompt]
     if WIN:  # too long for ROOM_CLI_ARGV (32K); room-cli reads the file back as UTF-8

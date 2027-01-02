@@ -1,12 +1,28 @@
 // @vitest-environment jsdom
+import { hidePrivate, streamerModePattern } from "@cloudroom/shared-ui/lib/streamer-mode";
 import { beforeEach, expect, it } from "vitest";
 import { z } from "zod";
-import { createLastKnownCache } from "./caches";
+import { createLastKnownCache, noteModelNames } from "./caches";
 
 const names = (options: { maxEntries?: number; obsoletePrefixes?: string[] } = {}) =>
   createLastKnownCache({ prefix: "names", version: "2", schema: z.string(), ...options });
 
 beforeEach(() => localStorage.clear());
+
+it("shows public Claude 5.6 names in Streamer mode and still masks newer models", () => {
+  const opus = { model: "claude-opus-5-6", displayName: "Opus 5.6" };
+  noteModelNames([{ ...opus, private: true }]);
+  expect(hidePrivate(opus.model, streamerModePattern())).toBe("c•••");
+  noteModelNames([
+    opus,
+    { model: "claude-opus-5-6-20261201", displayName: "Opus 5.6" },
+    { model: "claude-sonnet-5-6", displayName: "Sonnet 5.6" },
+    { model: "claude-opus-5-7", displayName: "Opus 5.7" },
+    { model: "claude-sonnet-5-7", displayName: "Sonnet 5.7" },
+  ]);
+  expect(hidePrivate("claude-opus-5-6 claude-opus-5-6-20261201 Sonnet 5.6 Opus 5.7 Sonnet 5.7", streamerModePattern()))
+    .toBe("claude-opus-5-6 claude-opus-5-6-20261201 Sonnet 5.6 O••• S•••");
+});
 
 it("gives back what was saved, and nothing when the saved text is broken", () => {
   const cache = names();

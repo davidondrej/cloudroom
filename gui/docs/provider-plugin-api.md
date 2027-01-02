@@ -99,6 +99,13 @@ listing fails or times out, a new thread with no model starts on the `fallback`
 default, or, with no `fallback`, on the default from the machine's last stored
 answer, even one an app update discarded.
 
+bb sends a `"workspace"` list's `cwd` only for a thread of that provider in the
+folder: a model change, a switch (after its access check), or a refused model.
+A create, the picker and `provider models` use that folder's last list, else
+the machine-wide one (no `cwd`), and Restart lists machine-wide. A provider
+whose agent asks the user before it loads a folder's own code declares
+`models.experimental_asksFolderTrust: true`, and bb lists any folder.
+
 Still experimental on the declaration (see api_to_audit.md):
 `experimental_visibility` (`"installed"` hides the row until the bridge's
 health probe finds the agent), `experimental_bridgeOptions` (immutable JSON

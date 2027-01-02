@@ -9,7 +9,7 @@ import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { parseAgentMessageEnvelope } from "@cloudroom/thread-view";
 import { PromptMentionIcon } from "@/components/promptbox/mentions/PromptMentionIcon";
 import { PROMPT_MENTION_PILL_CLASS } from "@/components/promptbox/mentions/prompt-mention-display";
-import { useThreadTitleDisplayText } from "@/components/thread/ThreadTitleMentions";
+import { useLiveThreadName } from "@/components/thread/ThreadTitleMentions";
 import { repoSyncNote } from "@/components/thread/timeline/RepoSyncRow";
 import { sandboxResize } from "@/components/thread/timeline/SandboxResizeNotice";
 import { useScrollOverflowState } from "@/components/thread/timeline/useScrollOverflowState";
@@ -159,7 +159,7 @@ function nextFrame(): Promise<void> {
 }
 
 function SenderChip({ threadId, rawTitle }: { threadId: string; rawTitle: string | null }) {
-  const display = useThreadTitleDisplayText(rawTitle ?? "Agent");
+  const display = useLiveThreadName(threadId, rawTitle ?? "Agent");
   return (
     <span className={cn(PROMPT_MENTION_PILL_CLASS, "max-w-32 shrink-0 bg-surface-raised/50 text-foreground")} title={`Thread: ${display}`}>
       <PromptMentionIcon resource={{ kind: "thread", threadId, label: display }} className="size-3 shrink-0 self-center text-muted-foreground" />
@@ -332,6 +332,11 @@ export function ThreadTableOfContents({
       jumpRef.current.busy = true;
       setJumpingId(id);
       try {
+        for (let f = 0; !node && f < JUMP_FRAMES; f += 1) {
+          await nextFrame();
+          if (!jumpRef.current.alive) return;
+          node = findRowDom(getScroller(), id);
+        }
         for (let step = 0; !node && jumpRef.current.hasOlder && step < MAX_JUMP_PAGES; step += 1) {
           try {
             await Promise.resolve(jumpRef.current.loadOlder());

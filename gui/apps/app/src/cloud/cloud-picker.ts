@@ -1,12 +1,9 @@
-import { DSH, MODEL_LEVELS, type ProviderInfo } from "@cloudroom/domain";
+import { DSH, MODEL_LEVELS, withVersions, type ProviderInfo } from "@cloudroom/domain";
 import type { SystemExecutionOptionsResponse } from "@cloudroom/server-contract";
 import { cloudHarness, cloudHarnessName, cloudroomConnectionQuery, coreHarnessId } from "@/hooks/queries/cloudroom-queries";
 import { antigravityCloudModels } from "@/lib/antigravity-cloud";
 import { appQueryClient } from "@/lib/net/app-query";
-import {
-  CLAUDE_CODE_ACTIVE_CATALOG_DATA,
-  aboveOlderClaude,
-} from "../../../../plugins/provider-claude-code/src/model-catalog-data";
+import { CLAUDE_CODE_ACTIVE_CATALOG_DATA } from "../../../../plugins/provider-claude-code/src/model-catalog-data";
 import { cloudApi, cloudModelOptions, visibleCloudModels, type CloudModel } from "./cloud-api";
 
 const cloudProvider = (id: string, displayName = cloudHarnessName(id)): ProviderInfo => ({
@@ -68,15 +65,10 @@ export async function withCloud(computer: SystemExecutionOptionsResponse, provid
     : antigravityCloudModels(String((await cloudApi.antigravity({ action: "status" }).catch(() => null))?.catalog ?? ""));
   // A list saved by an older app, or from a Mac on one, gets the newer Claude Code versions it lacks, each above the
   // older ones of its family. Its own rows, order and default stay (#5222).
-  const listed = [...known];
-  const newer =
+  const listed =
     core === "claude-code"
-      ? cloudModelOptions(CLAUDE_CODE_MODELS, "high", known).slice(known.length)
-      : [];
-  for (const row of newer) {
-    const at = aboveOlderClaude(listed, row.model);
-    if (at >= 0) listed.splice(at, 0, row);
-  }
+      ? withVersions(known, cloudModelOptions(CLAUDE_CODE_MODELS, "high", known).slice(known.length))
+      : known;
   const builtIn = known.length || (live.length && core !== "claude-code")
     ? []
     : BUILT_IN_MODELS[core] ?? [{ model: "acp-default", reasoning_levels: ["medium"] }];

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { createFakePluginHost } from "@cloudroom/plugin-sdk/testing";
+import { createFakePluginHost, makeThreadResponse } from "@cloudroom/plugin-sdk/testing";
 import { DEFAULT_SETTINGS, type WorkflowRunView } from "./contract.js";
 import { computeWorkflowCallCacheKey } from "./engine.js";
 import { parseWorkflowScript, runInSandbox, validateJsonSchema } from "./sandbox.js";
@@ -478,6 +478,38 @@ describe("workflows plugin server, store & CLI", () => {
 
     service.controller.abort();
     await service.done;
+  });
+
+  it("stops a failed worker to cancel provider retries but leaves a deleted worker alone", async ({ onTestFinished }) => {
+    const spawn = vi.fn().mockResolvedValueOnce({ id: "thr_deleted" }).mockResolvedValueOnce({ id: "thr_failed" });
+    const stop = vi.fn(async () => ({ ok: true, cancelledRetries: 1 }));
+    const threads = {
+      get: async () => ({ environmentId: "env_1", providerId: "codex" }),
+      defaultExecutionOptions: async () => null,
+      send: async () => ({ ok: true }),
+      spawn,
+      stop,
+    };
+    const { bb, harness } = createFakePluginHost({ pluginId: "workflows", sdk: { threads } });
+    await registerWorkflowsPlugin(bb);
+    const store = new WorkflowStore(bb.storage.database());
+    const service = harness.runService("workflow-worker");
+    onTestFinished(() => {
+      service.controller.abort();
+      return service.done;
+    });
+    const script = `
+      export const meta = { name: "Fallback", description: "", phases: [] };
+      try { return await agent("first"); } catch { return await agent("fallback"); }
+    `;
+    await harness.callAgentTool("room_workflow_run", { script }, { projectId: "proj_1", threadId: "thr_origin" });
+    await vi.waitFor(() => expect(store.getCallByThread("thr_deleted")?.status).toBe("running"));
+    await harness.emitThreadEvent("thread.deleted", { thread: makeThreadResponse({ id: "thr_deleted" }) });
+    const thread = makeThreadResponse({ id: "thr_failed", status: "error" });
+    await vi.waitFor(() => expect(store.getCallByThread(thread.id)?.status).toBe("running"));
+    await harness.emitThreadEvent("thread.failed", { thread, error: "Provider overloaded" });
+    expect(store.getCallByThread(thread.id)?.status).toBe("failed");
+    expect(stop).toHaveBeenCalledExactlyOnceWith({ threadId: thread.id });
   });
 
   it("recovers interrupted running runs on startup by requeuing and stopping orphaned child threads", async () => {

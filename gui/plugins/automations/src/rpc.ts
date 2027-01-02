@@ -42,6 +42,7 @@ import { offeredAgent } from "../templates.js";
 import { readyAgents, UNCENSORED_DEEPSEEK_1214 } from "../lib/template-agents.js";
 import { cloudWakes, wakeText, type CloudWakeRow } from "../wake-events.js";
 import {
+  dropLiftedLimits,
   forgetCloud,
   loopThreads,
   newestLoopAt,
@@ -214,6 +215,8 @@ export const automationRpcContract = defineRpcContract({
   },
   // The server calls this when the user's time zone changes (services/system/time-zone.ts).
   move_my_time: { input: z.null(), output: z.null() },
+  // "Fresh thread" (ADR 20270101-193103): what prompted thread `from` prompts `to` now.
+  hand_over: { input: z.object({ from: z.string(), to: z.string() }).strict(), output: z.null() },
   // Cloud automations (ADR 0212) live on the website; the app passes requests through.
   cloud_automations: {
     input: cloudAutomationInputSchema,
@@ -453,6 +456,10 @@ export function createRpcHandlers(
       await service.moveMyTime();
       return null;
     },
+    async hand_over({ from, to }: { from: string; to: string }) {
+      service.handOver(from, to);
+      return null;
+    },
     async plan_loops(input: z.output<typeof planLoopsInputSchema>) {
       return plan ? planLoops(plan, input) : null;
     },
@@ -480,12 +487,15 @@ export function createRpcHandlers(
       input: z.output<typeof cloudAutomationInputSchema>,
     ) {
       if (!sdk) throw new Error("Cloud automations are unavailable.");
-      const result = await sdk.cloudroom.automations(
-        input as Parameters<Cloud["automations"]>[0],
-      );
-      if (input.action !== "list" && input.action !== "experimental_agents") forgetCloud();
+      // The label reads again after this: the page just read a newer list, or a loop changed, also when it answers with an
+      // error (a Resume that failed again).
+      const result = await sdk.cloudroom
+        .automations(input as Parameters<Cloud["automations"]>[0])
+        .finally(() => {
+          if (input.action !== "experimental_agents") forgetCloud();
+        });
       return input.action === "list"
-        ? withCloudAgents(sdk.threads, result)
+        ? withCloudAgents(sdk.threads, await dropLiftedLimits(sdk.cloudroom, result))
         : result;
     },
     async cloud_keys({ id }: { id: string }) {
@@ -501,11 +511,11 @@ export function createRpcHandlers(
     async paused_loops(
       input: { fresh?: true; threads?: string[]; iconsOnly?: true } | null,
     ) {
-      // Right after a reconnect the website retried its paused loops: read it again, not the 15-minute copy.
+      // The user opened the label's list, or a reconnect made the website retry its paused loops: no saved copy.
       if (input?.fresh) forgetCloud();
       const now = Date.now();
       const cloud = sdk
-        ? await pausedCloud(sdk.cloudroom, now)
+        ? await pausedCloud(sdk.cloudroom, now, input?.fresh)
         : { loops: [], woken: [] };
       const threads = loopThreads(db, cloud.woken, input?.threads ?? [], now);
       if (input?.iconsOnly) return { threads };

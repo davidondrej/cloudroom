@@ -2,6 +2,36 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 232
+
+Every agent has its own animation (2027-01-01)
+
+### Changes
+
+- The Working animation matches the logo and colors of the agent you use.
+- Fresh thread works on Cloud threads too, and brings your subagents and loops along.
+- Grok Build runs Grok 5 on your computer and in the Cloud, and /grok switches to it.
+- Switch a Cloud thread's agent or model from your phone, even with your computer off.
+- An open file in the right panel takes one row at the top instead of two.
+- Replies on slow Windows PCs fail less often, and Hermes gets more time to start.
+- Shared links work with Vite and Next.js apps, and localhost links in a chat open on your phone.
+- Security fixes.
+
+## 231
+
+See your subagents work in chat (2026-12-31)
+
+### Changes
+
+- One line under the last message shows which subagents are still working, and a click opens each one.
+- New threads, loops, and model pickers move to the newest version of your model by themselves.
+- If a new agent can't answer your first message, Cloudroom Agent on DeepSeek takes over in the same chat.
+- App updates download only what changed, and show the percentage, the speed, and what's left.
+- Every slide of your 2026 Wrapped has a new look, and you can copy or share each one.
+- Turn off a paused loop right from its card, and Resume tells you if it worked.
+- Your localhost site shows the agent's changes by itself in the app's browser, and your tabs open again after a restart.
+- Security fixes.
+
 ## 230
 
 Draw and comment on your site (2026-12-31)

@@ -83,6 +83,7 @@ function systemErrorEnvelopes(
 }
 
 async function postToolCall(args: {
+  acceptEncoding?: string;
   arguments?: unknown;
   callId?: string;
   harness: TestAppHarness;
@@ -92,9 +93,11 @@ async function postToolCall(args: {
   tool: string;
   turnId?: string;
 }): Promise<Response> {
+  const headers = new Headers(internalAuthHeaders(args.harness));
+  if (args.acceptEncoding) headers.set("accept-encoding", args.acceptEncoding);
   return args.harness.app.request("/internal/session/tool-call", {
     method: "POST",
-    headers: internalAuthHeaders(args.harness),
+    headers,
     body: JSON.stringify({
       sessionId: args.sessionId,
       threadId: args.threadId,
@@ -113,6 +116,54 @@ async function flushDeferredChildThreadNotifications(): Promise<void> {
 }
 
 describe("internal event and tool-call routes", () => {
+  it("keeps AskUserQuestion alive until its own timeout", async () => {
+    await withTestHarness(async (harness) => {
+      await harness.pluginService.install("builtin:ask-user-question", {
+        kind: "root",
+      });
+      const { host, session, thread } = seedThreadFixture(harness);
+      seedPrimaryHost(harness.deps, host.id);
+      const options = [
+        { label: "Yes", description: "Continue" },
+        { label: "No", description: "Stop" },
+      ];
+      vi.useFakeTimers();
+      try {
+        const response = await postToolCall({
+          acceptEncoding: "gzip",
+          harness,
+          sessionId: session.id,
+          threadId: thread.id,
+          tool: "AskUserQuestion",
+          arguments: {
+            questions: [{ question: "Proceed?", header: "Confirm", options }],
+          },
+        });
+        let lastByte = Date.now();
+        let longestGap = 0;
+        let body = "";
+        const elapsed = vi.advanceTimersByTimeAsync(600_000);
+        for await (const chunk of response.body!.pipeThrough(
+          new TextDecoderStream(),
+        )) {
+          longestGap = Math.max(longestGap, Date.now() - lastByte);
+          lastByte = Date.now();
+          body += chunk;
+        }
+        await elapsed;
+        expect(longestGap).toBeLessThan(300_000);
+        expect(JSON.parse(body)).toMatchObject({
+          success: false,
+          contentItems: [
+            { text: expect.stringContaining("No response after 600s") },
+          ],
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   it("returns the response head before a plugin tool completes", async () => {
     await withTestHarness(async (harness) => {
       const record = {

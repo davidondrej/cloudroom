@@ -708,7 +708,6 @@ change or when new values arrive, unless another client has saved that key since
 | `sidebar.navigationProvider`      | Plugin key, `__automatic__`, or `__builtin__`       |
 | `sidebar.threadListProvider`      | Plugin key, `__automatic__`, or `__builtin__`       |
 | `appearance.theme`                | `light`, `dark`, or `system` (default)              |
-| `appearance.showSubagentBar`     | `false` hides the subagent bar under thread titles  |
 | `defaults.startingMachine`        | `last` (default: Cloud, except a project where Local was picked in the last 24 hours), `cloud`, or `local` |
 | `defaults.showUltraEfforts`       | `true` adds Claude Ultracode and Codex Ultra to the effort menu (default `false`) |
 
@@ -879,10 +878,11 @@ foreground client and no pairing step.
 - `room-cli connect phone` prints the phone setup link, cloudroom.dev/m.
   `room-cli connect sign-out-phones` ends every phone session.
 - `room-cli connect expose <port>` run from a thread shares that thread
-  environment's enrolled host. Server-host URLs are
-  `https://<id>--<port>.cloudroom.run`; remote hosts use
-  `https://<machine-id>--<port>.cloudroom.run` and proxy directly through the
-  owning daemon. Outside a thread the command defaults to the server host;
+  environment's enrolled host. The link gets a readable name from the page's title
+  and folder, like `https://todo-list-app.cloudroom.run`, and the app keeps it.
+  `--name <words-with-dashes>` picks another one. The port's own address,
+  `https://<id>--<port>.cloudroom.run`, works too; a remote host has its own ID
+  and proxies directly through its daemon. Outside a thread the command defaults to the server host;
   `--host <name-or-id>` overrides host resolution. Only phones and browsers
   signed in to this Mac can open a share. `unexpose` and `shares` use the same
   host resolution; their JSON rows include `hostId`, `hostName`, `port`, and

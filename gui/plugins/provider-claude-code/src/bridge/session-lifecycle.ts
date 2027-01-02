@@ -25,7 +25,7 @@ import {
   logBridgeMessage,
   versionBlocksContextUsage,
 } from "./sdk-message-helpers.js";
-import { SdkSession } from "./sdk-session.js";
+import { confirmedSessionId, SdkSession } from "./sdk-session.js";
 import { buildPromptText, visibleSteerPreview } from "./session-env.js";
 import { PermissionEscalationTracker } from "./session-hooks.js";
 import type { PermissionEscalationWorkContext } from "./session-options.js";
@@ -60,6 +60,10 @@ export interface SessionLifecycleHost {
   isCurrentSession: (threadId: string, serial: number) => boolean;
   resolvePendingToolCalls: (scope: object, message: string) => void;
   sendThreadIdentity: (threadId: string, providerThreadId: string) => void;
+  trackUnsavedSession: (
+    attachment: ThreadAttachment,
+    message: SDKMessage,
+  ) => void;
 }
 
 /**
@@ -514,6 +518,9 @@ export class ClaudeSessionLifecycle {
 
   private handleSdkMessage(message: SDKMessage): void {
     if (!this.host.isCurrentSession(this.threadId, this.sessionSerial)) return;
+    if (this.attachment.unsavedSession) {
+      this.host.trackUnsavedSession(this.attachment, message);
+    }
 
     this.trackCommandLifecycle(message);
     if (this.interceptTurnResultOrStop(message)) return;
@@ -528,12 +535,13 @@ export class ClaudeSessionLifecycle {
     this.applySystemInitMetadata(message);
 
     const providerThreadId = message.session_id?.trim() ?? "";
+    const confirmedId = confirmedSessionId(message);
     if (
-      providerThreadId.length > 0 &&
-      this.attachment.providerThreadId !== providerThreadId
+      confirmedId !== undefined &&
+      this.attachment.providerThreadId !== confirmedId
     ) {
-      this.attachment.providerThreadId = providerThreadId;
-      this.host.sendThreadIdentity(this.threadId, providerThreadId);
+      this.attachment.providerThreadId = confirmedId;
+      this.host.sendThreadIdentity(this.threadId, confirmedId);
     }
 
     const authRestart = authFailureRestartReason(message);

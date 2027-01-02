@@ -21,7 +21,7 @@ import { CloudroomError, UPLOAD_PART, type CloudroomClient } from "./client.js";
 import { syncProjectToCloud } from "./project-sync.js";
 import { sandboxThread, waitWithAbort } from "./sandboxes.js";
 import { redactSecrets } from "./shares.js";
-import { binding, command, projectCopyProgress, saveProjectCopyProgress } from "./store.js";
+import { binding, command, projectCopyProgress, saveProjectCopyProgress, type SavedCopyProgress } from "./store.js";
 
 type Deps = Pick<AppDeps, "db" | "hub" | "config">;
 /** The only keys the thread's sandbox may hold (`CloudRuntime.keyList`): null for every key, undefined when unconfirmed. */
@@ -46,7 +46,7 @@ const MAX_FILE = 50 * 1024 * 1024;
 const MAX_TOTAL = 1024 * 1024 * 1024;
 // About 10-20 seconds on a home connection.
 const SMALL_PROJECT = 50 * 1024 * 1024;
-export const SKIPPED = new Set(["node_modules", ".git", ".venv", "venv", ".next", ".turbo", ".cache", "__pycache__", "target", "dist", "build", ".DS_Store"]);
+export const SKIPPED = new Set(["node_modules", ".git", ".venv", "venv", ".next", ".turbo", ".pnpm-store", ".cache", "__pycache__", "target", "dist", "build", ".DS_Store"]);
 // Running copies, by copy key, with their thread.
 const copying = new Map<string, string>();
 export const FAILURE_NOTE = ".cloudroom/project-copy-failed.txt";
@@ -133,13 +133,16 @@ async function smallProject(root: string): Promise<boolean> {
   return localFiles(root, "all", SMALL_PROJECT).then(() => true, () => false);
 }
 
-/** Tells a Cloud thread where to find a large project it could not clone or upload. */
+/** Tells a Cloud thread where to find a large project it could not clone or upload. The thread is created only after
+ *  this, so a busy disk never holds it: then the saved remote decides, and the note says the folder was not checked. */
 export async function localProjectNote(deps: Deps, projectId: string): Promise<string | undefined> {
   const project = getProject(deps.db, projectId);
   const path = project ? localProjectPath(deps, project.id) : undefined;
   if (!project || !path) return undefined;
-  const remote = await projectRemote(deps, project, path);
-  if (cloudRepository(remote) || (await smallProject(path))) return undefined;
+  const whole = await inTime(projectRemote(deps, project, path).then((remote) => Boolean(cloudRepository(remote)) || smallProject(path)));
+  if (whole === true || (whole === "late" && cloudRepository(project.gitRemoteUrl))) return undefined;
+  // Same first words as below: Core and the website end the Director's role there (custom-instructions.ts).
+  if (whole === "late") return `This project has no supported Git remote saved, and its folder was too slow to check, so some of its files may not be copied here. ${localFilesNote(path)}`;
   const rest = `The rest is on the user's ${COMPUTER} at \`${bashPath(path)}\`. Pull only what the task needs with \`room-cli mac pull\`.`;
   // A new thread's `.env`-only copy writes no status (#337, #3505), so `files wait` can't wait for it. It only adds missing files.
   return `This project has no supported Git remote and is too large to copy whole, so its project copy brings at most its \`.env\` files and small skill folders. They can arrive after \`room-cli files wait\` says no project copy is running, even in new folders. They never replace a file already here. ${rest}`;
@@ -170,6 +173,19 @@ export async function cloudFolder(client: CloudroomClient, workspace: string, si
   return { path: existing.path, holds: code === 4 ? "git" : code === 1 ? "files" : "nothing" };
 }
 
+/** Whether a cloud folder's status still reads `copying`. */
+async function stillCopying(client: CloudroomClient, path: string, signal?: AbortSignal): Promise<boolean> {
+  const { code } = await client.runOnVm({ command: `[ "$(cat -- ${quote(`${path}.cloudroom-files`)} 2>/dev/null)" = copying ]`, stdin: "" }, signal);
+  if (code !== 0 && code !== 1) throw new CloudroomError(`Could not check the cloud project copy (exit code ${code}).`);
+  return code === 0;
+}
+
+/** Whether a new thread's folder is a Git checkout (a project template) that still waits for its branch. */
+export async function checkoutWaits(client: CloudroomClient, workspace: string): Promise<boolean> {
+  const folder = await cloudFolder(client, workspace);
+  return folder?.holds === "git" && stillCopying(client, folder.path);
+}
+
 /** A plan that fails reads as nothing to copy, except a move's: Teleport then retries or shows the error instead of
  *  arriving without its code (#2120). A copy already filling the same folder brings the code. */
 export function planProjectCopy(...args: Parameters<typeof planProjectCopyOrThrow>): Promise<ProjectCopyJob | null> {
@@ -181,18 +197,19 @@ export function planProjectCopy(...args: Parameters<typeof planProjectCopyOrThro
 
 /** A new thread's copy (#337): a request its just-claimed sandbox drops is tried once more a second later, and an error
  *  that remains throws, so the thread is told instead of starting with an empty folder. Its sandbox gets 10 seconds in
- *  all, so the first message never waits long (ADR 0160); the caller plans again later (#1040). Each try gets its own
- *  deadline, so the second never starts already timed out. A folder another copy fills needs nothing more. A key list
+ *  all from its first request, so slow Git here never uses them up; the caller plans again later (#1040). Each try gets
+ *  its own deadline, so the second never starts already timed out. A folder another copy fills needs nothing more. A key list
  *  not confirmed in those 10 seconds counts as unconfirmed. */
 export function planNewProjectCopy(deps: Deps, client: CloudroomClient, threadId: string, workspace: string, options: { key: string; branch?: string; keyList: KeyList }): Promise<ProjectCopyJob | null> {
-  const end = Date.now() + 10_000;
-  const keyList: KeyList = () => Promise.race([options.keyList(), new Promise<undefined>(done => setTimeout(done, end - Date.now(), undefined).unref())]);
-  const plan = (ms: number) => planProjectCopyOrThrow(deps, client, threadId, workspace, { ...options, keyList, signal: AbortSignal.timeout(ms) });
-  return plan(6_000)
+  let end = 0;
+  const left = () => (end ||= Date.now() + 10_000) - Date.now(), rest = () => Math.max(left(), 3_000);
+  const keyList: KeyList = () => Promise.race([options.keyList(), new Promise<undefined>(done => setTimeout(done, rest(), undefined).unref())]);
+  const plan = (ms: () => number) => planProjectCopyOrThrow(deps, client, threadId, workspace, { ...options, keyList, timeout: ms });
+  return plan(() => Math.min(left(), 6_000))
     .catch(async (error: unknown) => {
       await new Promise(resolve => setTimeout(resolve, 1_000));
-      if (end - Date.now() < 3_000) throw error;
-      return plan(end - Date.now());
+      if (left() < 3_000) throw error;
+      return plan(rest);
     })
     .catch((error: unknown) => {
       if (copying.has(options.key)) return null;
@@ -200,27 +217,34 @@ export function planNewProjectCopy(deps: Deps, client: CloudroomClient, threadId
     });
 }
 
+/** Work on this computer that a new thread waits for, or `late` when it needs over 2 seconds: a busy disk held Windows
+ *  users' first messages for over a minute (2026-12-26). The work goes on. */
+export async function inTime<T>(work: Promise<T>): Promise<T | "late"> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<"late">((resolve) => { timer = setTimeout(resolve, 2_000, "late"); });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+}
+
 /** Like planProjectCopy, but a sandbox that can't be reached, or a folder another copy is filling, throws instead of
  *  reading as nothing left to copy. `resumed`: a move's copy an app restart cut off, which goes on in a folder that already
  *  has files too, but only while its status still reads `copying`: older apps wrote none for a move. Its clone isn't
  *  repeated once it landed (#1970). The key defaults to the thread's own sandbox, so moves into separate sandboxes of
- *  one project never skip each other (#2120). */
-export async function planProjectCopyOrThrow(deps: Deps, client: CloudroomClient, threadId: string, workspace: string, { localPath, key = copyKey(sandboxThread(binding(deps.db, threadId)?.coreUrl ?? ""), workspace), teleport = false, resumed = false, branch, keyList, signal }: { localPath?: string; key?: string; teleport?: boolean; resumed?: boolean; branch?: string; keyList?: KeyList; signal?: AbortSignal } = {}): Promise<ProjectCopyJob | null> {
-  const project = getProject(deps.db, getThread(deps.db, threadId)?.projectId ?? "");
+ *  one project never skip each other (#2120). `timeout` is the sandbox's, read once this computer's Git is done. */
+export async function planProjectCopyOrThrow(deps: Deps, client: CloudroomClient, threadId: string, workspace: string, { projectId, localPath, key = copyKey(sandboxThread(binding(deps.db, threadId)?.coreUrl ?? ""), workspace), teleport = false, resumed = false, branch, keyList, timeout }: { projectId?: string; localPath?: string; key?: string; teleport?: boolean; resumed?: boolean; branch?: string; keyList?: KeyList; timeout?: () => number } = {}): Promise<ProjectCopyJob | null> {
+  // During a move, sync can already list the new session with the old project (#6110).
+  const thread = getThread(deps.db, threadId);
+  const project = thread && getProject(deps.db, projectId ?? thread.projectId);
   if (!project) return null;
   if (copying.has(key)) throw new Error(BUSY);
   const own = localProjectPath(deps, project.id), path = localPath ?? own ?? null;
   // The repo comes from the project's folder, not a worktree Teleport passes (#2548).
   const repository = cloudRepository(await projectRemote(deps, project, own ?? path));
   if (!path && !repository) return null;
+  const signal = timeout && AbortSignal.timeout(timeout());
   const existing = await cloudFolder(client, workspace, signal);
   const empty = !existing || existing.holds === "nothing";
   if (!empty && teleport && !resumed) return null;
-  if (resumed) {
-    const status = existing ? (await client.runOnVm({ command: `[ "$(cat -- ${quote(`${existing.path}.cloudroom-files`)} 2>/dev/null)" = copying ]`, stdin: "" }, signal)).code : 1;
-    if (status !== 0 && status !== 1) throw new CloudroomError(`Could not check the cloud project copy (exit code ${status}).`);
-    if (status === 1) return null;
-  }
+  if (resumed && !(existing && await stillCopying(client, existing.path, signal))) return null;
   const clone = (empty || resumed) && Boolean(repository);
   // A home folder is never uploaded whole, since it holds other projects and logins (#1120).
   const copyAll = empty && !repository && !teleport && path !== null && !envRefusal(path, repository) && await smallProject(path);
@@ -244,7 +268,7 @@ export const keyCopying = (key: string) => copying.has(key);
 export const copyRunning = (threadId: string) => [...copying.values()].includes(threadId);
 
 /** Saves a thread's project copy progress and refreshes its views. A thread deleted mid-copy has no row left to save to. */
-export function reportProjectCopy(deps: Deps, threadId: string, progress: ProjectCopyProgress): void {
+export function reportProjectCopy(deps: Deps, threadId: string, progress: SavedCopyProgress): void {
   const thread = getThread(deps.db, threadId);
   if (!thread) return;
   saveProjectCopyProgress(deps.db, threadId, progress);
@@ -306,7 +330,7 @@ export function copyProject(deps: Deps, client: CloudroomClient, job: ProjectCop
 
 /** Touches the copy's heartbeat now and each minute until stopped. A touch that fails waits for the next. A Core that
  *  can't take it (404 from an older one, 409 when the touch fails) is asked no more, so it logs no error each minute. */
-function heartbeat(client: CloudroomClient, workspace: string): NodeJS.Timeout {
+export function heartbeat(client: CloudroomClient, workspace: string): NodeJS.Timeout {
   const touch = async () => client.alive(workspace, AbortSignal.timeout(BEAT));
   const timer = setInterval(() => void touch().catch(stop), BEAT).unref();
   const stop = (error: unknown) => { if (error instanceof CloudroomError && (error.status === 404 || error.status === 409)) clearInterval(timer); };
@@ -380,6 +404,7 @@ async function run(deps: Deps, client: CloudroomClient, job: ProjectCopyJob, rep
   // A quiet failure whose fallback upload sent files still shows the warning in the app.
   const failed = (message: string) => Object.assign(new Error(note(message)), warning && sent ? { warning } : {});
   if (cloneError) throw failed(`The ${gitlabRepository(job.repository) ? "GitLab" : "GitHub"} clone failed${scope === "all" && !partial ? ", so your files were copied without Git history" : ""}. ${cloneError}`);
+  if (job.copyAll && job.branch) throw failed(`Could not check out base branch ${job.branch}. The project was copied without Git. Add a GitHub or GitLab remote and push the branch first.`);
   if (late) throw failed(late);
   return { partial: note(partial), ...(warning ? { warning } : {}) };
 }
@@ -469,6 +494,8 @@ export async function projectRepository(deps: Deps, projectId: string, path: str
  * downloaded as files instead. */
 async function clone(client: CloudroomClient, target: string, repository: string, branch?: string, requireBranch = false, link?: string): Promise<string | null> {
   const gitlab = Boolean(gitlabRepository(repository));
+  // Check out a remote branch explicitly. A bare name can resolve to a tag or detach HEAD.
+  const base = requireBranch && !link && branch && branch !== "HEAD" ? branch.replace(/^origin\//, "") : undefined;
   const temporary = quote(`${target}.cloudroom-clone`);
   // Holds the clone's shell PID while it runs, so an answer the connection lost can be checked against what really happened.
   // A clone a dropped request left running (#1970) ends before this one replaces its folder.
@@ -487,9 +514,10 @@ async function clone(client: CloudroomClient, target: string, repository: string
       // for messages only, and leaves every other locale setting as the user has it.
       link ? `set -o pipefail; mkdir -p -- ${temporary} && curl -fsSL --retry 3 "$(cat)" | tar -xzf - -C ${temporary} --strip-components=1 && (cd -- ${temporary} && ${START_REPO}) || { rm -rf -- ${temporary}; exit 1; }`
         : `LANGUAGE=en git clone --quiet --filter=blob:none -c gc.auto=0 -- ${quote(repository)} ${temporary} || { rm -rf -- ${temporary}; printf '\\035'; ${gitlab ? ':' : 'timeout 10 gh api user --jq .login 2>/dev/null'}; exit 1; }`,
-      branch && branch !== "HEAD" && !link ? (gitlab && requireBranch
-        ? `git -C ${temporary} checkout --quiet -B ${quote(branch)} ${quote("refs/remotes/origin/" + branch)} -- || { rm -rf -- ${temporary}; exit 1; }`
-        : `git -C ${temporary} checkout --quiet ${quote(branch)} 2>/dev/null || true`) : "",
+      base ? `ref=${quote("refs/remotes/origin/" + base)}` : "",
+      base && base !== branch ? `git -C ${temporary} show-ref --verify --quiet "$ref" || ref=${quote("refs/remotes/origin/" + branch)}` : "",
+      base ? `git -C ${temporary} checkout --quiet -B ${quote(base)} "$ref" -- || { rm -rf -- ${temporary}; exit 4; }`
+        : branch && branch !== "HEAD" && !link && !requireBranch ? `git -C ${temporary} checkout --quiet ${quote(branch)} 2>/dev/null || true` : "",
       // Merged, never skipping a folder or replacing a file: Teleport may have put a file the chat mentioned (`src/new.ts`) in
       // the folder already, and it wins over the clone's copy. Hard links are fast; a plain copy covers another disk.
       `mkdir -p -- ${quote(target)} && { cp -a -l -n -- ${temporary}/. ${quote(target)}/ 2>/dev/null || cp -a -n -- ${temporary}/. ${quote(target)}/; } || true`,
@@ -517,6 +545,7 @@ async function clone(client: CloudroomClient, target: string, repository: string
     }
   }
   if (result.code === 0) return null;
+  if (result.code === 4) throw new Error(`Could not check out base branch ${branch}. Check the branch name and push it first.`);
   const error = gitSaid(Buffer.from(result.stderr, "hex").toString()) || `git clone exited with code ${result.code}`;
   if (gitlab && !Buffer.from(result.stdout, "hex").includes(0x1d)) return `Git said: ${error}`;
   if (gitlab) return `Check access to this project in Settings → Cloud environment → GitLab. Git said: ${error}`;
@@ -604,11 +633,11 @@ export function localFiles(root: string, scope: "all" | "changed" | "env", limit
 }
 
 async function listFiles(root: string, scope: "all" | "changed" | "env", limit: number): Promise<string[]> {
-  const listed = await git(root, ["ls-files", "-z", scope === "all" ? "--cached" : "--modified", "--others", "--exclude-standard"]);
+  const listed = await git(root, ["ls-files", "-z", scope === "all" ? "--cached" : "--modified", "--others", "--exclude-standard", "--exclude=.pnpm-store/"]);
   // `--modified` skips staged edits and staged new files, so add what the index changed since the last commit, in this folder
   // and relative to it like `ls-files` (#626).
   const staged = listed === null || scope === "all" ? "" : await git(root, ["diff", "-z", "--name-only", "--cached", "--relative", "--ignore-submodules=dirty"]) ?? "";
-  const ignored = listed === null ? "" : await git(root, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]) ?? "";
+  const ignored = listed === null ? "" : await git(root, ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", "--", ":(exclude,glob)**/.pnpm-store/**"]) ?? "";
   // A repo root keeps ignored `.env` files at any depth, since monorepo apps need theirs. Any other folder (a workspace, or a
   // folder inside a checkout) keeps them only at its root and nested repo roots, so it doesn't send every secret under it (#140).
   const place = listed === null ? null : (await git(root, ["rev-parse", "--show-prefix"]))?.trim() ?? null;

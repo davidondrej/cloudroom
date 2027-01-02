@@ -1,11 +1,13 @@
 import { sleep, waitForChildExit } from "./child-process-helpers.mjs";
 import { appendOutput, formatProcessOutput } from "./smoke-output.mjs";
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHmac, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
-import { mkdir, writeFile } from "node:fs/promises";
+import { createServer as createTcpServer } from "node:net";
+import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import {
   createDesktopReleaseConfig,
   resolveDesktopBuildPlatform,
@@ -17,13 +19,16 @@ import { smokePackagedNpm } from "./smoke-packaged-npm.mjs";
 import { readCloudroomVersion } from "./cloudroom-version.mjs";
 import { withPackagedAppFixture, run } from "./macos-bundle.mjs";
 
+const execFileAsync = promisify(execFile);
 const scriptDirectory = dirname(fileURLToPath(import.meta.url));
 const desktopPackageRoot = resolve(scriptDirectory, "..");
 const releaseDir = join(desktopPackageRoot, "release.noindex");
 const releaseChannel = resolveDesktopReleaseChannel(process.env);
 const releaseConfig = createDesktopReleaseConfig(releaseChannel);
 const startupTimeoutMs = 20_000;
+const realUiStartupTimeoutMs = 60_000;
 const exitTimeoutMs = 5_000;
+const realUiExitTimeoutMs = 15_000;
 const outputFlushTimeoutMs = 2_000;
 const postReadySettleMs = 300;
 function writeJson(response, body) {
@@ -308,19 +313,242 @@ async function waitForPreloadReady({ child, preloadReady, stdout, stderr }) {
   });
 }
 
-async function stopPackagedApp(child) {
+async function stopPackagedApp(child, gracefulTimeoutMs = exitTimeoutMs) {
   if (await waitForChildExit(child, 0)) {
     return;
   }
 
   child.kill("SIGTERM");
-  if (await waitForChildExit(child, exitTimeoutMs)) {
+  if (await waitForChildExit(child, gracefulTimeoutMs)) {
     return;
   }
 
   child.kill("SIGKILL");
   if (!(await waitForChildExit(child, exitTimeoutMs))) {
     throw new Error("Packaged app did not stop; preserving its test bundle.");
+  }
+}
+
+async function allocateFreeLoopbackPorts(count) {
+  const servers = [];
+  try {
+    for (let index = 0; index < count; index += 1) {
+      const server = createTcpServer();
+      await new Promise((resolvePromise, rejectPromise) => {
+        server.once("error", rejectPromise);
+        server.listen(0, "127.0.0.1", resolvePromise);
+      });
+      servers.push(server);
+    }
+    return servers.map((server) => {
+      const address = server.address();
+      if (address === null || typeof address === "string") {
+        throw new Error("Could not allocate a free loopback TCP port");
+      }
+      return address.port;
+    });
+  } finally {
+    await Promise.all(
+      servers.map(
+        (server) =>
+          new Promise((resolvePromise, rejectPromise) => {
+            server.close((error) => {
+              if (error) rejectPromise(error);
+              else resolvePromise();
+            });
+          }),
+      ),
+    );
+  }
+}
+
+function isProcessAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return typeof error === "object" && error !== null && error.code === "EPERM";
+  }
+}
+
+async function stopOwnedRuntimeIfRunning(userDataDir) {
+  let pid = null;
+  try {
+    const raw = await readFile(join(userDataDir, "owned-runtime.json"), "utf8");
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.pid === "number" && Number.isInteger(parsed.pid) && parsed.pid > 0) {
+      pid = parsed.pid;
+    }
+  } catch {
+    return;
+  }
+  if (pid === null || !isProcessAlive(pid)) return;
+  if (process.platform === "win32") {
+    await execFileAsync("taskkill", ["/PID", String(pid), "/T", "/F"]).catch(() => {});
+    return;
+  }
+  try {
+    process.kill(pid, "SIGTERM");
+  } catch {}
+  const deadline = Date.now() + exitTimeoutMs;
+  while (Date.now() < deadline && isProcessAlive(pid)) {
+    await sleep(100);
+  }
+  if (isProcessAlive(pid)) {
+    try {
+      process.kill(pid, "SIGKILL");
+    } catch {}
+    const killDeadline = Date.now() + exitTimeoutMs;
+    while (Date.now() < killDeadline && isProcessAlive(pid)) {
+      await sleep(100);
+    }
+  }
+}
+
+async function readDesktopLogSince(desktopLogPath, startOffset) {
+  try {
+    const buffer = await readFile(desktopLogPath);
+    if (buffer.length <= startOffset) return "";
+    return buffer.subarray(startOffset).toString("utf8");
+  } catch {
+    return "";
+  }
+}
+
+async function runRealUiSmokeLaunch({
+  appBinary,
+  dataDir,
+  launchIndex,
+  smokeRoot,
+  userDataDir,
+}) {
+  const [serverPort, daemonPort] = await allocateFreeLoopbackPorts(2);
+  const serverUrl = `http://127.0.0.1:${serverPort}`;
+  const desktopLogPath = join(dataDir, "logs", "desktop.log");
+  const logStartOffset = await stat(desktopLogPath).then(
+    (info) => info.size,
+    () => 0,
+  );
+  const stdout = [];
+  const stderr = [];
+  const childEnv = {
+    ...process.env,
+    ROOM_DATA_DIR: dataDir,
+    ROOM_DESKTOP_AUTO_UPDATE: "0",
+    ROOM_DESKTOP_OPEN_DEVTOOLS: "0",
+    ROOM_DESKTOP_VERSION_CHECK: "0",
+    ROOM_HOST_DAEMON_PORT: String(daemonPort),
+    ROOM_SERVER_URL: serverUrl,
+    ROOM_TELEMETRY: "false",
+  };
+  delete childEnv.ROOM_DESKTOP_APP_URL;
+  delete childEnv.ROOM_DESKTOP_NODE_EXEC_PATH;
+  delete childEnv.ELECTRON_RUN_AS_NODE;
+
+  const child = spawn(
+    appBinary,
+    createPackagedAppLaunchArguments({
+      platform: process.platform,
+      userDataDir,
+    }),
+    { env: childEnv },
+  );
+  child.stdout.on("data", (chunk) => appendOutput(stdout, chunk));
+  child.stderr.on("data", (chunk) => appendOutput(stderr, chunk));
+
+  try {
+    const deadline = Date.now() + realUiStartupTimeoutMs;
+    let ready = false;
+    while (Date.now() < deadline) {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        await waitForOutputFlush(child);
+        const logText = await readDesktopLogSince(desktopLogPath, logStartOffset);
+        throw new Error(
+          `Packaged app exited during real-UI launch #${launchIndex}: code=${String(
+            child.exitCode,
+          )} signal=${String(child.signalCode)}.\n${logText}\n${formatProcessOutput({
+            stdout,
+            stderr,
+          })}`,
+        );
+      }
+      const logText = await readDesktopLogSince(desktopLogPath, logStartOffset);
+      const combined = `${logText}\n${stderr.join("")}`;
+      if (combined.includes("[desktop] local window rendered error boundary")) {
+        throw new Error(
+          `Packaged UI rendered AppErrorBoundary on launch #${launchIndex}.\n${logText}\n${formatProcessOutput({
+            stdout,
+            stderr,
+          })}`,
+        );
+      }
+      if (combined.includes("[desktop] local window failed to load after")) {
+        throw new Error(
+          `Packaged UI failed to load after retries on launch #${launchIndex}.\n${logText}\n${formatProcessOutput({
+            stdout,
+            stderr,
+          })}`,
+        );
+      }
+      if (combined.includes("[desktop] local window ready")) {
+        ready = true;
+        break;
+      }
+      await sleep(150);
+    }
+    if (!ready) {
+      const logText = await readDesktopLogSince(desktopLogPath, logStartOffset);
+      throw new Error(
+        `Timed out waiting for packaged real UI to mount on launch #${launchIndex}.\n${logText}\n${formatProcessOutput({
+          stdout,
+          stderr,
+        })}`,
+      );
+    }
+    const health = await fetch(`${serverUrl}/health`, {
+      signal: AbortSignal.timeout(5_000),
+    });
+    if (!health.ok) {
+      throw new Error(
+        `Packaged backend health check returned HTTP ${health.status} on launch #${launchIndex}`,
+      );
+    }
+    await sleep(postReadySettleMs);
+    if (child.exitCode !== null || child.signalCode !== null) {
+      throw new Error(
+        `Packaged app exited right after real-UI mount on launch #${launchIndex}: code=${String(
+          child.exitCode,
+        )} signal=${String(child.signalCode)}`,
+      );
+    }
+  } finally {
+    const logText = await readDesktopLogSince(desktopLogPath, logStartOffset);
+    await writeFile(
+      join(smokeRoot, `real-ui-launch-${launchIndex}.log`),
+      `${logText}\n${formatProcessOutput({ stdout, stderr })}`,
+    );
+    try {
+      await stopPackagedApp(child, realUiExitTimeoutMs);
+    } finally {
+      await stopOwnedRuntimeIfRunning(userDataDir);
+    }
+  }
+}
+
+async function runRealUiSmoke(appBinary, smokeRoot) {
+  const dataDir = join(smokeRoot, "real-data");
+  const userDataDir = join(smokeRoot, "real-user-data");
+  // On macOS run two launches against the same profile: launch 1 tests cold post-update
+  // cache clearing, launch 2 tests a warm restart against an existing database.
+  const launches = process.platform === "darwin" ? 2 : 1;
+  for (let launchIndex = 1; launchIndex <= launches; launchIndex += 1) {
+    await runRealUiSmokeLaunch({
+      appBinary,
+      dataDir,
+      launchIndex,
+      smokeRoot,
+      userDataDir,
+    });
   }
 }
 
@@ -419,6 +647,9 @@ async function runPackagedSmoke(appBinary, smokeRoot) {
       console.log(`Smoke logs: ${smokeRoot}`);
     }
   }
+
+  await runRealUiSmoke(appBinary, smokeRoot);
+  console.log(`Packaged desktop real-UI smoke passed: ${appBinary}`);
 }
 
 await smokePackagedApp().catch((error) => {

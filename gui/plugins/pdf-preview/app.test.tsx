@@ -24,6 +24,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
 describe("PDF file opener", () => {
@@ -46,6 +47,9 @@ describe("PDF file opener", () => {
       path: "reports/quarter one.pdf",
       source,
       Original: () => <div>Built-in preview</div>,
+      experimental_FileMenu: ({ onDownload }) => (
+        <button onClick={onDownload}>Download</button>
+      ),
     });
 
     const frame = await waitFor(() => {
@@ -63,9 +67,14 @@ describe("PDF file opener", () => {
     expect(frame.hasAttribute("sandbox")).toBe(false);
     expect(URL.createObjectURL).toHaveBeenCalledOnce();
     // Saves the copy already loaded, without a second request (#4074).
-    const download = slot.getByRole("link", { name: "Download" });
-    expect(download.getAttribute("href")).toBe("blob:pdf-preview");
-    expect(download.getAttribute("download")).toBe("quarter one.pdf");
+    const saved: string[] = [];
+    vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(
+      function (this: HTMLAnchorElement) {
+        saved.push(`${this.getAttribute("href")} ${this.download}`);
+      },
+    );
+    fireEvent.click(slot.getByRole("button", { name: "Download" }));
+    expect(saved).toEqual(["blob:pdf-preview quarter one.pdf"]);
 
     fireEvent.load(frame);
     await waitFor(() =>
