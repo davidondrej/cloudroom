@@ -595,11 +595,37 @@ describe("MachinesSettingsSection", () => {
     expect(await screen.findByText("MacBook Air")).toBeDefined();
     expect(screen.getByText("Not running threads yet")).toBeDefined();
     expect(screen.getByText("Run threads on")).toBeDefined();
-    fireEvent.click(screen.getByRole("button", { name: "Run threads here" }));
+    const runButton = screen.getByRole("button", { name: "Run threads here" });
+    const yourMacRow = runButton.closest("[data-your-mac-row]");
+    expect(yourMacRow?.className).toContain("@container");
+    expect(runButton.parentElement?.className).toContain("flex-wrap");
+    expect(runButton.parentElement?.className).toContain("pl-11");
+    fireEvent.click(runButton);
     await waitFor(() => {
       expect(vi.mocked(sdk.hosts.experimental_create)).toHaveBeenCalledWith(
         expect.objectContaining({ machineProviderId: "mac", inputs: { handle: "airhandle" }, wait: false }),
       );
     });
+  });
+
+  it("wraps machine row badges and stacks row accessories on narrow containers", async () => {
+    vi.mocked(sdk.system.config).mockResolvedValue(systemConfig());
+    vi.mocked(sdk.hosts.list).mockResolvedValue([primaryHost, offlineHost]);
+    stubSidebarBootstrapFetch();
+
+    renderSection();
+
+    const primaryName = await screen.findByText("MacBook Pro");
+    const row = primaryName.closest("[data-machine-row]");
+    expect(row?.className).toContain("@container");
+    expect(primaryName.className).toContain("max-w-full");
+    expect(primaryName.parentElement?.className).toContain("flex-wrap");
+    const badgeGroup = primaryName.nextElementSibling;
+    expect(badgeGroup?.className).toContain("max-w-full");
+    expect(badgeGroup?.className).toContain("flex-wrap");
+    const actions = row?.querySelector("[data-machine-row-actions]");
+    expect(actions?.className).toContain("col-span-full");
+    expect(actions?.className).toContain("empty:hidden");
+    expect(actions?.className).toContain("pl-11");
   });
 });

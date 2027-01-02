@@ -49,8 +49,8 @@ export function VpsMachineRow() {
       >
         <OsTile os={osFromName(os) ?? "linux"} />
         <div className="min-w-0 flex-1 space-y-0.5">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <span className="min-w-0 truncate text-sm text-foreground">{label}</span>
+          <div className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
+            <span className="max-w-full truncate text-sm text-foreground">{label}</span>
             <PlaceChip place="vps" />
           </div>
           <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-subtle-foreground/75">

@@ -12,7 +12,6 @@ import { Icon } from "@cloudroom/shared-ui/icon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@cloudroom/shared-ui/tooltip";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import type { RoomDesktopInfo } from "@cloudroom/desktop-contract";
-import { SETTINGS_CARD_ROW_CLASS } from "@/components/ui/settings-section";
 import { SidebarMenu, SidebarMenuItem } from "@/components/ui/sidebar";
 import { appToast } from "@/components/ui/app-toast";
 import { DESKTOP_DOWNLOAD_URL, useDesktopUpdateInfo } from "@/hooks/useDesktopUpdateInfo";
@@ -140,40 +139,49 @@ export function YourMacRow({ mac }: { mac: YourMac }) {
   });
   const busy = run.isPending || mac.settingUp;
   return (
-    <div className={SETTINGS_CARD_ROW_CLASS}>
-      <span
-        className={cn(
-          "grid size-8 shrink-0 place-items-center rounded-lg bg-muted text-foreground",
-          !mac.online && "opacity-55",
-        )}
-      >
-        <Icon name="Laptop" className="size-4" aria-hidden />
-      </span>
-      <div className={cn("min-w-0 flex-1 space-y-0.5", !mac.online && "opacity-55")}>
-        <span className="block min-w-0 truncate text-sm text-foreground">{mac.name}</span>
-        <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-subtle-foreground/75">
-          <span className="inline-flex items-center gap-1.5">
-            <span
-              aria-hidden
-              className={cn(
-                "size-1.5 shrink-0 rounded-full",
-                mac.online ? "bg-success" : "border border-subtle-foreground/75",
-              )}
-            />
-            {mac.online ? "Online" : "Offline"}
+    <div
+      data-your-mac-row
+      className="@container flex min-h-12 w-full min-w-0 flex-col justify-center px-4 py-2.5 text-sm"
+    >
+      <div className="flex w-full flex-col gap-2.5 @xl:flex-row @xl:items-center @xl:gap-3">
+        <div className="flex min-w-0 flex-1 items-center gap-3">
+          <span
+            className={cn(
+              "grid size-8 shrink-0 place-items-center rounded-lg bg-muted text-foreground",
+              !mac.online && "opacity-55",
+            )}
+          >
+            <Icon name="Laptop" className="size-4" aria-hidden />
           </span>
-          <span>{busy ? "Setting up…" : "Not running threads yet"}</span>
+          <div className={cn("min-w-0 flex-1 space-y-0.5", !mac.online && "opacity-55")}>
+            <span className="block min-w-0 truncate text-sm text-foreground">{mac.name}</span>
+            <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-subtle-foreground/75">
+              <span className="inline-flex items-center gap-1.5">
+                <span
+                  aria-hidden
+                  className={cn(
+                    "size-1.5 shrink-0 rounded-full",
+                    mac.online ? "bg-success" : "border border-subtle-foreground/75",
+                  )}
+                />
+                {mac.online ? "Online" : "Offline"}
+              </span>
+              <span>{busy ? "Setting up…" : "Not running threads yet"}</span>
+            </div>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 pl-11 @xl:shrink-0 @xl:pl-0">
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={!mac.online || busy}
+            onClick={() => run.mutate()}
+          >
+            {busy ? "Setting up…" : "Run threads here"}
+          </Button>
+          <OpenMacButton mac={mac} />
         </div>
       </div>
-      <OpenMacButton mac={mac} />
-      <Button
-        variant="outline"
-        size="sm"
-        disabled={!mac.online || busy}
-        onClick={() => run.mutate()}
-      >
-        {busy ? "Setting up…" : "Run threads here"}
-      </Button>
     </div>
   );
 }
@@ -303,16 +311,20 @@ export function ViewingMacCard() {
   }
 
   return (
-    <div className={cn("flex items-center gap-4 rounded-xl bg-surface-recessed p-5 ring-1 ring-inset", tone)}>
-      <OsTile os={desktopInfo.platform} className={BIG_TILE} />
-      <div className="min-w-0 flex-1">
-        <div className="text-xs text-subtle-foreground/75">{label}</div>
-        <div className="truncate text-base font-semibold text-foreground">{name}</div>
-        <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-subtle-foreground/75">
-          {detail}
+    <div className={cn("@container rounded-xl bg-surface-recessed p-5 ring-1 ring-inset", tone)}>
+      <div className="flex flex-col gap-4 @xl:flex-row @xl:items-center">
+        <div className="flex min-w-0 flex-1 items-center gap-4">
+          <OsTile os={desktopInfo.platform} className={BIG_TILE} />
+          <div className="min-w-0 flex-1">
+            <div className="text-xs text-subtle-foreground/75">{label}</div>
+            <div className="truncate text-base font-semibold text-foreground">{name}</div>
+            <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-subtle-foreground/75">
+              {detail}
+            </div>
+          </div>
         </div>
+        {actions ? <div className="flex flex-wrap items-center gap-2 @xl:shrink-0">{actions}</div> : null}
       </div>
-      {actions ? <div className="flex shrink-0 items-center gap-2">{actions}</div> : null}
     </div>
   );
 }
