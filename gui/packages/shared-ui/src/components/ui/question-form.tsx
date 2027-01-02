@@ -218,14 +218,15 @@ export function QuestionForm({
 
   const handleFreeTextKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
     if (
-      event.nativeEvent.isComposing ||
       event.key !== "Enter" ||
-      (!event.metaKey && !event.ctrlKey)
+      event.shiftKey ||
+      event.nativeEvent.isComposing ||
+      event.nativeEvent.keyCode === 229
     ) {
       return;
     }
     event.preventDefault();
-    confirm();
+    if (!event.repeat) confirm();
   };
 
   const cancelButton = (
