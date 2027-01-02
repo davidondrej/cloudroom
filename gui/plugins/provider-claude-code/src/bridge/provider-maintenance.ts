@@ -40,6 +40,8 @@ const execFileAsync = promisify(execFile);
 const USAGE_FETCH_TIMEOUT_MS = 15_000;
 const CLAUDE_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
 const CLAUDE_KEYCHAIN_SERVICE = "Claude Code-credentials";
+// `security` exits 44 when the Keychain has no such item.
+const KEYCHAIN_ITEM_NOT_FOUND = 44;
 const CLAUDE_NPM_PACKAGE = "@anthropic-ai/claude-code";
 const CLAUDE_INSTALL_SCRIPT_URL = "https://claude.ai/install.sh";
 const CLAUDE_POWERSHELL_INSTALL_SCRIPT_URL = "https://claude.ai/install.ps1";
@@ -631,7 +633,12 @@ async function readKeychainCredentials(): Promise<string | null> {
         timeout: 10_000,
       });
       if (stdout.trim()) return stdout.trim();
-    } catch {}
+    } catch (error) {
+      // Any other failure (locked, refused, timed out) may have shown a macOS popup, and the next lookup would show another.
+      if ((error as { code?: unknown }).code !== KEYCHAIN_ITEM_NOT_FOUND) {
+        return null;
+      }
+    }
   }
   return null;
 }
