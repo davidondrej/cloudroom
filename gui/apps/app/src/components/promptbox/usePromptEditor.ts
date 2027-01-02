@@ -44,6 +44,7 @@ import {
 } from "./prompt-box-types";
 import {
   clipboardFiles,
+  largeTextPasteFile,
   readPromptPaste,
   trimTrailingPromptNewlines,
 } from "./prompt-paste";
@@ -418,6 +419,14 @@ export function usePromptEditor(
             schema: view.state.schema,
             actions: promptActions,
           });
+          if (onPasteFiles && !tookFiles) {
+            const textFile = largeTextPasteFile(event.clipboardData, paste);
+            if (textFile) {
+              event.preventDefault();
+              onPasteFiles([textFile]);
+              return true;
+            }
+          }
           if (!paste) return tookFiles;
           event.preventDefault();
           const current = doc.ref.current;

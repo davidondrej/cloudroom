@@ -59,6 +59,17 @@ function withPastedFileNames(files: File[]): File[] {
   });
 }
 
+/** Large clipboard text can use the existing attachment flow. */
+export function largeTextPasteFile(
+  clipboard: DataTransfer | null,
+  paste: PromptPaste | null,
+): File | null {
+  if (paste?.kind !== "inline" || paste.value.mentions.length > 0) return null;
+  const text = clipboard?.getData("text/plain") ?? "";
+  if (text.length < 8_192 || !text.trim()) return null;
+  return new File([text], "pasted-text.txt", { type: "text/plain" });
+}
+
 /** False where the browser cannot hand the page a copied image. */
 export function canReadClipboardImages(): boolean {
   return (

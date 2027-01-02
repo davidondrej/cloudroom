@@ -4114,6 +4114,46 @@ describe("PromptBoxInternal prompt actions", () => {
     }
   });
 
+  it("attaches a large text paste without filling in the prompt", async () => {
+    const onAttachFiles = vi.fn<(files: File[]) => void>();
+    const { promptBoxRef } = renderPromptBox("Where did this fail? ", {
+      onAttachFiles,
+    });
+    const text = "A log line with áudio and a timestamp.\r\n".repeat(600);
+
+    await focusPromptEnd(promptBoxRef);
+    pastePlainText(text);
+
+    expect(onAttachFiles).toHaveBeenCalledTimes(1);
+    const [file] = onAttachFiles.mock.calls[0]![0];
+    expect(file).toMatchObject({ name: "pasted-text.txt", type: "text/plain" });
+    expect(await file!.text()).toBe(text);
+    expect(getPromptEditorElement().textContent).toBe("Where did this fail? ");
+  });
+
+  it("keeps a short text paste inline when attachments are available", async () => {
+    const onAttachFiles = vi.fn();
+    const { changes, promptBoxRef } = renderPromptBox("Before ", {
+      onAttachFiles,
+    });
+
+    await focusPromptEnd(promptBoxRef);
+    pastePlainText("a short note");
+
+    await waitFor(() => expect(latestValue(changes)).toBe("Before a short note"));
+    expect(onAttachFiles).not.toHaveBeenCalled();
+  });
+
+  it("keeps a large text paste inline when attachments are unavailable", async () => {
+    const { changes, promptBoxRef } = renderPromptBox("");
+    const text = "A long log line. ".repeat(600);
+
+    await focusPromptEnd(promptBoxRef);
+    pastePlainText(text);
+
+    await waitFor(() => expect(latestValue(changes)).toBe(text));
+  });
+
   it("pastes clipboard text and attaches the clipboard image", async () => {
     const onAttachFiles = vi.fn().mockResolvedValue(undefined);
     const { changes, promptBoxRef } = renderPromptBox("Before ", {
