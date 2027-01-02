@@ -54,7 +54,7 @@ Commands, all `POST /v1/sessions/{id}/...` with a `request_id`:
 
 ## History and live events
 
-- `GET /v1/sessions/{id}/events?after=N`: up to 256 records after sequence `N`. Page with the last returned `sequence`.
+- `GET /v1/sessions/{id}/events?after=N`: up to 256 records after sequence `N`. Page with the last returned `sequence`. The TypeScript client exposes one page through `eventsPage(sessionId, after)`. A null `nextAfter` means the page is empty.
 - `GET /v1/sessions/{id}/stream?after=N`: server-sent events named `record`. Each event's `id` is its sequence, so reconnecting with `Last-Event-ID` resumes exactly.
 
 Each record is `{sequence, session_id, kind, data, native?, timestamp_ms?}`. `native` holds the harness's original output line. The database copy leaves it out of `native_record` and Claude records (ADR 0203).

@@ -46,6 +46,34 @@ function sendJson(res: ServerResponse, value: unknown, status = 200) {
   res.end(JSON.stringify(value));
 }
 
+test("reads session history one page at a time", async (t) => {
+  const events = [2, 9].map(sequence => ({ sequence, session_id: "s1", kind: "state", data: {} }));
+  const service = await fixture((req, res) => {
+    sendJson(res, { events: req.url?.endsWith("after=0") ? events : [] });
+  });
+  t.after(() => service.close());
+  const first = await service.client.eventsPage("s1");
+  assert.deepEqual(first, { events, nextAfter: 9 });
+  assert.deepEqual(await service.client.eventsPage("s1", first.nextAfter!), { events: [], nextAfter: null });
+  await assert.rejects(service.client.eventsPage("s1", -1), /Invalid Cloudroom sequence/);
+  assert.deepEqual(service.requests, ["GET /v1/sessions/s1/events?after=0", "GET /v1/sessions/s1/events?after=9"]);
+});
+
+test("rejects session history pages with mismatched or unordered records", async (t) => {
+  let events: unknown;
+  const service = await fixture((_req, res) => sendJson(res, { events }));
+  t.after(() => service.close());
+  const item = { sequence: 3, session_id: "s1", kind: "state", data: {} };
+  for (const page of [[item, item], [item, { ...item, sequence: 2 }], [{ ...item, sequence: 1 }]]) {
+    events = page;
+    await assert.rejects(service.client.eventsPage("s1", 1), /history is out of order/);
+  }
+  events = [{ ...item, session_id: "other" }];
+  await assert.rejects(service.client.eventsPage("s1"), /session mismatch/);
+  events = {};
+  await assert.rejects(service.client.eventsPage("s1"), /Invalid Cloudroom history page/);
+});
+
 test("routes Cursor account operations and rejects off-domain login links", async (t) => {
   let url = "https://cursor.com/loginDeepControl?challenge=fixture";
   const bodies: Record<string, unknown>[] = [];
