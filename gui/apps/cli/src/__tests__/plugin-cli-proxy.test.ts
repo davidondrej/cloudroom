@@ -711,6 +711,106 @@ describe("runPluginCliCommand", () => {
     ).toHaveLength(1);
   });
 
+  it("does not say a wake may exist when the request was refused, and shows the reason", async () => {
+    // Connect answers a machine credential on a route it does not allow with this text and a 403.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async (_url: unknown) =>
+          new Response("Machine not authorized\n", { status: 403 }),
+      ),
+    );
+    let err = "";
+    const sink = new Writable({
+      write: (chunk, _enc, cb) => ((err += chunk.toString()), cb()),
+    });
+    expect(
+      await runPluginCliCommand(
+        "http://x",
+        "automations",
+        ["wake", "5m", "hi"],
+        { stdout: sink, stderr: sink },
+      ),
+    ).toBe(1);
+    expect(err).not.toContain("may already exist");
+    expect(err).toBe("Machine not authorized (HTTP 403)\n");
+  });
+
+  it("keeps a refusal's HTML page out of the terminal", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async (_url: unknown) =>
+          new Response("<html><body>Forbidden</body></html>", { status: 403 }),
+      ),
+    );
+    let err = "";
+    const sink = new Writable({
+      write: (chunk, _enc, cb) => ((err += chunk.toString()), cb()),
+    });
+    expect(
+      await runPluginCliCommand(
+        "http://x",
+        "automations",
+        ["wake", "5m", "hi"],
+        { stdout: sink, stderr: sink },
+      ),
+    ).toBe(1);
+    expect(err).toBe(
+      "Unexpected response from the plugin CLI endpoint (HTTP 403)\n",
+    );
+  });
+
+  it("prints a long refusal as one line, without control characters, cut at 200 characters", async () => {
+    // The 200th character is an emoji, which a cut by UTF-16 units would split in half.
+    const body = `Denied\n\u001b[31mby relay\u001b[0m\r\n${"x".repeat(175)}\u{1F600}and more`;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_url: unknown) => new Response(body, { status: 403 })),
+    );
+    let err = "";
+    const sink = new Writable({
+      write: (chunk, _enc, cb) => ((err += chunk.toString()), cb()),
+    });
+    expect(
+      await runPluginCliCommand(
+        "http://x",
+        "automations",
+        ["wake", "5m", "hi"],
+        { stdout: sink, stderr: sink },
+      ),
+    ).toBe(1);
+    expect(err).not.toContain("\u001b");
+    expect(err.split("\n")).toHaveLength(2);
+    expect(err).toBe(
+      `Denied [31mby relay [0m ${"x".repeat(175)}\u{1F600} (HTTP 403)\n`,
+    );
+  });
+
+  it("still says a wake may exist when a 200 answer cannot be read", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async (_url: unknown) => new Response('{"exitCode":', { status: 200 }),
+      ),
+    );
+    let err = "";
+    const sink = new Writable({
+      write: (chunk, _enc, cb) => ((err += chunk.toString()), cb()),
+    });
+    expect(
+      await runPluginCliCommand(
+        "http://x",
+        "automations",
+        ["wake", "5m", "hi"],
+        { stdout: sink, stderr: sink },
+      ),
+    ).toBe(1);
+    expect(err).toBe(
+      "Unexpected response from the plugin CLI endpoint (HTTP 200)\nThe wake event may already exist. Check room-cli wake list before you send it again.\n",
+    );
+  });
+
   it("asks a read-only command again after a dropped socket or a gateway's 504 (#3506)", async () => {
     const answers = [
       () =>
